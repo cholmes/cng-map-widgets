@@ -11,7 +11,11 @@
 // listing and footer requests, and that "Add to map" ends in pixels.
 // Requires network access and serve.py on the given port.
 //
-// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam]
+// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam|pqidx]
+//
+// `pqidx` is a mode of its own, not a collection: the same page and the same
+// default query, planned from a published index of the 2025 part's footer
+// served from this repo rather than from the footer itself. See `runPqidx`.
 //
 // Checks look at the page and the map, not at what the library believes:
 // MapLibre's own source data and layer order, pixels, the DOM, and the
@@ -505,6 +509,165 @@ async function runCase(key, expect, page) {
     const excused = errors.length - own.length;
     check(key, 'no console errors', own.length === 0,
       `${own.length ? own.join(' | ').slice(0, 600) : 'none of the page\'s own'}${excused ? `; ${excused} from the data host or network (5xx or a dropped request), each retried${dropped.length ? `: ${dropped.join(' | ').slice(0, 200)}` : ''}` : ''}`);
+  }
+}
+
+/**
+ * `pqidx`: the same page, the same default query, planned from a PUBLISHED
+ * INDEX of the 2025 part's footer instead of the footer itself
+ * (spec-draft/parquet-sidecar.md §12's "validating the client end to end").
+ *
+ * Nothing on the data host changes: an index's offsets are absolute, so it
+ * may be served from anywhere, and here it is served from this repo's own
+ * `serve.py` while the 6.31 GB parquet is read live from source.coop. That is
+ * the whole point of the mode -- the feature can be proved before any
+ * publisher republishes.
+ *
+ * The index itself is generated, never committed (400 KB), by:
+ *
+ *   node tools/make-parquet-index.mjs \
+ *     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+ *     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+ *     --stats datetime,eo:cloud_cover \
+ *     --out examples/imagery-search/.pqidx/'year=2025.items.pqidx.json'
+ *
+ * `.pqidx/` is gitignored. Set PQIDX_DIR to serve one from elsewhere.
+ */
+async function runPqidx(page) {
+  const key = 'pqidx';
+  const { existsSync, readdirSync, statSync } = await import('node:fs');
+  const dir = process.env.PQIDX_DIR ?? new URL('./.pqidx/', import.meta.url).pathname;
+  const file = 'year=2025.items.pqidx.json';
+  if (!existsSync(`${dir}${file}`)) {
+    check(key, 'the generated index is there to serve', false,
+      `${dir}${file} is missing -- generate it with tools/make-parquet-index.mjs (see this file's comment)${existsSync(dir) ? `; the directory holds ${readdirSync(dir).join(', ') || '(nothing)'}` : ''}`);
+    return;
+  }
+  const indexBytes = statSync(`${dir}${file}`).size;
+  // The template is filled from each part's URL: `{parent}` is its last
+  // directory segment (`year=2025`), `{name}` the file's basename. Only the
+  // part a June 2025 window selects is ever asked for; every other part's
+  // index would 404 and fall back to the footer, which is why `indexNaming`
+  // is opt-in.
+  const template = `http://localhost:${port}/examples/imagery-search/.pqidx/{parent}.{name}.pqidx.json`;
+
+  /** Load the page once and run the default search, logging every request. */
+  const run = async (usePqidx) => {
+    const requests = [];
+    const errors = [];
+    const t0 = Date.now();
+    // The index's own path, NOT the page URL -- which carries the template in
+    // its query string and so matches a naive `includes('.pqidx.json')`.
+    const isIndex = (url) => /\.pqidx\.json$/.test(url.split('?')[0]);
+    const onResponse = (res) => {
+      const url = res.request().url();
+      if (url.startsWith(`http://localhost:${port}/`) && !isIndex(url)) return;
+      const range = /bytes (\d+)-(\d+)\/(\d+)/.exec(res.headers()['content-range'] ?? '');
+      const bytes = Number(res.headers()['content-length'] ?? 0);
+      requests.push({
+        url,
+        at: Date.now() - t0,
+        bytes: Number.isFinite(bytes) ? bytes : 0,
+        // A footer read is the one that runs to the END of the file.
+        footer: Boolean(range) && Number(range[2]) === Number(range[3]) - 1,
+        index: isIndex(url),
+        parquet: /\.parquet(\?|$)/.test(url),
+      });
+    };
+    const onError = (m) => { if (m.type() === 'error') errors.push(m.text()); };
+    page.on('response', onResponse);
+    page.on('console', onError);
+    try {
+      const started = Date.now();
+      const url = `${base}?collection=s2&verify=1${usePqidx ? `&pqidx=${encodeURIComponent(template)}` : ''}`;
+      await page.goto(url, { waitUntil: 'load' });
+      await page.waitForFunction(() => /^(ready|error):/.test(document.getElementById('status')?.textContent ?? ''), undefined, { timeout: 120_000 });
+      const warmed = Date.now() - started;
+      const out = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const t0 = performance.now();
+        let firstSceneAt = null;
+        const off = D.model.on('change', (s) => { if (firstSceneAt === null && s.scenes.length > 0) firstSceneAt = performance.now() - t0; });
+        await D.control.search();
+        off();
+        const s = D.model.state;
+        return {
+          elapsed: performance.now() - t0,
+          firstSceneAt,
+          status: s.status,
+          error: s.error?.message ?? null,
+          scenes: s.scenes.map((x) => x.id),
+          plan: s.plan ? { prune: s.plan.prune, files: s.plan.files, rowGroups: s.plan.rowGroups, requests: s.plan.requests, metadataSource: s.plan.metadataSource, warnings: s.plan.warnings.map((w) => w.code) } : null,
+        };
+      });
+      return { ...out, warmed, requests, errors };
+    } finally {
+      page.off('response', onResponse);
+      page.off('console', onError);
+    }
+  };
+
+  const viaIndex = await run(true);
+  const viaFooter = await run(false);
+  if (!viaIndex.plan || !viaFooter.plan) {
+    check(key, 'both runs searched', false, `index run: ${viaIndex.status} ${viaIndex.error ?? ''}; footer run: ${viaFooter.status} ${viaFooter.error ?? ''}`);
+    return;
+  }
+
+  const of = (run, pred) => run.requests.filter(pred);
+  const bytes = (rows) => rows.reduce((n, r) => n + r.bytes, 0);
+  const items2025 = (r) => r.parquet && r.url.includes('year=2025/items.parquet');
+
+  // 1. The footer of the 6.31 GB file was never touched.
+  const footerReads = of(viaIndex, (r) => items2025(r) && r.footer);
+  const indexReads = of(viaIndex, (r) => r.index);
+  check(key, 'the index replaced the footer: no footer-range request to items.parquet', footerReads.length === 0 && indexReads.length === 1,
+    `${footerReads.length} footer reads of items.parquet (the footer path made ${of(viaFooter, (r) => items2025(r) && r.footer).length}); ${indexReads.length} index fetch of ${(indexBytes / 1e3).toFixed(0)} KB, at ${indexReads.map((r) => `${r.at}ms`).join(', ')} -- the warm's, which the search then found in the plan cache`);
+
+  // 2. metadataSource says so, and nothing was warned about.
+  check(key, "the plan says metadataSource: 'index'", viaIndex.plan.metadataSource === 'index' && viaFooter.plan.metadataSource === 'footer',
+    `index run: ${viaIndex.plan.metadataSource}, warnings ${JSON.stringify(viaIndex.plan.warnings)}; footer run: ${viaFooter.plan.metadataSource}`);
+
+  // 3. The pruning narration is identical, stage for stage, basis included.
+  const same = JSON.stringify(viaIndex.plan.prune) === JSON.stringify(viaFooter.plan.prune);
+  const rg = viaIndex.plan.prune.find((s) => s.stage === 'row-group-bbox');
+  check(key, 'est.prune is identical to the footer path, down to the basis', same && rg?.before > 100 && rg.after < rg.before / 5,
+    `row-group-bbox ${rg?.before} -> ${rg?.after} by '${rg?.basis}'; every stage equal: ${same}${same ? '' : `\n  index:  ${JSON.stringify(viaIndex.plan.prune)}\n  footer: ${JSON.stringify(viaFooter.plan.prune)}`}`);
+
+  // 4. The answer itself.
+  check(key, 'the scene list is identical to the footer path\'s', viaIndex.scenes.length > 0 && viaIndex.scenes.join('|') === viaFooter.scenes.join('|'),
+    `${viaIndex.scenes.length} scenes either way; files ${JSON.stringify(viaIndex.plan.files)} vs ${JSON.stringify(viaFooter.plan.files)}; rowGroups ${JSON.stringify(viaIndex.plan.rowGroups)} vs ${JSON.stringify(viaFooter.plan.rowGroups)}`);
+
+  // 5. And what it cost, both ways. Reported, not asserted: every request to
+  //    this host varies by seconds run to run, so a threshold here would be
+  //    a coin toss (AGENTS.md recipe 7 says the same of the cold footer).
+  // The split between "metadata" and "rows" cannot be read off the request
+  // log alone: hyparquet's footer read is a 64 KiB tail to the end of the
+  // file AND a second range for the rest of the footer, and that second one
+  // looks exactly like a row read. So the parquet total is reported whole,
+  // and the difference between the two runs IS the footer.
+  const summary = (run, label) => {
+    // STAC documents and the index -- not the basemap's tiles and styles.
+    const docs = run.requests.filter((r) => r.index || /\.json$/.test(r.url.split('?')[0]));
+    const parquet = run.requests.filter((r) => r.parquet);
+    return `${label}: page+warm ${ms(run.warmed)}, first scene ${run.firstSceneAt === null ? 'n/a' : ms(run.firstSceneAt)}, search ${ms(run.elapsed)}; documents ${docs.length} / ${(bytes(docs) / 1e3).toFixed(0)} KB; parquet ${parquet.length} requests / ${(bytes(parquet) / 1e6).toFixed(2)} MB`;
+  };
+  console.log(`      ${summary(viaIndex, 'index ')}`);
+  console.log(`      ${summary(viaFooter, 'footer')}`);
+  timings[key] = { first: viaIndex.elapsed, firstRequests: null, repeat: viaFooter.elapsed, repeatRequests: null };
+
+  const own = [...viaIndex.errors, ...viaFooter.errors].filter((e) => !/Failed to load resource: (net::ERR_|the server responded with a status of 5\d\d)/.test(e));
+  check(key, 'no console errors in either run', own.length === 0, own.length ? own.join(' | ').slice(0, 400) : 'none');
+}
+
+if (only === 'pqidx') {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  try {
+    await runPqidx(page);
+  } catch (err) {
+    check('pqidx', 'the run got to the end', false, String(err?.message ?? err).split('\n')[0].slice(0, 300));
+  } finally {
+    await page.close();
   }
 }
 

@@ -1446,6 +1446,13 @@ node examples/quickstart/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6
 node examples/imagery-search/verify.mjs 8000     # recipe 7: Sentinel-2, NAIP and OpenAerialMap (add `naip` for one)
+node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned from a published footer index,
+                                      # served locally against the live 6.31 GB file. Generate the index first:
+                                      #   node tools/make-parquet-index.mjs \
+                                      #     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+                                      #     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+                                      #     --stats datetime,eo:cloud_cover --out 'examples/imagery-search/.pqidx/year=2025.items.pqidx.json'
+                                      # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
 

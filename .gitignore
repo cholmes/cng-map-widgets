@@ -6,3 +6,6 @@ data/
 
 # superpowers scratch workspace
 .superpowers/
+
+# generated parquet-footer indexes for examples/imagery-search/verify.mjs pqidx
+.pqidx/

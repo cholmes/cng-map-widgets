@@ -1,7 +1,8 @@
 # `cng-pqidx/1.0` — a published index of a parquet footer
 
-**Status: draft for discussion.** Nothing here is implemented, and no file
-outside this one was changed to write it. Measurements were taken against the
+**Status: draft for discussion.** Written before any of it was built; §1–§16
+are left as drafted, and **§17 records what implementing steps 1–8 found to
+be wrong, missing or decided otherwise.** Read it with §17 beside it. Measurements were taken against the
 live `tge-labs/s2-stac-geoparquet` and `portolan-mirrors` objects on
 **2026-11-27**; every number below is labelled **measured** or **computed**.
 
@@ -48,6 +49,7 @@ Prose context: [AGENTS.md](../AGENTS.md) recipes 3c and 7, pitfalls 1, 8, 9,
 14. [A real bug found on the way](#14-a-real-bug-found-on-the-way-first-data-asset-only)
 15. [Open decisions](#15-open-decisions)
 16. [Implementation plan](#16-implementation-plan)
+17. [Implementation notes](#17-implementation-notes)
 
 ---
 
@@ -1422,3 +1424,178 @@ the `openParquetFile` option), and an amendment to
 format has a second publisher, with a JSON Schema beside it and the §11
 `--check` named as the half a schema cannot cover — the argument
 `spec-draft/README.md` closes on.
+
+---
+
+## 17. Implementation notes
+
+Written while implementing steps 4–8 (2026-11-27). Everything above is left
+as it was drafted; this section records where the design was wrong, where it
+was silent, and what was decided instead. Measurements here were taken live
+on 2026-11-27 unless marked otherwise.
+
+### Corrections to numbers above
+
+- **§5/§7/§10's 0.248 MB for "our s2 search's 9 columns" is wrong. The real
+  index is 403,399 bytes** (109,816 gzipped), built by
+  `tools/make-parquet-index.mjs` from the live 2025 footer and `--check`ed
+  against it. The draft's figure was computed treating `links` as one leaf;
+  it is a `LIST<STRUCT>` with four leaves (`rel`, `href`, `type`, `title`),
+  so the columnar block carries eight parallel arrays for it, not two.
+- **That makes the index 5.10% of the footer, so §11's "warn above 5% of the
+  footer" fires on the design's own primary example** — the one index this
+  work exists to make. The threshold is the wrong shape: at 5.1% the index is
+  still **19.6× smaller** than the footer and, more importantly, **one
+  request instead of three sequential ones**, which is what the latency
+  actually turns on. *Proposal:* warn above **25%**, and word it as "the
+  column list is wide enough that the footer may be the better deal" rather
+  than as a size rule. **The generator is left at 5% for now**, deliberately:
+  the threshold is a proposal here, not a decision taken, and changing it is
+  a one-line follow-up. It means `--check` on the live 2025 index prints one
+  warning every time, which is noise worth seeing until the number is agreed.
+- **§11's "against a URL it reads only the tail and the footer (two range
+  requests)" is three.** `remoteByteLength` probes `bytes=0-0` first,
+  because a `HEAD` is unreliable on the hosts this targets (GitHub Pages
+  answers with the gzip length). Then hyparquet reads the 64 KiB tail and the
+  rest of the footer. Measured: 2.7 s for the 2025 part, including `--check`.
+- **§2's "statistics must be stored in hyparquet's converted form" needs one
+  more sentence: JSON has no `Date`.** A real footer parse hands back
+  `statistics.min_value` for a `TIMESTAMP` column as a `Date`; a document
+  carries the ISO string, and `metadataFromIndex` passes that string
+  through unconverted. Harmless here because `prune.js`'s `toEpochMs()`
+  already accepts both, and asserted by a test rather than assumed.
+- **§14's fix cannot be "every `data`-role asset is a part", which is what
+  it reads as.** The FIRMS detections item publishes three parquet assets
+  with a `data` role — `data` (the detections) and `aggregate-r5` /
+  `aggregate-r8` (H3 aggregations) — and they are different TABLES with
+  different schemas. Taken literally the fix turned a 27-file dataset into a
+  78-file one, caught by `docs/verify-snippets.mjs`'s recipe 3b against the
+  live catalog, not by any unit test. The rule implemented instead: an asset
+  is a slice of the same table when it is **plainly and only data**
+  (`roles` is exactly `['data']`) and **plainly parquet** (media type or
+  extension); an extra, more specific role (`['data', 'aggregate']`)
+  declares a different product, and another format is not a part at all.
+  Sentinel-2's five live assets each carry exactly `['data']`. When nothing
+  qualifies, the old first-data-asset behaviour is kept exactly, so this can
+  only ever ADD parts where several files declare themselves plainly as
+  slices of one table. Both real items are committed as fixtures.
+- **§14's part count: 17, not 16.** `year=2024` also publishes a `live-12`
+  asset, which the fix picks up. Four of the 2026 item's five data assets
+  declare their own `start_datetime`/`end_datetime`, which the draft did not
+  say and which is what lets a November window be narrowed to the file that
+  holds November. `year=2026/live.parquet` declares none (it is empty), so it
+  falls back to the item's span and is read for any 2026 window — 1,857
+  bytes, 2 requests.
+
+### Where the design was silent, and what was decided
+
+- **An index is used only when the descriptor declares `table.columns`.**
+  §9.2 says the projection "is already computed during planning", which is
+  true only when the table is declared. Otherwise `planRequest` infers the
+  table from the file's own schema — and inferring it from an index's
+  *pruned* schema could change the answer (a different geometry column, a
+  `bbox` covering that is not there), which hard rule 4 forbids outright. An
+  index makes a known plan cheaper; it never decides what the plan is. In
+  practice this costs nothing where it matters: every partitioned STAC
+  collection declares `table:columns`.
+- **A caller that passes no `index` is never handed a cached index plan.**
+  §9.3's coverage check is written as "this call's projection"; a call with
+  no projection at all (`describeDataset`, or any direct `openParquetFile`
+  user) would read it as "nothing is missing" and get a plan over a pruned
+  schema, which hyparquet then refuses rather than degrading. Such a caller
+  evicts and reloads the footer, exactly as a coverage miss does.
+- **Staleness needs a memo, not just an eviction.** §9.4 says a retry after
+  `index-stale` "gets the footer path (the index is evicted with the
+  entry)", but nothing in the design makes that true: the retry would fetch
+  the same index document, rebuild the same wrong offsets and fail the same
+  way for as long as the publisher took to regenerate it — which §12 itself
+  measures as "minutes to days". `createPlanCache` therefore gains
+  `distrustIndex(url)`/`indexTrusted(url)`: a file whose index proved stale
+  takes the footer path for `maxAgeMs`, the document is not re-fetched, and
+  the next caller is told (`index-unusable`, `reason: 'stale'`). `evict()`
+  deliberately does not clear it. **Without a cache there is no shared state
+  to remember it in**, and each call rediscovers the staleness; that is
+  stated in the code rather than fixed, because a caller with no cache has
+  no plan to re-use either.
+- **An `estimate()` never reaches the binding check.** §6.2's "every
+  subsequent range read validates the binding for free" is exactly right —
+  and an estimate makes no range read. So an index-built estimate is as
+  trustworthy as its index, and nothing can tell it otherwise without
+  spending a request. `est.metadataSource` is the disclosure; a third
+  warning code was considered and rejected, because "the plan came from an
+  index" is not a warning (the estimate is the same estimate) and the two
+  codes §9.4 specifies are both about an index that was NOT used.
+- **`coverage.file_columns` names columns but says nothing about them.**
+  §9.3's "`schemaColumns()` MUST return `coverage.file_columns`" changes
+  that function's result shape: a footer gives `{ name, struct, fields }`,
+  an index can only give `{ name }`. A consumer must read a missing `struct`
+  as "not known", never as `false` — `settleProfile()` reading it as `false`
+  would decide a struct `assets` column is a JSON string and stop a search
+  reading assets it could have had. Both halves are now tested at the
+  `@cngeo/stac` level.
+- **`geometry.bbox_split` is read by a new function, not three lines in
+  `rowGroupBBoxFromStats()`** (D8's estimate). The prune has two different
+  needs: the *selection* test wants every published box, while the
+  row-count selectivity heuristic wants one enclosing box per row group. So
+  `rowGroupBBoxesFromStats()` returns the boxes and `rowGroupBBoxFromStats()`
+  keeps returning the one box, unchanged. A row group is selected if ANY of
+  its boxes meets the area, so a split can only narrow a read.
+- **§9.6's "no injection seam is needed" is true; its "`loadHyparquet()` is
+  not even reached" is not implemented, deliberately.** The index path uses
+  hyparquet's own `asyncBufferFromUrl`, so that every byte range this path
+  asks for is requested by the same code, in the same shape, as the footer
+  path's — which is what makes "an index never changes an answer" testable
+  rather than merely intended. Avoiding the load would mean a second reader
+  implementation on the one path with no footer to check it against.
+- **A STRING ISO-8601 time column gets no statistics by default**, because
+  §11's default `--stats` set is "numeric, temporal and boolean" *by type*
+  and such a column is a UTF8 `BYTE_ARRAY`. The index is then valid and the
+  time filter prunes nothing at all (D3: prune less, never read the footer
+  for it). §12's recipe passes `--stats datetime,eo:cloud_cover`
+  explicitly, which is right, but §11's default deserves the caveat: for a
+  scene index, name the time column.
+- **Discovery gained one mechanism the design did not have: `source.indexes`,
+  a map from part URL to index URL.** §8's `parts[].indexUrl` is unusable for
+  a partitioned source, whose parts a caller never writes — enumeration
+  produces them — and `source.indexNaming` cannot name an index that lives
+  on a different host than the part unless the template can see the part's
+  path. So `indexNaming`'s placeholders are `{stem}`, `{name}` and
+  `{parent}` (the last directory segment, `year=2025`), and `source.indexes`
+  is the exact form. Both are carried by `resolveDataset` onto the source it
+  derives, and `imageryProfile(collection, { indexes, indexNaming })` is the
+  caller's seam.
+
+### What was measured, end to end
+
+The §12 recipe, as `node examples/imagery-search/verify.mjs <port> pqidx`:
+the real index served from this repo over `serve.py`, the 6.31 GB parquet
+read live from source.coop, the demo's own default query (Nairobi, June
+2025, limit 200). §10's claims hold exactly: **825 → 21 row groups by
+`native geometry statistics`, `est.prune` identical stage for stage, the
+same scene list, 84 range reads either way, `metadataSource: 'index'`, and
+no footer-range request against `items.parquet` at all.**
+
+Cost, as ranges over repeated cold runs (every request to this host varies
+by seconds run to run, so single numbers would be dishonest):
+
+| | parquet bytes | parquet requests | documents | cold search |
+|---|---|---|---|---|
+| footer path | 16.21 MB | 87 | 14 / 57 KB | — |
+| index path | **8.30 MB** | **84** | 15 / **460 KB** | — |
+
+| runtime | path | time to first scene | search | warm() |
+|---|---|---|---|---|
+| Node (2 runs each) | footer, no warm | 7.3–8.5 s | 8.6–9.2 s | — |
+| | index, no warm | **2.0–2.4 s** | **3.7–4.0 s** | — |
+| | footer, warmed | 1.1–1.6 s | 2.8–3.3 s | 3.3–6.1 s |
+| | index, warmed | 1.1–1.5 s | 2.4–3.5 s | **1.2–2.0 s** |
+| Chromium (4 runs each) | footer | 1.1–1.6 s | 2.4–3.8 s | page+warm 2.9–10.7 s |
+| | index | 0.9–1.8 s | 2.7–3.4 s | page+warm 2.5–3.3 s |
+
+So: **−7.91 MB and −3 requests on every cold search, and in Node a cold
+unwarmed search roughly halves** (its time to first scene falls by about
+three quarters, because the footer is the whole of what stood before the
+first row read). In Chromium, where the footer read overlaps page setup and
+every request is slower and noisier, the search times overlap and only the
+bytes and the warm are clearly better. §10's refusal to quote a wall-clock
+saving was the right instinct.
