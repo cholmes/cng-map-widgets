@@ -488,6 +488,24 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
  * falls back to the item's span, so it can never be pruned away wrongly; it
  * is simply read when it might not have needed to be.
  *
+ * **"Every data asset" is narrower than it sounds, and has to be.** A
+ * `data` role alone does not make two files two slices of ONE table: the
+ * FIRMS detections item publishes `data` (the detections) beside
+ * `aggregate-r5` and `aggregate-r8`, all three parquet with a `data` role,
+ * and they are different tables with different schemas -- reading them as
+ * parts of one dataset would be nonsense, not a bigger answer. The
+ * discriminator used here is that an asset which is **plainly and only
+ * data** (`roles` is exactly `['data']`) and is **plainly parquet** (by
+ * media type or extension) is a slice; an asset that carries a further,
+ * more specific role is declaring itself a different product
+ * (`['data', 'aggregate']`), and an asset of another format is not a part
+ * at all. Sentinel-2's five live assets each carry exactly `['data']`.
+ *
+ * When nothing qualifies, the long-standing behaviour is kept exactly: the
+ * first `data`-role asset, else the first asset of any kind -- both
+ * order-dependent, and known to be so. So this can only ever ADD parts
+ * where several files declare themselves plainly as slices of one table.
+ *
  * An item with no `data` role at all keeps the long-standing fallback of its
  * first asset, which is order-dependent and known to be so.
  *
@@ -497,7 +515,9 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
 function partsFromStacItem(item, itemUrl, keys) {
   const entries = Object.entries(item.assets ?? {}).filter(([, a]) => a && typeof a === 'object' && typeof a.href === 'string' && a.href);
   const dataEntries = entries.filter(([, a]) => Array.isArray(a.roles) && a.roles.includes('data'));
-  const chosen = dataEntries.length > 0 ? dataEntries : entries.slice(0, 1);
+  const looksParquet = (a) => /parquet/i.test(a.type ?? '') || /\.(parquet|pq)$/i.test(a.href.split(/[?#]/)[0]);
+  const slices = dataEntries.filter(([, a]) => a.roles.length === 1 && looksParquet(a));
+  const chosen = slices.length > 0 ? slices : dataEntries.length > 0 ? dataEntries.slice(0, 1) : entries.slice(0, 1);
   const itemStart = item.properties?.datetime ?? item.properties?.start_datetime ?? null;
   const itemEnd = item.properties?.datetime ?? item.properties?.end_datetime ?? null;
   const out = [];

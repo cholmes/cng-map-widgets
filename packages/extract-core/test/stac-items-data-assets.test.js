@@ -149,3 +149,63 @@ test('an index asset is bound to the right one of five data assets', async () =>
   for (const name of ['items', 'live', 'live-09', 'live-10']) assert.equal(by(name).indexUrl, undefined, `${name} has no index and is not given one`);
   assert.equal(parts.length, 5, 'and the index asset is not itself mistaken for a part');
 });
+
+// The other real shape, and the reason "every data asset" has to be narrower
+// than it sounds: the FIRMS detections item publishes THREE parquet assets
+// with a `data` role -- `data` (the detections) and `aggregate-r5` /
+// `aggregate-r8` (H3 aggregations) -- plus a pmtiles archive and two styles.
+// The aggregates are different TABLES, with different schemas. Reading them
+// as parts of one dataset is nonsense, not a bigger answer, and it would
+// have turned a 27-file dataset into a 78-file one (caught by
+// docs/verify-snippets.mjs, recipe 3b, against the live catalog).
+const firmsItem = () => JSON.parse(readFileSync(new URL('./fixtures/firms-detections.year-2000.item.json', import.meta.url), 'utf8'));
+
+test('an asset with a role BEYOND data is a different product, not another slice: FIRMS keeps one part per year', async () => {
+  const item = firmsItem();
+  const keys = Object.entries(item.assets).map(([k, a]) => `${k}:${(a.roles ?? []).join('+')}`);
+  assert.deepEqual(keys, ['data:data', 'pmtiles:visual+tiles', 'style-avg-frp:style', 'style-default:style+default', 'aggregate-r5:data+aggregate', 'aggregate-r8:data+aggregate'],
+    'the fixture really is the shape this test is about');
+
+  const { fetchImpl } = host({ 2000: item });
+  const firms = {
+    kind: 'hive',
+    glob: 'https://data.source.coop/portolan-mirrors/firms-catalog/detections/year=*/*.parquet',
+    keys: [{ name: 'year', type: 'int32' }],
+    enumeration: { kind: 'stac-items', collectionUrl: COLLECTION },
+  };
+  const { parts } = await enumeratePartitions(firms, { fetch: fetchImpl });
+  assert.equal(parts.length, 1);
+  assert.ok(parts[0].url.endsWith('/detections.parquet'));
+  assert.deepEqual(parts[0].interval, ['2000-11-01T00:13:00Z', '2000-12-31T23:47:00Z'], "the item's own span: the asset declares none");
+});
+
+test('a data asset that is not parquet is never a part when a parquet one is there', async () => {
+  const item = {
+    bbox: [0, 0, 1, 1],
+    properties: {},
+    assets: {
+      cog: { href: './scene.tif', type: 'image/tiff; application=geotiff', roles: ['data'] },
+      table: { href: './rows.parquet', type: 'application/vnd.apache.parquet', roles: ['data'] },
+    },
+  };
+  const { fetchImpl } = host({ 2026: item });
+  const { parts } = await enumeratePartitions(source, { fetch: fetchImpl });
+  assert.equal(parts.length, 1);
+  assert.ok(parts[0].url.endsWith('/rows.parquet'));
+});
+
+test('when nothing qualifies as a slice, the first data asset is kept -- exactly the old behaviour', async () => {
+  const item = {
+    bbox: [0, 0, 1, 1],
+    properties: {},
+    // Both carry a second role, so neither is plainly a slice of one table.
+    assets: {
+      a: { href: './a.parquet', roles: ['data', 'overview'] },
+      b: { href: './b.parquet', roles: ['data', 'overview'] },
+    },
+  };
+  const { fetchImpl } = host({ 2026: item });
+  const { parts } = await enumeratePartitions(source, { fetch: fetchImpl });
+  assert.equal(parts.length, 1);
+  assert.ok(parts[0].url.endsWith('/a.parquet'));
+});

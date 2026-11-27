@@ -835,7 +835,7 @@ learn the partition values:
 | kind | cost |
 |---|---|
 | `collection-mirror` | **Preferred** — one small STAC-GeoParquet fetch gives every partition's url, bbox, row count and interval. 1 request. |
-| `stac-items` | N requests (concurrency 8, hard cap 200 items), one per `item` link. Hrefs are resolved relative to the collection, and asset hrefs relative to the item. |
+| `stac-items` | N requests (concurrency 8, hard cap 200 items), one per `item` link. Hrefs are resolved relative to the collection, and asset hrefs relative to the item. **One item can be several parts**: every asset that is plainly and only data (`roles` is exactly `['data']`) and plainly parquet is a slice of the same table, each with its own `start_datetime`/`end_datetime` when it declares them. Sentinel-2's current year publishes its archive plus a rolling file per month that way, and they hold different scenes. An asset with a further role (`['data', 'aggregate']`) is a different product, not a slice; where nothing qualifies, the first data asset is used, as before. |
 | `values` | One JSON array of partition-value tuples. 1 request. |
 | `declared` | `PartitionKey.values` inline; the glob is filled by cross product. 0 requests. |
 | `bucket-listing` | `?list-type=2&prefix=` against an S3-compatible endpoint. Opt-in; many hosts refuse. |
