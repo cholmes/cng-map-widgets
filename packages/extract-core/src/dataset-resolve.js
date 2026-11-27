@@ -150,7 +150,32 @@ function absolutize(href, baseUrl) {
   }
 }
 
+/**
+ * The published-index fields a CALLER put on the source it handed in
+ * (`indexUrl`, `indexes`, `indexNaming` -- design doc §8's explicit and
+ * opt-in discovery mechanisms), carried onto the derived source.
+ *
+ * Without this they would be silently dropped: resolving a
+ * `portolan-collection` replaces the source wholesale, and that source is
+ * the only place a caller can say "use this index for that part" for a
+ * collection whose own item documents declare none. The collection document
+ * itself is deliberately not read for any of this: a collection cannot say
+ * that every part has an index (the live 2026 Sentinel-2 item proves parts
+ * differ), so there is nothing here to derive FROM it.
+ */
+function carriedIndexFields(source) {
+  return {
+    ...(source?.indexUrl !== undefined ? { indexUrl: source.indexUrl } : {}),
+    ...(source?.indexes !== undefined ? { indexes: source.indexes } : {}),
+    ...(source?.indexNaming !== undefined ? { indexNaming: source.indexNaming } : {}),
+  };
+}
+
 function deriveSource(collection, assets, originalSource, columns) {
+  return { ...deriveSourceKind(collection, assets, originalSource, columns), ...carriedIndexFields(originalSource) };
+}
+
+function deriveSourceKind(collection, assets, originalSource, columns) {
   const hasPartition = collection['partition:scheme'] === 'hive';
 
   if (hasPartition) {

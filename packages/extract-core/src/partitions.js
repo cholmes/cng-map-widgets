@@ -120,18 +120,98 @@ export async function enumeratePartitions(source, options = {}) {
   throw new CngError(`Unsupported partition enumeration kind: ${enumeration.kind}`, 'DATASET_UNRESOLVED');
 }
 
+/** The one `spec` value an index asset may advertise for this client to consider it. */
+const INDEX_ASSET_SPEC = 'cng-pqidx/1.0';
+
+/**
+ * The index asset of one data asset, bound by key (design doc §8).
+ *
+ * `roles` containing `index` is what makes it findable without knowing a key
+ * convention (and `metadata` beside it keeps any other STAC client from
+ * mistaking it for data). **`cng:indexes` is the binding and it is
+ * required**, not inferred from the key: the live 2026 Sentinel-2 item has
+ * five assets with `roles: ["data"]` and an index beside only one of them,
+ * which is exactly the case a naming convention gets wrong.
+ * `cng:index_spec`, when present, lets a client skip an index whose major
+ * version it does not speak without fetching it.
+ *
+ * @param {Record<string, any>} assets the item's (or mirror row's) assets
+ * @param {string} dataKey the key of the data asset this part is
+ * @returns {any|undefined} the index asset, if there is one for that key
+ */
+function indexAssetFor(assets, dataKey) {
+  for (const asset of Object.values(assets ?? {})) {
+    if (!asset || typeof asset !== 'object') continue;
+    if (!Array.isArray(asset.roles) || !asset.roles.includes('index')) continue;
+    if (asset['cng:indexes'] !== dataKey) continue;
+    const spec = asset['cng:index_spec'];
+    if (spec !== undefined && spec !== INDEX_ASSET_SPEC) continue;
+    if (typeof asset.href !== 'string' || !asset.href) continue;
+    return asset;
+  }
+  return undefined;
+}
+
+/**
+ * Fill an `indexNaming` template from a part's URL. `{stem}` is the URL
+ * minus its final extension, `{name}` the file's basename minus its
+ * extension, `{parent}` the last directory segment (`year=2025`). The last
+ * two exist so an index can be named for a part that lives on ANOTHER host,
+ * which is how this is tested against live data before any publisher
+ * republishes.
+ * @param {string} template @param {string} partUrl @returns {string|null}
+ */
+function fillIndexNaming(template, partUrl) {
+  if (typeof partUrl !== 'string' || !partUrl) return null;
+  let url;
+  try {
+    url = new URL(partUrl);
+  } catch {
+    return null; // not a URL we can read: nothing is guessed from it
+  }
+  const segments = url.pathname.split('/').filter(Boolean);
+  const file = segments[segments.length - 1] ?? '';
+  const name = file.replace(/\.[^.]*$/, '');
+  const parent = segments.length >= 2 ? segments[segments.length - 2] : '';
+  const stem = partUrl.replace(/\.[^./]*$/, '');
+  return template.replaceAll('{stem}', stem).replaceAll('{name}', name).replaceAll('{parent}', parent);
+}
+
 /**
  * The published `cng-pqidx/1.0` index of one part, or `null` for "there is
  * none, do not look" (design doc §8). Nothing here ever makes a request, and
- * nothing guesses: a 404 probe on every part of every dataset that publishes
- * no index is the cost the whole discovery design exists to avoid.
+ * nothing guesses unless a descriptor opted in: a 404 probe on every part of
+ * every dataset that publishes no index is the cost the whole discovery
+ * design exists to avoid.
+ *
+ * In precedence order:
+ *
+ *   1. `part.indexUrl` -- set by enumeration from the item's own index asset,
+ *      or written by hand on a `parquet-set` part. An explicit `null` is an
+ *      answer ("there is none"), not a gap.
+ *   2. `source.indexes[part.url]` -- a map from part URL to index URL. The
+ *      escape hatch for a PARTITIONED source, whose parts a caller never
+ *      writes itself because enumeration produces them, and the thing that
+ *      makes the feature testable against a catalog that declares no indexes
+ *      yet.
+ *   3. `source.indexUrl` -- the sibling form, for `kind: 'parquet'` alone.
+ *      For a part set it would be ambiguous (which part?), so it is ignored
+ *      there rather than quietly applied to the first.
+ *   4. `source.indexNaming` -- an opt-in template. **The one mechanism here
+ *      that can 404**, which is why it is never a default: it exists for a
+ *      catalog whose item documents cannot be edited.
+ *
  * @param {import('./types.js').DatasetPart} part
  * @param {any} source a RESOLVED `DatasetDescriptor.source`
  * @returns {string|null}
  */
 export function indexUrlForPart(part, source) {
-  // Explicit beats everything, and an explicit `null` is an answer.
   if (part?.indexUrl !== undefined) return part.indexUrl ?? null;
+  const fromMap = source?.indexes?.[part?.url];
+  if (typeof fromMap === 'string' && fromMap) return fromMap;
+  if (source?.indexes && part?.url in source.indexes) return source.indexes[part.url] ?? null;
+  if (source?.kind === 'parquet' && source.indexUrl !== undefined) return source.indexUrl ?? null;
+  if (typeof source?.indexNaming === 'string' && source.indexNaming) return fillIndexNaming(source.indexNaming, part?.url);
   return null;
 }
 
@@ -249,9 +329,36 @@ export function resolveMirrorPartUrl(row, mirrorUrl) {
   return href;
 }
 
+/** A mirror row's `assets`, which stac-geoparquet may store as a struct or as a JSON string. */
+function mirrorAssets(row) {
+  const raw = row?.assets;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return raw && typeof raw === 'object' ? raw : undefined;
+}
+
 /** Best-effort mapping of a collection-mirror (STAC-GeoParquet) row to a DatasetPart. */
 function partFromMirrorRow(row, keys, mirrorUrl) {
   const url = resolveMirrorPartUrl(row, mirrorUrl);
+  // The same per-part index binding a STAC item carries (§8). A mirror row's
+  // hrefs are relative to the ITEM's own URL, which the row does not
+  // inherently know -- `resolveMirrorPartUrl` is the whole of that problem --
+  // so the index href is resolved against the data file's resolved URL,
+  // which is the directory it is published beside.
+  const indexAsset = indexAssetFor(mirrorAssets(row), 'data');
+  let indexUrl;
+  if (indexAsset && url) {
+    try {
+      indexUrl = new URL(indexAsset.href, url).toString();
+    } catch {
+      indexUrl = undefined;
+    }
+  }
   const bbox = Array.isArray(row.bbox)
     ? /** @type {[number,number,number,number]} */ (row.bbox)
     : row.bbox
@@ -274,6 +381,7 @@ function partFromMirrorRow(row, keys, mirrorUrl) {
     rowCount: row.row_count ?? row['table:row_count'],
     bytes: row.file_size ?? row.bytes,
     interval: start || end ? [start, end] : undefined,
+    ...(indexUrl ? { indexUrl } : {}),
   };
 }
 
@@ -350,15 +458,20 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
       requests += 1;
       if (!itemRes.ok) continue;
       const item = await itemRes.json();
-      const dataAsset = Object.values(item.assets ?? {}).find((a) => a.roles?.includes('data')) ?? Object.values(item.assets ?? {})[0];
+      const entries = Object.entries(item.assets ?? {});
+      const dataEntry = entries.find(([, a]) => a?.roles?.includes('data')) ?? entries[0];
+      const dataKey = dataEntry?.[0];
+      const dataAsset = dataEntry?.[1];
       // Same relative-href problem one level down: an asset href is
       // relative to the *item's* URL, not the collection's.
       const partUrl = dataAsset?.href ? new URL(dataAsset.href, itemUrl).toString() : undefined;
+      const indexAsset = dataKey === undefined ? undefined : indexAssetFor(item.assets, dataKey);
       parts[i] = {
         url: partUrl,
         bbox: item.bbox,
         interval: [item.properties?.datetime ?? item.properties?.start_datetime ?? null, item.properties?.datetime ?? item.properties?.end_datetime ?? null],
         keys: partUrl ? keysFromHiveUrl(partUrl, keys) : undefined,
+        ...(indexAsset ? { indexUrl: new URL(indexAsset.href, itemUrl).toString() } : {}),
       };
     }
   }

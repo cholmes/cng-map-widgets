@@ -419,7 +419,15 @@ source: {
   // Optional per-file metadata. Supply it and whole files prune with ZERO
   // HTTP requests.
   parts: [
-    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null] },
+    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null],
+      // Optional: a published index of that file's footer (`cng-pqidx/1.0`,
+      // spec-draft/parquet-sidecar.md). One small document instead of the
+      // footer -- 0.4 MB against 7.9 MB on Sentinel-2's 2025 part -- and
+      // the SAME answer: `est.prune`, `est.rows`, `est.readBytes` and the
+      // rows are unchanged, `est.metadataSource` says `'index'`. It may be
+      // on another host; its offsets are absolute. `null` means "there is
+      // none, do not look", which is also what omitting it means.
+      indexUrl: 'https://…/a.pqidx.json' },
   ],
 }
 ```
@@ -832,6 +840,22 @@ Hard rules:
   enumeration reading its `links`).
 - **Do not ask for `assets` in a search of Sentinel-2.** It is a JSON string
   of about 18 KB a row. `layerSpecFor(scene)` finds the one asset it needs.
+- **A part can publish an index of its footer** (`cng-pqidx/1.0`,
+  spec-draft/parquet-sidecar.md): one small JSON document carrying the
+  column-chunk byte ranges and per-row-group statistics a plan needs, in
+  place of the footer — 0.4 MB against 7.9 MB on Sentinel-2's 2025 part, one
+  request instead of three. The answer does not change, only its cost, and
+  `plan.metadataSource` (`'footer' | 'index' | 'mixed'`) says which was
+  used. A collection's items declare theirs as an asset with
+  `roles: ['index']` bound by `cng:indexes`, which costs no extra request
+  because the item document is fetched anyway. For a collection that
+  declares none — every published one today — supply them yourself:
+  `imageryProfile(collection, { baseUrl, indexes: { '<part url>': '<index
+  url>' } })`, or `indexNaming: '{stem}.pqidx.json'` (`{stem}`, `{name}`,
+  `{parent}` are filled from the part's URL, and the template may point at
+  another host, since an index's offsets are absolute). `indexNaming` is the
+  one form that can 404; a miss reads the footer and raises
+  `index-unusable`.
 - `truncated: true` means `limit` cut the list, not that the search failed.
 
 ## Recipe 8 — catalog search over a `collections.parquet`

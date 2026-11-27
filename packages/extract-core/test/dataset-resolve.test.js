@@ -70,3 +70,26 @@ test('resolveDataset: a non-portolan-collection source is returned unchanged, co
   assert.equal(await resolveDataset(descriptor, { fetch: fetchImpl }), descriptor);
   assert.equal(await resolveDataset(descriptor, { fetch: fetchImpl, collectionDocument: {} }), descriptor);
 });
+
+// Design doc §8: the explicit and opt-in index-discovery fields live on the
+// source a CALLER hands in, and resolving a `portolan-collection` replaces
+// that source wholesale -- so they have to be carried, or the only mechanism
+// available for a collection that declares no indexes silently does nothing.
+test('resolveDataset carries indexUrl/indexes/indexNaming from the source it was given onto the one it derives', async () => {
+  const indexes = { 'https://example.test/mock/detections/year=2025/detections.parquet': 'http://localhost:8123/2025.pqidx.json' };
+  const resolved = await resolveDataset(
+    { spec: 'cng-dataset/1.0', id: 'detections', source: { kind: 'portolan-collection', url: COLLECTION_URL, indexes, indexNaming: '{stem}.pqidx.json' } },
+    { collectionDocument: hiveCollection() },
+  );
+  assert.equal(resolved.source.kind, 'hive');
+  assert.deepEqual(resolved.source.indexes, indexes);
+  assert.equal(resolved.source.indexNaming, '{stem}.pqidx.json');
+});
+
+test('resolveDataset adds no index fields to a source that declared none, and never reads them off the collection', async () => {
+  const collection = { ...hiveCollection(), 'cng:index_spec': 'cng-pqidx/1.0', 'cng:index_naming': '{stem}.pqidx.json' };
+  const resolved = await resolveDataset({ spec: 'cng-dataset/1.0', id: 'detections', source: { kind: 'portolan-collection', url: COLLECTION_URL } }, { collectionDocument: collection });
+  assert.ok(!('indexes' in resolved.source));
+  assert.ok(!('indexNaming' in resolved.source));
+  assert.ok(!('indexUrl' in resolved.source));
+});

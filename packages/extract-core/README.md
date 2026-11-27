@@ -844,6 +844,24 @@ learn the partition values:
 `partitionPruneCascade(parts, areaBBoxes, time, explicitPartitions)` are
 exported for direct use.
 
+Each enumerated part may also carry `indexUrl`: the [published index of its
+footer](#a-published-index-of-a-parquet-footer-cng-pqidx10). How a part gets
+one, in precedence order — nothing here is ever a speculative request, and
+nothing is guessed unless a descriptor opts in:
+
+| where | notes |
+|---|---|
+| `parts[].indexUrl` | Explicit, and `null` means "there is none, do not look". Enumeration writes it from a STAC item's index asset; you can also write it by hand on a `parquet-set` part. |
+| a STAC item asset | `roles` containing `index` (`metadata` beside it keeps other STAC clients off it), bound to its data asset by **`cng:indexes: '<data asset key>'`**, optionally declaring `cng:index_spec: 'cng-pqidx/1.0'`. **Zero extra requests**: the item document is fetched to find the data asset anyway. The binding is required, not inferred from the key — the live 2026 Sentinel-2 item has five assets with `roles: ['data']` and an index beside only one of them. A `collection-mirror` row's `assets` (struct or JSON string) is read the same way. |
+| `source.indexes` | `{ '<part url>': '<index url>' }`. The escape hatch for a partitioned source, whose parts you never write yourself, and the way to use the feature against a catalog that declares no indexes yet. |
+| `source.indexUrl` | The sibling form, for `kind: 'parquet'` only. Ambiguous for a part set, so ignored there rather than quietly applied to the first part. |
+| `source.indexNaming` | An opt-in template filled from the part's URL: `{stem}` (the URL minus its extension), `{name}` (the basename minus its extension), `{parent}` (the last directory segment). **The one mechanism that can 404** — a miss reads the footer and raises `index-unusable` — which is why it is never a default. |
+
+A collection-level `cng:index_spec` is deliberately **not** read as
+discovery: a collection cannot say that every part has an index. These
+fields live on the source YOU hand in, and `resolveDataset` carries them
+onto the source it derives from a `portolan-collection`.
+
 ### Formats
 
 | | id | ext | media type | streaming | options |

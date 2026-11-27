@@ -84,7 +84,7 @@ The first layer takes the collection's `id` and `title`; any further layer
 is `<id>:<asset key>`. `bbox` is left off when the collection's extent
 crosses the antimeridian (no single `[w, s, e, n]` box describes it).
 
-## `imageryProfile(collection, { baseUrl, overrides? })`
+## `imageryProfile(collection, { baseUrl, overrides?, indexes?, indexNaming? })`
 
 Reads an imagery collection into what a scene search needs. Synchronous, no
 fetch. It exists because published imagery collections agree on STAC and on
@@ -212,6 +212,36 @@ them, and a footer that fails to open while warming is never fatal and never
 fails or poisons the search that follows. `warm()` with no window, or
 `warm({})`, costs exactly what it always did — the listing, never every
 part's footer opened blindly.
+
+**A part can publish an index of its footer.** `cng-pqidx/1.0`
+(`spec-draft/parquet-sidecar.md`) is a small JSON document beside a parquet
+file carrying the slice of its footer a range-reading client needs: on
+Sentinel-2's 2025 part, 0.4 MB and one request in place of 7.9 MB and three.
+The answer does not change — `plan.prune`, the scenes and their order are
+identical — and `plan.metadataSource` (`'footer' | 'index' | 'mixed'`) says
+which was used. Both `warm()` and `search()` plan from the same thing,
+because `warm()` passes the columns a search reads and an index is used only
+where it covers them.
+
+A collection's items declare their indexes as an asset with
+`roles: ['index']` bound by `cng:indexes`, which costs no extra request.
+**No published collection declares them yet**, so supply them yourself:
+
+```js
+const profile = imageryProfile(collection, {
+  baseUrl: collectionUrl,
+  // Either an exact map from part URL to index URL...
+  indexes: { 'https://…/year=2025/items.parquet': 'http://localhost:8000/items.2025.pqidx.json' },
+  // ...or an opt-in template, filled from each part's URL. `{stem}`, `{name}`
+  // and `{parent}` (the last directory segment, e.g. `year=2025`); it may point
+  // at another host, because an index's offsets are absolute.
+  indexNaming: '{stem}.pqidx.json',
+});
+```
+
+`indexNaming` is the one form that can 404; a miss reads the footer and the
+estimate raises `index-unusable`. Nothing is ever probed speculatively
+otherwise.
 
 **`limit`, `sort` and `scanLimit`.** Rows come in *completion* order — a
 search reads with `deliveryOrder: 'completion'` (extract-core's

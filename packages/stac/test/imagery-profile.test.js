@@ -186,3 +186,21 @@ test('malformed table:columns members and summaries are ignored, not fatal', () 
   assert.equal(p.table.timeColumn, 'datetime');
   assert.equal(p.assets, 'json');
 });
+
+// Design doc §8: a caller's way to supply published parquet-footer indexes
+// for a collection whose items declare none yet. The index may be on another
+// host -- its offsets are absolute -- which is what makes the feature usable
+// (and testable) before anyone republishes.
+test('imageryProfile carries indexes/indexNaming onto the dataset source, and adds nothing when neither is given', () => {
+  const collection = fixture('sentinel-2-c1-l2a');
+  const partUrl = 'https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet';
+  const indexes = { [partUrl]: 'http://localhost:8123/items.2025.pqidx.json' };
+
+  const supplied = imageryProfile(collection, { baseUrl: URLS.s2, indexes, indexNaming: 'http://localhost:8123/{parent}.{name}.pqidx.json' });
+  assert.deepEqual(supplied.dataset.source.indexes, indexes);
+  assert.equal(supplied.dataset.source.indexNaming, 'http://localhost:8123/{parent}.{name}.pqidx.json');
+
+  const plain = imageryProfile(collection, { baseUrl: URLS.s2 });
+  assert.ok(!('indexes' in plain.dataset.source));
+  assert.ok(!('indexNaming' in plain.dataset.source));
+});
