@@ -7,6 +7,7 @@
 import { CngError, CancelledError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { raceAbort } from './plan-cache.js';
+import { parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError } from './parquet-index.js';
 
 /**
  * Map a thrown error to `CancelledError` when the operation's own signal is
@@ -140,16 +141,82 @@ export async function remoteByteLength(url, fetchImpl, opts = {}) {
 }
 
 /**
+ * A published index of this file's footer (`cng-pqidx/1.0`,
+ * spec-draft/parquet-sidecar.md), fetched, parsed and rebuilt into the same
+ * footer-shaped record `openCachedParquetFile`'s loader keeps.
+ *
+ * **Never throws for anything the index got wrong.** Design doc §9.4: an
+ * index that cannot be used is not an error, it is a fallback -- a wrong
+ * `spec`, a malformed document, a 404, a projection it does not cover, all
+ * come back as a `note` and the caller reads the footer instead. The one
+ * thing that does throw is this call's own cancellation, which must not be
+ * mistaken for "the index is no good, read 7.9 MB of footer instead".
+ *
+ * @param {string} indexUrl
+ * @param {typeof fetch} fetchImpl the PLAIN fetch: the index is one small document, so
+ *   `withRequestTimeout`'s whole-body read buys nothing here and `opts.signal` already bounds it.
+ * @param {{ signal?: AbortSignal, indexColumns?: string[] }} opts
+ *   `indexColumns`: the top-level columns this plan needs -- the synchronous coverage
+ *   check of design doc §9.2. Absent means "nothing in particular", which any index covers.
+ * @returns {Promise<{ plan?: object, note?: object }>}
+ */
+async function loadIndexPlan(indexUrl, fetchImpl, opts) {
+  try {
+    const res = await fetchImpl(indexUrl, { cache: 'no-store', signal: opts.signal });
+    if (!res.ok) return { note: { code: 'index-unusable', indexUrl, reason: 'fetch-failed' } };
+    const index = parseParquetIndex(await res.text(), { url: indexUrl });
+    const covered = indexCovers(index, opts.indexColumns ?? []);
+    if (!covered.ok) return { note: { code: 'index-partial', indexUrl, missing: covered.missing } };
+    const metadata = metadataFromIndex(index);
+    return {
+      plan: {
+        metadata,
+        rowGroups: decodeRowGroups(metadata),
+        byteLength: index.file.byte_length,
+        lastModified: index.file.last_modified ?? null,
+        coverage: index.coverage,
+        indexUrl,
+      },
+    };
+  } catch (cause) {
+    const cancelled = cancellationOf(cause, opts.signal, `fetching the published index ${indexUrl}`);
+    if (cancelled) throw cancelled;
+    return { note: { code: 'index-unusable', indexUrl, reason: cause instanceof ParquetIndexError ? cause.reason : 'fetch-failed' } };
+  }
+}
+
+/**
  * Open a remote parquet file: fetch the footer (and the whole file's byte
  * length), return a handle with `{ file, metadata, rowGroups, url }`.
+ *
+ * With `opts.index` -- a resolved `cng-pqidx/1.0` URL; `null`/absent means
+ * "there is none, do not look", and nothing here ever guesses one -- the
+ * plan comes from that one small document instead of the footer: no length
+ * probe (`file.byte_length` is the file's size), no 64 KiB tail, no footer
+ * read. The handle is the same handle, plus `fromIndex`, `coverage` and
+ * `indexUrl`; `decodeRowGroups` and everything downstream of it are
+ * untouched, which is the whole reason the index path rebuilds a
+ * thrift-shaped metadata object rather than inventing an internal shape.
+ *
+ * `opts.indexColumns` is what the plan will read (top-level names). An
+ * index that does not cover all of them is not used -- see §9.2 and
+ * `indexCovers`.
+ *
  * @param {string} url
  * @param {typeof fetch} fetchImpl
- * @param {{ initialFetchSize?: number, signal?: AbortSignal }} [opts]
+ * @param {{ initialFetchSize?: number, signal?: AbortSignal, index?: string|null, indexColumns?: string[] }} [opts]
  */
 export async function openParquetFile(url, fetchImpl, opts = {}) {
   if (opts.cache) return openCachedParquetFile(url, fetchImpl, opts);
   const { hyparquet } = await loadHyparquet();
   const timed = withRequestTimeout(fetchImpl, opts.requestTimeoutMs);
+  /** @type {object|null} */
+  let indexNote = null;
+  if (opts.index) {
+    const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: opts.signal, indexColumns: opts.indexColumns });
+    indexNote = attempt.note ?? null;
+    if (attempt.plan) return indexedHandle(hyparquet, url, attempt.plan, timed, opts, undefined);
+  }
   // The size first, by a ranged request: given it, hyparquet makes no HEAD.
   // With the PLAIN fetch: `timed` reads a whole body before it returns, and
   // the probe's second step is an open-ended range it hangs up on.
@@ -202,7 +269,46 @@ export async function openParquetFile(url, fetchImpl, opts = {}) {
   // `signal` is carried on the handle so `readRows` -- which takes no
   // `fetch`/`signal` of its own, because the AsyncBuffer on `file` already
   // has both bound in -- can still tell a cancelled read from a failed one.
-  return { url, file, metadata, rowGroups, byteLength: file.byteLength, signal: opts.signal };
+  return { url, file, metadata, rowGroups, byteLength: file.byteLength, signal: opts.signal, fromIndex: false, coverage: null, indexUrl: null, indexNote };
+}
+
+/**
+ * A handle over a plan built from a published index.
+ *
+ * The AsyncBuffer is hyparquet's own, exactly as on the footer path:
+ * deliberately NOT a reader of our own, so that every byte range this path
+ * asks for is requested by the same code, in the same shape, as the footer
+ * path's -- which is what makes "an index never changes an answer" testable
+ * rather than merely intended. (Design doc §9.6 suggests the index path
+ * could avoid loading hyparquet at all; the cost of that would be a second
+ * reader implementation on the one path with no footer to check it
+ * against.)
+ *
+ * `sizeCheckedFetch` is bound in for the same reason it is on the cached
+ * footer path, and it matters MORE here: an index is a map of byte offsets
+ * that a publisher regenerates separately from the file it describes, and
+ * nothing probed the file to check them.
+ */
+function indexedHandle(hyparquet, url, plan, timed, opts, cache) {
+  return hyparquet
+    .asyncBufferFromUrl({
+      url,
+      byteLength: plan.byteLength,
+      fetch: sizeCheckedFetch(timed, url, plan, cache),
+      requestInit: { cache: 'no-store', signal: opts.signal },
+    })
+    .then((file) => ({
+      url,
+      file,
+      metadata: plan.metadata,
+      rowGroups: plan.rowGroups,
+      byteLength: plan.byteLength,
+      signal: opts.signal,
+      fromIndex: true,
+      coverage: plan.coverage,
+      indexUrl: plan.indexUrl,
+      indexNote: null,
+    }));
 }
 
 /**
@@ -221,9 +327,18 @@ export async function openParquetFile(url, fetchImpl, opts = {}) {
  */
 async function openCachedParquetFile(url, fetchImpl, opts) {
   const { hyparquet } = await loadHyparquet();
+  const timed = withRequestTimeout(fetchImpl, opts.requestTimeoutMs);
   let loadedHere = false;
-  const shared = opts.cache.footer(url, async (loadSignal) => {
-    loadedHere = true;
+  /** The note of THIS call's own load, if it did one; a cache hit inherits no note. */
+  let loadNote = null;
+  // A file whose index proved stale takes the footer path for the rest of
+  // the cache's window (plan-cache.js's `distrustIndex`), and the caller is
+  // told, because that is the only way to tell a 0.25 MB plan from a
+  // 7.9 MB one after the fact.
+  const trusted = !opts.index || opts.cache.indexTrusted(url);
+  const callNote = opts.index && !trusted ? { code: 'index-unusable', indexUrl: opts.index, reason: 'stale' } : null;
+
+  const loadFooter = async (loadSignal) => {
     // What the host says about the file while its footer is read, kept with
     // the footer: a later read can then tell it is looking at another file.
     let lastModified = null;
@@ -233,24 +348,62 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
       return res;
     };
     const handle = await openParquetFile(url, noting, { initialFetchSize: opts.initialFetchSize, signal: loadSignal });
-    return { metadata: handle.metadata, rowGroups: handle.rowGroups, byteLength: handle.byteLength, lastModified };
+    return { metadata: handle.metadata, rowGroups: handle.rowGroups, byteLength: handle.byteLength, lastModified, coverage: null, indexUrl: null };
+  };
+
+  const shared = opts.cache.footer(url, async (loadSignal) => {
+    loadedHere = true;
+    if (opts.index && trusted) {
+      const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: loadSignal, indexColumns: opts.indexColumns });
+      loadNote = attempt.note ?? null;
+      if (attempt.plan) return attempt.plan;
+    }
+    return loadFooter(loadSignal);
   });
   const footer = await raceAbort(shared, opts.signal, `reading the parquet footer of ${url}`);
+  if (footer.indexUrl) return indexedHandle(hyparquet, url, footer, timed, opts, opts.cache).then((handle) => ({ ...handle, fromCache: !loadedHere, indexNote: callNote ?? loadNote ?? null }));
   const file = await hyparquet.asyncBufferFromUrl({
     url,
     byteLength: footer.byteLength,
-    fetch: sizeCheckedFetch(withRequestTimeout(fetchImpl, opts.requestTimeoutMs), url, footer, opts.cache),
+    fetch: sizeCheckedFetch(timed, url, footer, opts.cache),
     requestInit: { cache: 'no-store', signal: opts.signal },
   });
-  return { url, file, metadata: footer.metadata, rowGroups: footer.rowGroups, byteLength: footer.byteLength, signal: opts.signal, fromCache: !loadedHere };
+  return {
+    url,
+    file,
+    metadata: footer.metadata,
+    rowGroups: footer.rowGroups,
+    byteLength: footer.byteLength,
+    signal: opts.signal,
+    fromCache: !loadedHere,
+    fromIndex: false,
+    coverage: null,
+    indexUrl: null,
+    indexNote: callNote ?? loadNote ?? null,
+  };
 }
 
 /** `context.reason` on the error a read raises when its file is not the one that was planned. */
 export const FILE_CHANGED = 'file-changed';
 
-/** @param {unknown} err */
+/** The same error, when the plan came from a PUBLISHED INDEX that no longer describes the file (design doc §9.4). */
+export const INDEX_STALE = 'index-stale';
+
+/**
+ * "This file is not the one that was planned", however the plan was made.
+ * Both reasons are the same thing to a caller -- drop the plan and try
+ * again -- which is why `queryRows`'s one re-plan and the engine's
+ * read-retry rule both go through this one test.
+ * @param {unknown} err
+ */
 export function isFileChanged(err) {
-  return /** @type {any} */ (err)?.code === 'DATASET_UNRESOLVED' && /** @type {any} */ (err)?.context?.reason === FILE_CHANGED;
+  const e = /** @type {any} */ (err);
+  return e?.code === 'DATASET_UNRESOLVED' && (e?.context?.reason === FILE_CHANGED || e?.context?.reason === INDEX_STALE);
+}
+
+/** Specifically: the plan came from a published index, and the index is stale. @param {unknown} err */
+export function isIndexStale(err) {
+  return /** @type {any} */ (err)?.code === 'DATASET_UNRESOLVED' && /** @type {any} */ (err)?.context?.reason === INDEX_STALE;
 }
 
 /**
@@ -273,22 +426,53 @@ export function isFileChanged(err) {
  * `context.reason: 'file-changed'`, before a byte is decoded. A host that
  * shows neither is covered only by `queryRows` dropping the footers of a
  * query that failed, and by the cache's `maxAgeMs`.
+ *
+ * A plan built from a PUBLISHED INDEX (`plan.indexUrl`) is checked by
+ * exactly the same three tests, against the `file.byte_length` and
+ * `file.last_modified` the index declared, and reports `reason:
+ * 'index-stale'` with the index's own URL on the error. That is the whole
+ * of design doc §6.2's "what a client checks, and what it costs: nothing
+ * extra" -- and the index path has no length probe of its own, so it is the
+ * only thing standing between a regenerated file and a read at the old
+ * offsets. The index is also distrusted for the cache's window, so the
+ * retry this error invites takes the footer path instead of rebuilding the
+ * same wrong plan.
+ *
+ * @param {{ byteLength: number, lastModified?: string|null, indexUrl?: string|null }} plan
+ * @param {import('./plan-cache.js').PlanCache} [cache] absent for an uncached open: there is then no
+ *   shared state to evict or to remember the staleness in, and each call rediscovers it.
  */
-function sizeCheckedFetch(fetchImpl, url, footer, cache) {
-  const plannedBytes = footer.byteLength;
+function sizeCheckedFetch(fetchImpl, url, plan, cache) {
+  const plannedBytes = plan.byteLength;
+  const indexUrl = plan.indexUrl ?? null;
   return async (input, init) => {
     const res = await fetchImpl(input, init);
     const total = /\/(\d+)\s*$/.exec(res.headers?.get?.('content-range') ?? '')?.[1];
     const actualBytes = total === undefined ? null : Number(total);
     const modified = res.headers?.get?.('last-modified') ?? null;
     const resized = res.status === 416 || (actualBytes !== null && actualBytes !== plannedBytes);
-    const rewritten = Boolean(footer.lastModified && modified && modified !== footer.lastModified);
+    const rewritten = Boolean(plan.lastModified && modified && modified !== plan.lastModified);
     if (resized || rewritten) {
-      cache.evict(url);
-      throw new CngError(`${url} changed after it was planned; its footer has been dropped from the cache.`, 'DATASET_UNRESOLVED', {
-        retryable: true,
-        context: { url, reason: FILE_CHANGED, plannedBytes, actualBytes, plannedLastModified: footer.lastModified ?? null, lastModified: modified },
-      });
+      cache?.evict(url);
+      if (indexUrl) cache?.distrustIndex(url);
+      throw new CngError(
+        indexUrl
+          ? `${url} is not the file ${indexUrl} describes; the plan built from that index has been dropped.`
+          : `${url} changed after it was planned; its footer has been dropped from the cache.`,
+        'DATASET_UNRESOLVED',
+        {
+          retryable: true,
+          context: {
+            url,
+            reason: indexUrl ? INDEX_STALE : FILE_CHANGED,
+            plannedBytes,
+            actualBytes,
+            plannedLastModified: plan.lastModified ?? null,
+            lastModified: modified,
+            ...(indexUrl ? { indexUrl } : {}),
+          },
+        },
+      );
     }
     return res;
   };

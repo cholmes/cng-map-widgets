@@ -34,6 +34,8 @@ import { CngError, CancelledError } from '@cngeo/spec';
  * @property {(url: string, load: (signal?: AbortSignal) => Promise<any>) => Promise<any>} footer  A file's footer, by URL.
  *   `load` is given the signal of the load's own time limit; pass it to every request it makes.
  * @property {(url: string) => void} evict   Forget one file's footer.
+ * @property {(url: string) => void} distrustIndex  Stop using this file's published index (it was stale).
+ * @property {(url: string) => boolean} indexTrusted  Whether this file's published index may still be used.
  * @property {() => void} clear              Forget everything.
  * @property {() => { partListings: number, footers: number, hits: number, misses: number }} stats
  */
@@ -51,6 +53,21 @@ export function createPlanCache(options = {}) {
   /** @type {Map<string, { at: number, promise: Promise<any>, settled: boolean }>} */
   const partListings = new Map();
   const footers = new Map();
+  // Files whose PUBLISHED INDEX turned out not to describe the file any
+  // more (parquet-io.js's `sizeCheckedFetch`, `reason: 'index-stale'`).
+  //
+  // Eviction alone is not enough there: the caller's retry would fetch the
+  // same index document again, rebuild the same wrong offsets, and fail the
+  // same way for as long as the publisher took to regenerate it -- which,
+  // measured in the catalog this feature targets, is "minutes to days"
+  // (spec-draft/parquet-sidecar.md §12). So a file that proved its index
+  // stale takes the FOOTER path for `maxAgeMs` -- the same window every
+  // other entry here lives for -- and the next caller is told why
+  // (`index-unusable`, `reason: 'stale'`). `evict()` deliberately does not
+  // clear this: evicting is what a stale index causes, not a reason to
+  // trust it again.
+  /** @type {Map<string, number>} url -> when its index was distrusted. */
+  const distrustedIndexes = new Map();
   let hits = 0;
   let misses = 0;
 
@@ -81,9 +98,20 @@ export function createPlanCache(options = {}) {
     evict(url) {
       footers.delete(url);
     },
+    distrustIndex(url) {
+      distrustedIndexes.set(url, now());
+    },
+    indexTrusted(url) {
+      const at = distrustedIndexes.get(url);
+      if (at === undefined) return true;
+      if (now() - at <= maxAgeMs) return false;
+      distrustedIndexes.delete(url);
+      return true;
+    },
     clear() {
       partListings.clear();
       footers.clear();
+      distrustedIndexes.clear();
     },
     stats: () => ({
       partListings: [...partListings.values()].filter((e) => e.settled).length,
