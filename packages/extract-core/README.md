@@ -591,6 +591,35 @@ A partitioned dataset's footers are per part and can be megabytes each, so
 `columns` is `null` there unless `options.schema: true` asks for the first
 part's. `options.schema: false` never reads a footer.
 
+### `warmParts(dataset, window?, options?) => Promise<{ parts, warmed }>`
+
+`describeDataset` lists a partitioned dataset's parts without reading any of
+their footers — blindly opening every one of Sentinel-2's twelve years would
+cost more than the thing it is meant to save. Once the WINDOW a query will
+actually use is known (a search panel's date fields, say), `warmParts` opens
+just the footer(s) that window selects, so a later `queryRows()`/`estimate()`/
+`download()` call with that exact window finds them already in
+`options.cache` and pays for row reads only.
+
+```js
+const cache = createPlanCache();
+await warmParts(dataset, { time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } }, { fetch, cache });
+// later, with the SAME cache and the SAME window:
+const result = await queryRows(dataset, area, filter, { fetch, cache });   // pays for rows only
+```
+
+- With no `window` (or one with neither `area` nor `time`), nothing beyond
+  the listing itself is opened — this is the "do not warm every part
+  blindly" guarantee, not an oversight.
+- A dataset of one part needs no warming: its footer is read by the first
+  real query regardless.
+- A part whose footer fails to open here (a timeout, a transient 5xx) is not
+  fatal and is not retried by this function — it simply is not in the cache
+  afterwards, so the query that actually needs it reads the footer itself.
+  Nothing `warmParts` does ever rejects.
+- Without `options.cache`, calling this is wasted work: nothing it opens is
+  kept for anything to reuse.
+
 ### `createPlanCache(options?) => PlanCache`
 
 Planning learns which files a dataset is made of and what is in each file's

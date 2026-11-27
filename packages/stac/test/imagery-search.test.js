@@ -7,7 +7,7 @@ import { buildArea, validateLayerSpec } from '@cngeo/spec';
 import { readFileSync } from 'node:fs';
 import { ImagerySearch, sortScenes } from '../src/imagery-search.js';
 import { imageryProfile } from '../src/imagery-profile.js';
-import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL } from './helpers/fake-items.js';
+import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL, S2_URLS } from './helpers/fake-items.js';
 
 const ids = (scenes) => scenes.map((s) => s.id);
 const byId = (scenes, id) => scenes.find((s) => s.id === id);
@@ -235,6 +235,60 @@ test('a failed warm is not remembered: the next search tries again', async () =>
   await assert.rejects(search.search());
   fail = false;
   assert.equal((await search.search()).scenes.length, 8);
+});
+
+// --- warm(window): the footer(s) the first search will need (imagery-first-load fix) ---
+
+test('warm({ time }) prefetches the footer(s) that window needs, so a search with the same window pays for rows only', async () => {
+  const host = allHost();
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await search.warm({ time: window(1, 12) });
+  assert.ok(host.log.length > 0, 'warm actually did something');
+  host.reset();
+  const result = await search.search({ time: window(1, 12) });
+  assert.equal(result.scenes.length, 3);
+  assert.deepEqual(host.overhead(), [], 'listing and footer(s) were already warmed; only row reads remain');
+});
+
+test('warm() with no argument still costs what it always did -- it does not start warming a footer blindly', async () => {
+  const host = allHost();
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await search.warm();
+  const withoutWindow = host.log.length;
+  host.reset();
+  const withWindow = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await withWindow.warm({ time: window(1, 12) });
+  assert.ok(host.log.length >= withoutWindow, 'warming a window does at least as much work as warming nothing');
+});
+
+test('a search starting while warm({ time }) is still in flight shares its footer load, not duplicating it', async () => {
+  const host = allHost({ delayMs: 5 });
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  const warming = search.warm({ time: window(1, 12) });
+  const result = await search.search({ time: window(1, 12) });
+  await warming; // warm() never rejects just because a search already finished its work
+  assert.deepEqual(ids(result.scenes), ['s2-2', 's2-1', 's2-0']);
+  // Nothing outside an ordinary row read was asked for twice: the search
+  // joined warm's own in-flight listing/footer loads instead of repeating them.
+  const counts = new Map();
+  for (const e of host.overhead()) counts.set(e.url, (counts.get(e.url) ?? 0) + 1);
+  for (const [url, n] of counts) assert.equal(n, 1, `${url} was asked for ${n} times, not shared`);
+});
+
+test('a warm({ time }) that fails to open a footer is not fatal, and does not poison the search that follows', async () => {
+  const host = allHost();
+  let failOnce = true;
+  const flaky = (url, init) => {
+    if (failOnce && String(url) === S2_URLS[0]) {
+      failOnce = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return host.fetch(url, init);
+  };
+  const search = new ImagerySearch(s2Profile(), { fetch: flaky });
+  await search.warm({ time: window(1, 12) }); // must not reject
+  const result = await search.search({ time: window(1, 12) });
+  assert.deepEqual(ids(result.scenes), ['s2-2', 's2-1', 's2-0']);
 });
 
 // Phase 2 review, I1: a request that never answers. `search()` awaited the

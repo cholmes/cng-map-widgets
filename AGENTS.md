@@ -804,7 +804,18 @@ Hard rules:
   minutes (`options.maxAgeMs`), so a repeated search pays for row reads
   only. `search.warm()`, when the panel opens, pays for the listing ahead of
   time — and for the footer too only when the items are one file (NAIP,
-  OpenAerialMap), not a partitioned set (Sentinel-2).
+  OpenAerialMap), not a partitioned set (Sentinel-2) **unless you tell it
+  the window**: `search.warm({ time, area? })` additionally opens the
+  footer(s) of whichever parts that window selects (Sentinel-2: usually
+  one year, out of a 12-file listing), so the first `search()` with that
+  SAME window finds the listing AND the footer already cached and pays for
+  row reads only. Call it again with a new window (a changed date field)
+  to warm that one too — a search that starts before a warm finishes
+  shares its in-flight listing/footer loads rather than repeating them,
+  and a footer that fails to open while warming is never fatal and never
+  poisons the search that follows. Omit the window, or call `warm()` with
+  none, and it costs exactly what it always did: the listing, never every
+  part's footer opened blindly.
 - `imageryProfile(collection, { baseUrl })` keeps the `collection` document
   it was handed (`profile.collectionDocument`), and `ImagerySearch` forwards
   it to `resolveDataset`/`enumeratePartitions` instead of fetching

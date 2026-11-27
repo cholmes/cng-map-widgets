@@ -277,9 +277,16 @@ export function createImagerySearchModel(options) {
       return () => listeners.delete(fn);
     },
 
-    /** Prepare the search (resolve the dataset, settle the profile) before the first run. */
-    async warm() {
-      await search.warm?.();
+    /**
+     * Prepare the search (resolve the dataset, settle the profile) before
+     * the first run. `window` (`{ time?, area? }`) is forwarded to
+     * `search.warm()` as-is: for a partitioned dataset, it additionally
+     * prefetches the footer(s) that window selects, so a `run()` with the
+     * same window pays for row reads only. Omitted or `undefined`, this
+     * costs exactly what it always did.
+     */
+    async warm(window) {
+      await search.warm?.(window);
       if (search.profile && search.profile !== state.profile) {
         state.profile = search.profile;
         emit();

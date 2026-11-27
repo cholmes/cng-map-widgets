@@ -183,6 +183,54 @@ export async function listParts(src, options) {
 }
 
 /**
+ * Pre-fetch, for a dataset `describeDataset`/`queryRows` has already (or is
+ * about to) list, what a later call with this exact `window` will need
+ * beyond the listing itself: for a partitioned dataset, the FOOTERS of the
+ * parts that window selects.
+ *
+ * Resolves the dataset and lists its parts exactly as `describeDataset`
+ * does (sharing `options.cache` with it costs nothing extra when both have
+ * already run); the only new work is opening footers, and only when there
+ * is a `window` to narrow by. **With no `window` (or one with neither
+ * `area` nor `time`), nothing is opened** -- blindly reading every part's
+ * footer of a 12-file listing (Sentinel-2's year partitioning) is exactly
+ * what this function exists to avoid; call it again once the window is
+ * known. A dataset of one part needs no warming either: its one footer is
+ * read by the first real query the same way regardless.
+ *
+ * A part whose footer fails to open (a timeout, a transient 5xx) is not
+ * fatal here and is not retried by this function -- it is simply not in
+ * `options.cache` afterwards, so the query that actually needs it reads
+ * the footer itself, the same as if this had never run. Nothing here
+ * rejects.
+ *
+ * @param {import('./types.js').DatasetDescriptor} dataset
+ * @param {{ area?: import('@cngeo/spec').Area|null, time?: import('./types.js').TimeFilter }} [window]
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object, requestTimeoutMs?: number }} [options]
+ *   Warming without `options.cache` is wasted work: nothing opened here is kept for anything to reuse.
+ * @returns {Promise<{ parts: number, warmed: number }>} `warmed`: how many parts' footers this call opened
+ *   (already-cached ones included -- it is an attempt count, not a "newly fetched" count).
+ */
+export async function warmParts(dataset, window = {}, options = {}) {
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const signal = options.signal;
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
+  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
+  const area = window.area ?? null;
+  const time = window.time;
+  if (parts.length <= 1 || (!area && !time)) return { parts: parts.length, warmed: 0 };
+  const areaBBoxes = area ? area.bboxes : null;
+  const { selected } = partitionPruneCascade(parts, areaBBoxes, time, undefined);
+  await Promise.all(
+    selected.map((part) =>
+      openParquetFile(part.url, fetchImpl, { signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs }).catch(() => {}),
+    ),
+  );
+  return { parts: parts.length, warmed: selected.length };
+}
+
+/**
  * A file's real top-level columns, from its footer. `struct` columns carry
  * the names of their direct fields.
  * @param {{ schema: readonly { name: string, num_children?: number }[] }} metadata

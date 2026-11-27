@@ -150,6 +150,8 @@ import { imageryProfile, ImagerySearch } from '@cngeo/stac';
 
 const search = new ImagerySearch(imageryProfile(collection, { baseUrl: collectionUrl }));
 search.warm();                                  // when the search panel opens; optional
+search.warm({ time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } });
+                                                 // also prefetches the footer(s) that window needs
 
 const { scenes, truncated, partial, plan } = await search.search({
   area,                                         // an Area, or omit to search everywhere
@@ -189,12 +191,27 @@ column chunk, so expect about four times as many on a wide table.
 For a *partitioned* collection (hive, `stac-items` enumeration — Sentinel-2),
 resolving the dataset and listing its parts both start from the same
 `collection.json`, and `ImagerySearch` never fetches that document itself: the
-profile carries the document `imageryProfile()` was handed (`profile.collectionDocument`),
-and `warm()`/`search()` forward it straight through to
-`@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions`. A cold search
-of such a collection used to fetch its `collection.json` three times over —
-once for the page's own `imageryProfile()` call, once more to resolve the
-dataset, and once more again to enumerate its parts.
+profile carries the document `imageryProfile()` was handed
+(`profile.collectionDocument`), and `warm()` forwards it straight through to
+`@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions` (`search()`
+itself never needs to: by the time it runs, `warm()` has already resolved the
+dataset and listed its parts, and both are kept in the plan cache). A cold
+search of such a collection used to fetch its `collection.json` three times
+over — once for the page's own `imageryProfile()` call, once more to resolve
+the dataset, and once more again to enumerate its parts.
+
+`warm(window)` goes further: pass it the SAME `{ time, area }` the first
+`search()` call will use (the search panel's own date fields, say) and, for a
+partitioned collection, it also opens the footer(s) of whichever parts that
+window selects — one year out of Sentinel-2's twelve, typically — so that
+first `search()` finds the listing AND the footer already in the plan cache
+and pays for row reads only. Call it again with a new window (the person
+changed a date) to warm that one too: a search that starts before a warm
+finishes shares its in-flight listing/footer loads rather than repeating
+them, and a footer that fails to open while warming is never fatal and never
+fails or poisons the search that follows. `warm()` with no window, or
+`warm({})`, costs exactly what it always did — the listing, never every
+part's footer opened blindly.
 
 **`limit`, `sort` and `scanLimit`.** Rows come in file order, so the newest N
 cannot be had without reading every match. A search therefore reads up to

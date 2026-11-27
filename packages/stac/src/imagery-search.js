@@ -17,7 +17,7 @@
 //      anyway.
 
 import { CngError, validateLayerSpec } from '@cngeo/spec';
-import { queryRows, describeDataset, createPlanCache } from '@cngeo/extract-core';
+import { queryRows, describeDataset, createPlanCache, warmParts } from '@cngeo/extract-core';
 
 /**
  * @typedef {Object} Scene
@@ -224,6 +224,10 @@ export class ImagerySearch {
     this._dataset = null;
     /** @type {Map<string, Promise<Record<string, object>>>} */
     this._items = new Map();
+    /** The window the most recent footer-warming call was for; see `warm()`. */
+    this._footerWarmKey = null;
+    /** @type {Promise<void>|null} */
+    this._footerWarm = null;
   }
 
   /**
@@ -231,9 +235,23 @@ export class ImagerySearch {
    * read its footer and settle the profile against it. Idempotent; a search
    * calls it. Call it yourself when a search panel opens, so the first search
    * does not pay for it. A failure is not remembered.
+   *
+   * With `window` (`{ area?, time? }` -- the same shape `search()` takes),
+   * also opens the footer(s) of whichever parts that window selects, for a
+   * PARTITIONED dataset (Sentinel-2's year files): once this resolves, a
+   * `search()` with the same window finds the listing AND those footers
+   * already in the plan cache, and pays for row reads only. Omit `window`
+   * (or call `warm()` with none) and this costs exactly what it always
+   * did -- the listing, never a part's footer opened blindly. Call it again
+   * with a new window (a changed date field) to warm that one too; a
+   * search that starts before either finishes shares the same underlying
+   * listing/footer loads rather than repeating them (plan-cache.js), and a
+   * footer that fails to open here is never fatal and is simply not in the
+   * cache afterwards -- the search that actually needs it reads it itself.
+   * @param {{ area?: import('@cngeo/spec').Area|null, time?: { start?: string, end?: string } }} [window]
    * @returns {Promise<void>}
    */
-  warm() {
+  warm(window) {
     if (!this._ready) {
       // Under its own time limit, not any one search's signal: a search that
       // is superseded must not undo a preparation the next search needs.
@@ -283,7 +301,28 @@ export class ImagerySearch {
         if (this._ready === ready) this._ready = null;
       });
     }
-    return this._ready;
+    const base = this._ready;
+    const time = window?.time && (window.time.start || window.time.end) ? window.time : undefined;
+    const area = window?.area ?? null;
+    if (!time && !area) return base;
+    // Dedupe repeat calls with the SAME window (the control re-warms on
+    // every date-field change): a window already being warmed, or one
+    // already warmed by the time this is called again, is not warmed a
+    // second time -- `warmParts` itself would no-op on an already-cached
+    // footer anyway, but this also skips resolving/listing again.
+    const key = JSON.stringify({ time: time ?? null, areaId: area?.id ?? null });
+    if (this._footerWarmKey !== key) {
+      this._footerWarmKey = key;
+      this._footerWarm = base.then(
+        () =>
+          warmParts(this._dataset, { area, time }, { cache: this._cache, fetch: this._fetch }).catch(() => {}),
+        () => {}, // the base preparation's own failure is base's to report, not this
+      );
+    }
+    // `base` is awaited directly (not just through the chain above) so its
+    // rejection -- a real failure, e.g. a timeout -- still propagates; a
+    // footer-warming failure never does (see above).
+    return Promise.all([base, this._footerWarm]).then(() => undefined);
   }
 
   /**
@@ -517,6 +556,8 @@ export class ImagerySearch {
     // A cache the host passed in is the host's, and may be serving other searches.
     if (this._ownsCache) this._cache.clear();
     this._ready = null;
+    this._footerWarmKey = null;
+    this._footerWarm = null;
   }
 }
 

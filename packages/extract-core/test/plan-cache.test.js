@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/hyparquet-setup.js';
 import { createPlanCache } from '../src/plan-cache.js';
-import { planRequest } from '../src/estimate.js';
+import { planRequest, warmParts } from '../src/estimate.js';
 import { describeDataset } from '../src/query.js';
 import { openParquetFile, readRows } from '../src/parquet-io.js';
 import { buildParquet, rangeFetch } from './helpers/fake-parquet-host.js';
@@ -279,4 +279,114 @@ test('describeDataset on an unresolved portolan-collection/stac-items source fet
   const plan = await planRequest(portolanDataset, null, filter, { fetch });
   assert.equal(log.filter((u) => u === collectionUrl).length, 1);
   assert.equal(plan.selectedParts.length, 2);
+});
+
+// --- warmParts: the footer of the window the first search will use ---------------
+//
+// `warm()` on a search panel already lists a partitioned dataset's parts
+// ahead of time; it never reads a footer, because blindly opening every
+// part's (Sentinel-2: 12) is worse than the thing it is meant to save. Once
+// the panel knows its date window, though, a FOOTER can be prefetched too --
+// for just the one or two parts that window selects -- so the first real
+// search finds both the listing AND the footer already cached.
+
+function warmHost() {
+  const collectionUrl = 'https://example.invalid/warm/collection.json';
+  const itemUrl = (year) => `https://example.invalid/warm/year=${year}/${year}.json`;
+  // The item's `data` asset href (`./data.parquet`) resolves against the
+  // ITEM's own URL (`enumerateStacItems`), i.e. into the same `year=YYYY/`
+  // directory as the item document itself -- not the top-level `PART(year)`
+  // other tests in this file use.
+  const partUrl = (year) => `https://example.invalid/warm/year=${year}/data.parquet`;
+  const files = new Map([[partUrl(2024), buildParquet({ groups: 3, rowsPerGroup: 4 })], [partUrl(2025), buildParquet({ groups: 2, rowsPerGroup: 4 })]]);
+  const servers = new Map([...files].map(([url, bytes]) => [url, rangeFetch(bytes)]));
+  const log = [];
+  const itemJson = (year) => ({
+    bbox: [-10, -10, 10, 10],
+    properties: { start_datetime: `${year}-01-01T00:00:00Z`, end_datetime: `${year}-12-31T23:59:59Z` },
+    assets: { data: { href: './data.parquet', roles: ['data'] } },
+  });
+  const fetch = async (url, init = {}) => {
+    const u = String(url);
+    log.push(u);
+    if (u === collectionUrl) {
+      return {
+        ok: true,
+        json: async () => ({
+          id: 'warm-years',
+          'partition:scheme': 'hive',
+          'partition:glob': './year=*/*.parquet',
+          'partition:keys': [{ name: 'year', type: 'int32' }],
+          assets: {},
+          links: [{ rel: 'item', href: './year=2024/2024.json' }, { rel: 'item', href: './year=2025/2025.json' }],
+        }),
+      };
+    }
+    if (u === itemUrl(2024)) return { ok: true, json: async () => itemJson(2024) };
+    if (u === itemUrl(2025)) return { ok: true, json: async () => itemJson(2025) };
+    const server = servers.get(u);
+    if (!server) return new Response(null, { status: 404 });
+    return server(url, init);
+  };
+  return {
+    fetch,
+    log,
+    dataset: { spec: 'cng-dataset/1.0', id: 'warm-years', source: { kind: 'portolan-collection', url: collectionUrl } },
+    collectionUrl,
+    itemUrl,
+    partUrl,
+    reset: () => log.splice(0),
+  };
+}
+
+test('warmParts: with a time window, opens only the footer(s) it selects -- not every part', async () => {
+  const h = warmHost();
+  const cache = createPlanCache();
+  // As `ImagerySearch` does: `warm()`'s own `describeDataset` resolves the
+  // dataset and lists its parts once, and everything after it (including
+  // `warmParts` itself) is handed the RESOLVED descriptor, never the
+  // original `portolan-collection` one.
+  const described = await describeDataset(h.dataset, { fetch: h.fetch, cache });
+  h.reset();
+
+  const window2025 = { start: '2025-02-01T00:00:00Z', end: '2025-03-01T00:00:00Z' };
+  const result = await warmParts(described.dataset, { time: window2025 }, { fetch: h.fetch, cache });
+  assert.equal(result.parts, 2);
+  assert.equal(result.warmed, 1, 'only the 2025 part overlaps the window');
+  assert.equal(h.log.filter((u) => u === h.collectionUrl || u === h.itemUrl(2024) || u === h.itemUrl(2025)).length, 0, 'the listing was already cached from warm()');
+  assert.ok(h.log.length > 0, 'some request opened a part footer');
+  assert.ok(h.log.every((u) => u === h.partUrl(2025)), '2024 was never touched');
+
+  // The real plan over the SAME window, with the same resolved dataset,
+  // finds everything already cached.
+  h.reset();
+  const plan = await planRequest(described.dataset, null, { ...filter, time: window2025 }, { fetch: h.fetch, cache });
+  assert.equal(plan.selectedParts.length, 1);
+  assert.deepEqual(h.log, [], 'listing and the one footer were already cached; the real plan costs nothing further');
+});
+
+test('warmParts: with no window, it lists the parts but opens no footer at all', async () => {
+  const h = warmHost();
+  const cache = createPlanCache();
+  const result = await warmParts(h.dataset, undefined, { fetch: h.fetch, cache });
+  assert.equal(result.parts, 2);
+  assert.equal(result.warmed, 0);
+  assert.deepEqual(h.log.slice().sort(), [h.collectionUrl, h.itemUrl(2024), h.itemUrl(2025)].sort(), 'only the listing -- no part footer was opened "blindly"');
+});
+
+test('warmParts: a part whose footer fails to open is not fatal, and does not poison a later search', async () => {
+  const h = warmHost();
+  const cache = createPlanCache();
+  const flaky = async (url, init) => {
+    if (String(url) === h.partUrl(2025)) return new Response(null, { status: 500 });
+    return h.fetch(url, init);
+  };
+  const window2025 = { start: '2025-02-01T00:00:00Z', end: '2025-03-01T00:00:00Z' };
+  const result = await warmParts(h.dataset, { time: window2025 }, { fetch: flaky, cache });
+  assert.equal(result.warmed, 1, 'the attempt still counts -- warmParts does not know or care that it failed');
+  // A real search right after, with the real fetch, still works: the failed
+  // footer load was not kept (plan-cache.js never keeps a rejected load).
+  const plan = await planRequest(h.dataset, null, { ...filter, time: window2025 }, { fetch: h.fetch, cache });
+  assert.equal(plan.selectedParts.length, 1);
+  assert.equal(plan.perPart[0].handle.rowGroups.length, 2);
 });
