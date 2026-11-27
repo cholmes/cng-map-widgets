@@ -155,6 +155,15 @@ const superseded = () => ({ scenes: [], truncated: false, matched: 0, partial: f
  * `described.columns` is the file's real schema when the dataset is one file.
  * For a partitioned dataset no footer has been read, and the columns the
  * collection declared are all there is to go on.
+ *
+ * An entry may name a column WITHOUT saying whether it is a struct: that is
+ * what `@cngeo/extract-core`'s `schemaColumns()` reports when the plan came
+ * from a published index, whose `coverage.file_columns` lists every column
+ * the file holds but describes none of them. A missing `struct` therefore
+ * means "not known", never `false` -- reading it as `false` would decide
+ * that a struct `assets` column is a JSON string and quietly stop a search
+ * reading the assets it could have had. Presence, which is what every other
+ * decision here turns on, is answered correctly either way.
  */
 function settleProfile(profile, described) {
   const real = described.columns ? new Map(described.columns.map((c) => [c.name, c])) : null;
@@ -167,7 +176,13 @@ function settleProfile(profile, described) {
     const interval = settled.table.timeInterval;
     if (interval && !(has(interval.start) && has(interval.end))) delete settled.table.timeInterval;
     const assets = real.get('assets');
-    settled.assets = assets ? (assets.struct ? 'struct' : 'json') : 'unknown';
+    settled.assets = assets
+      ? 'struct' in assets
+        ? assets.struct
+          ? 'struct'
+          : 'json'
+        : profile.assets // the column is there, but this schema does not say how it is encoded
+      : 'unknown';
     if (!settled.displayAsset && assets?.struct) {
       const fields = assets.fields ?? [];
       settled.displayAsset = fields.find((f) => f === 'visual') ?? fields.find((f) => f === 'image') ?? fields[0];
@@ -281,6 +296,10 @@ export class ImagerySearch {
         // `imageryProfile()`) already read. See `resolveDataset`'s doc
         // comment in `@cngeo/extract-core`.
         collectionDocument: this._given.collectionDocument,
+        // What a search will ask for, so that for a single-file item table
+        // this reads the part's published index rather than its footer when
+        // one covers the search -- the same plan the first search will use.
+        columns: this._given.searchColumns,
       }).then((described) => {
         this._dataset = described.dataset;
         this.profile = settleProfile(this._given, described);

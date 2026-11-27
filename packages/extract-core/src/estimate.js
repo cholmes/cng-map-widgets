@@ -302,12 +302,37 @@ export async function warmParts(dataset, window = {}, options = {}) {
 }
 
 /**
- * A file's real top-level columns, from its footer. `struct` columns carry
- * the names of their direct fields.
- * @param {{ schema: readonly { name: string, num_children?: number }[] }} metadata
- * @returns {{ name: string, struct: boolean, fields?: string[] }[]}
+ * A file's real top-level columns. `struct` columns carry the names of their
+ * direct fields.
+ *
+ * Takes an `openParquetFile` HANDLE, because what the file really holds and
+ * what the plan was built from are not the same question once a plan can
+ * come from a published index. An index's schema is PRUNED to the columns it
+ * covers, and reporting that as the file's columns is the hazard design doc
+ * §6.3 was written to close: `@cngeo/stac`'s `settleProfile()` reads this to
+ * delete profile fields whose columns the file does not have, and would
+ * silently narrow a search to the sidecar's nine columns.
+ *
+ * So for an index-built handle this returns `coverage.file_columns` -- the
+ * file's own column list, which the format requires an index to carry
+ * whenever its coverage is partial -- and NEVER the pruned list. Those
+ * entries carry a `name` and nothing else: an index says which columns
+ * exist, not which of them are structs, and a consumer must treat a missing
+ * `struct` as "not known" rather than as `false`. `null` means "not known at
+ * all" (an index without `file_columns`, which only a `complete` one may
+ * omit -- and a complete one's schema is the file's, so that case does not
+ * arise today).
+ *
+ * @param {{ metadata: { schema: readonly { name: string, num_children?: number }[] }, coverage?: object|null }} handle
+ * @returns {{ name: string, struct?: boolean, fields?: string[] }[]|null}
  */
-export function schemaColumns(metadata) {
+export function schemaColumns(handle) {
+  const coverage = /** @type {any} */ (handle)?.coverage;
+  if (coverage) {
+    if (!Array.isArray(coverage.file_columns)) return null;
+    return coverage.file_columns.map((name) => ({ name }));
+  }
+  const metadata = /** @type {any} */ (handle)?.metadata ?? handle;
   return topLevelSchemaColumns(metadata.schema).map((c) => ({ name: c.name, struct: c.isPlainStruct, ...(c.isPlainStruct ? { fields: c.fields } : {}) }));
 }
 
@@ -363,8 +388,22 @@ export async function planRequest(dataset, area, filter, options = {}) {
   let covering = table?.bbox;
   let allRowGroupsTotal = 0;
   const perPart = [];
+  // Design doc §9.2: the coverage check is synchronous, from the declared
+  // table alone, before any request. `null` means this plan's projection is
+  // not knowable without a footer, and no index is used -- see
+  // `projectionFor`.
+  const indexColumns = projectionFor(table, filter, area);
+  /** @type {object[]} */
+  const indexNotes = [];
   for (const part of selectedParts) {
-    const handle = await openParquetFile(part.url, fetchImpl, { signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs });
+    const index = indexColumns ? indexUrlForPart(part, resolved.source) : null;
+    const handle = await openParquetFile(part.url, fetchImpl, {
+      signal,
+      cache: options.cache,
+      requestTimeoutMs: options.requestTimeoutMs,
+      ...(index ? { index, indexColumns } : {}),
+    });
+    if (handle.indexNote) indexNotes.push(handle.indexNote);
     if (!handle.fromCache) requests += 1;
     if (!table) {
       table = inferTableFromSchema(handle.metadata);
@@ -477,6 +516,18 @@ export async function planRequest(dataset, area, filter, options = {}) {
     readColumns,
     readBytes,
     rows,
+    indexNotes,
+    // Which kind of metadata this plan was built from, per design doc §9.5.
+    // Additive: a consumer that ignores it is correct, and it is the only
+    // way an `estimate()` -- which reads no rows, so never reaches the
+    // staleness check on the first read -- can say that its plan is as
+    // trustworthy as the index it came from.
+    metadataSource:
+      perPart.length === 0 || perPart.every((p) => !p.handle.fromIndex)
+        ? 'footer'
+        : perPart.every((p) => p.handle.fromIndex)
+          ? 'index'
+          : 'mixed',
     requests: requests + selectedRowGroups.length, // + one coalesced range read per surviving row group
   };
 }
@@ -695,6 +746,32 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   if (estimatedSeconds > SLOW_DOWNLOAD_SECONDS) {
     warnings.push({ code: 'slow-download', estimatedSeconds });
   }
+  // A published index that was found and not used (design doc §9.4). Both
+  // are informational -- a UI should not show them to an end user -- and
+  // both are FLAT, like every other warning code, so a consumer can switch
+  // on `w.code` without special-casing them. One per index, deduplicated:
+  // a plan over twelve parts should not report the same thing twelve times.
+  const notesSeen = new Set();
+  for (const note of plan.indexNotes ?? []) {
+    const key = `${note.code} ${note.indexUrl}`;
+    if (notesSeen.has(key)) continue;
+    notesSeen.add(key);
+    if (note.code === 'index-partial') {
+      warnings.push({
+        code: 'index-partial',
+        message: `The published index does not cover ${note.missing.join(', ')}, so the file's own footer was read instead.`,
+        indexUrl: note.indexUrl,
+        missing: note.missing,
+      });
+    } else {
+      warnings.push({
+        code: 'index-unusable',
+        message: `A published index was found and not used (${note.reason}); the file's own footer was read instead.`,
+        indexUrl: note.indexUrl,
+        reason: note.reason,
+      });
+    }
+  }
 
   const breaches = [];
   if (plan.rows.max > ceiling.rows) breaches.push('rows');
@@ -714,6 +791,7 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
     files: { total: plan.parts.length, selected: plan.selectedParts.length },
     rowGroups: { total: plan.allRowGroupsTotal, selected: plan.selectedRowGroupsTotal },
     requests: plan.requests,
+    metadataSource: plan.metadataSource ?? 'footer',
     prune: [...plan.partStages, plan.rowGroupBboxStage, plan.rowGroupStatsStage, plan.rowGroupWhereStage],
     columns: plan.outputColumns,
     warnings,

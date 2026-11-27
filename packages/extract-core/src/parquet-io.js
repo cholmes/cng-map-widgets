@@ -581,10 +581,18 @@ function decodeRowGroups(metadata) {
       // for a geometry column -- and because they let us prune files that
       // publish no covering column at all. See prune.js.
       const geo = meta.geospatial_statistics?.bbox;
+      // A published index may also carry the ANTIMERIDIAN SPLIT of the same
+      // extent (`cng-pqidx/1.0` §6.7), which parquet itself cannot express.
+      // Only well-formed boxes are kept, so a malformed document degrades to
+      // the single enclosing bbox rather than pruning on nonsense.
+      const splitRaw = meta.geospatial_statistics?.bbox_split;
+      const split = Array.isArray(splitRaw)
+        ? splitRaw.filter((b) => Array.isArray(b) && b.length === 4 && b.every((v) => typeof v === 'number' && Number.isFinite(v)))
+        : [];
       columns.set(path, {
         statistics: meta.statistics,
         geoStats: geo && [geo.xmin, geo.ymin, geo.xmax, geo.ymax].every((v) => typeof v === 'number' && Number.isFinite(v))
-          ? { xmin: geo.xmin, ymin: geo.ymin, xmax: geo.xmax, ymax: geo.ymax }
+          ? { xmin: geo.xmin, ymin: geo.ymin, xmax: geo.xmax, ymax: geo.ymax, ...(split.length ? { split } : {}) }
           : undefined,
         totalCompressedSize: Number(meta.total_compressed_size ?? 0),
         totalUncompressedSize: Number(meta.total_uncompressed_size ?? 0),

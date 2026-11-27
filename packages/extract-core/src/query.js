@@ -12,7 +12,8 @@
 
 import { CancelledError } from '@cngeo/spec';
 import { createHyparquetEngine } from './engine-hyparquet.js';
-import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema } from './estimate.js';
+import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema, projectionFor } from './estimate.js';
+import { indexUrlForPart } from './partitions.js';
 import { resolveDataset } from './dataset-resolve.js';
 import { decodeWkbGeometry } from './wkb-geometry.js';
 import { isFileChanged, openParquetFile } from './parquet-io.js';
@@ -25,6 +26,8 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  * @property {number} requests   `estimate()`'s model: one request per row group read, plus planning requests
  *   not already paid for through a plan cache. The reader issues one request per column CHUNK, so the real
  *   count is higher (about 4x on Sentinel-2's item table, E14).
+ * @property {'footer'|'index'|'mixed'} metadataSource  Whether this plan was built from the files' own
+ *   footers, from published `cng-pqidx/1.0` indexes, or from some of each.
  * @property {object[]} warnings `estimate()`'s warnings (`no-covering`, `share-alike`, ...), flat.
  */
 
@@ -117,6 +120,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       rowGroups: estimate.rowGroups,
       prune: estimate.prune,
       requests: estimate.requests,
+      metadataSource: estimate.metadataSource,
       warnings: estimate.warnings,
     };
     if (signal?.aborted) throw cancelled();
@@ -190,13 +194,22 @@ export async function queryRows(dataset, area, filter, options = {}) {
  * asked for, and then it describes the first part.
  *
  * @param {import('./types.js').DatasetDescriptor} dataset
- * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean, collectionDocument?: object }} [options]
+ * `options.columns` is what the queries this is preparing for will ask for.
+ * Given it -- and a descriptor that declares its table, so nothing has to be
+ * inferred from a schema -- the one footer this reads can instead be the
+ * part's PUBLISHED INDEX when one covers that projection: 0.25 MB rather
+ * than 7.9 MB, measured, and the same plan the first query will use, so it
+ * is not read twice. `columns` then describes what the FILE holds
+ * (`coverage.file_columns`), never the index's pruned schema -- see
+ * `schemaColumns`.
+ *
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean, collectionDocument?: object, columns?: string[] }} [options]
  *   `collectionDocument`: an already-fetched collection JSON -- see `resolveDataset`'s doc comment. Forwarded
  *   to the `stac-items` enumeration below too, so neither call fetches the collection a second time.
  * @returns {Promise<{
  *   dataset: import('./types.js').DatasetDescriptor,
  *   parts: number,
- *   columns: { name: string, struct: boolean, fields?: string[] }[]|null,
+ *   columns: { name: string, struct?: boolean, fields?: string[] }[]|null,
  *   table: object|null,
  * }>}
  */
@@ -210,11 +223,18 @@ export async function describeDataset(dataset, options = {}) {
   const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
   const readSchema = options.schema ?? parts.length === 1;
   if (!readSchema || parts.length === 0) return { dataset: resolved, parts: parts.length, columns: null, table: resolved.table ?? null };
-  const handle = await openParquetFile(parts[0].url, fetchImpl, { signal, cache: options.cache });
+  const indexColumns = options.columns
+    ? projectionFor(resolved.table, { spec: 'cng-filter/1.0', spatial: { mode: 'intersects' }, columns: { include: options.columns, includeBbox: true } }, null)
+    : null;
+  const handle = await openParquetFile(parts[0].url, fetchImpl, {
+    signal,
+    cache: options.cache,
+    ...(indexColumns ? { index: indexUrlForPart(parts[0], resolved.source), indexColumns } : {}),
+  });
   return {
     dataset: resolved,
     parts: parts.length,
-    columns: schemaColumns(handle.metadata),
+    columns: schemaColumns(handle),
     table: resolved.table ?? inferTableFromSchema(handle.metadata),
   };
 }

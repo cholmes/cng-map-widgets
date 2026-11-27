@@ -264,6 +264,7 @@ statistics. **It never reads a data page.**
 | `prune` | `PruneStage[]` | `{ stage, before, after, basis }` per stage, in order. This is the narration a UI should show. |
 | `columns` | `string[]` | The output projection. |
 | `warnings` | `EstimateWarning[]` | |
+| `metadataSource` | `'footer' \| 'index' \| 'mixed'` | Whether the plan was built from the files' own footers or from published `cng-pqidx/1.0` indexes (below). Additive; ignoring it is correct. |
 | `ceiling` | `{ exceeded, limits, breaches }` | |
 | `elapsedMs` | `number` | |
 
@@ -275,7 +276,14 @@ Warning codes: `no-covering`, `no-statistics`, `single-row-group`,
 `share-alike`, `large-download` (`{ bytes, estimatedSeconds }`, fires over
 `largeDownloadBytes`, 1 GiB by default), `slow-download` (`{ estimatedSeconds
 }`, fires over `SLOW_DOWNLOAD_SECONDS`, 120 s, at an assumed
-`DEFAULT_THROUGHPUT_BYTES_PER_SECOND`, 10 MB/s) — nine codes so far.
+`DEFAULT_THROUGHPUT_BYTES_PER_SECOND`, 10 MB/s), `index-unusable`
+(`{ indexUrl, reason }`, `reason` one of `'spec'` / `'invalid'` /
+`'fetch-failed'` / `'stale'`) and `index-partial` (`{ indexUrl, missing }`) —
+eleven codes so far. The last two are about a part's published
+`cng-pqidx/1.0` index (below): it was found and not used, the footer was read
+instead, and the answer is unchanged. They are informational — a UI should
+not show them to an end user — and they are the only way to tell a 0.25 MB
+plan from a 7.9 MB one after the fact.
 
 Raw passthrough (`output.format: 'parquet-raw'`, below) adds three more:
 `raw-passthrough-unfiltered` (`{ dropped }` — which
@@ -295,8 +303,8 @@ others passed only because they declare none, neither this warning nor any
 other signal fires for the second group — a known gap, not a correctness
 bug.
 
-**All twelve codes above — the nine first, plus these three raw-only ones —
-are FLAT on the warning object**: `w.bytes`, never `w.context.bytes`.
+**All fourteen codes above — the eleven first, plus these three raw-only ones
+— are FLAT on the warning object**: `w.bytes`, never `w.context.bytes`.
 
 Prune stages, in order: `partition` (explicit `filter.partitions`), `part-time`,
 `part-bbox`, `row-group-bbox`, `row-group-stats` (the time column),
@@ -602,6 +610,15 @@ A partitioned dataset's footers are per part and can be megabytes each, so
 `columns` is `null` there unless `options.schema: true` asks for the first
 part's. `options.schema: false` never reads a footer.
 
+With `options.columns` — what the queries this is preparing for will ask for
+— the one metadata read may be the part's [published
+index](#a-published-index-of-a-parquet-footer-cng-pqidx10) rather than its
+footer. `columns` then describes what the FILE holds, from the index's
+`coverage.file_columns`, never the index's pruned schema; those entries carry
+a `name` and no `struct`, because an index says which columns exist and not
+how they are encoded. **Treat a missing `struct` as "not known", never as
+`false`.**
+
 ### `warmParts(dataset, window?, options?) => Promise<{ parts, warmed }>`
 
 `describeDataset` lists a partitioned dataset's parts without reading any of
@@ -630,6 +647,75 @@ const result = await queryRows(dataset, area, filter, { fetch, cache });   // pa
   Nothing `warmParts` does ever rejects.
 - Without `options.cache`, calling this is wasted work: nothing it opens is
   kept for anything to reuse.
+- `options.columns` — the columns the query this is warming for will ask for
+  — is what lets it open a part's [published
+  index](#a-published-index-of-a-parquet-footer-cng-pqidx10) instead of its
+  footer when one covers that projection. Omit it and footers are warmed, as
+  they always were.
+
+### A published index of a parquet footer (`cng-pqidx/1.0`)
+
+A wide parquet file's footer is disproportionately large, and nothing a
+client does can overlap reading it: the 2025 Sentinel-2 part is 6.31 GB with
+a **7,915,056-byte footer**, read as three sequential requests. A publisher
+can instead publish a small JSON document beside the file carrying just the
+slice of that footer a range-reading client needs — the column-chunk byte
+ranges and the per-row-group statistics that decide which row groups to read
+at all. The format is `spec-draft/parquet-sidecar.md`; the real index for the
+nine columns an imagery search reads is **403,399 bytes**, one request.
+
+Nothing is guessed and nothing is speculative: a part uses an index only
+where one is declared (see [Partition enumeration](#partition-enumeration)),
+and a dataset that declares none makes exactly the requests it always made.
+
+The invariant, and the thing the tests defend: **an index never changes an
+answer, only its cost.** For the same query, `prune`, `rows`, `readBytes`,
+`rowGroups`, `columns` and the rows themselves are identical either way;
+`metadataSource` and the request log are what differ.
+
+```js
+const est = await estimate(dataset, area, filter, { fetch, cache });
+est.metadataSource;   // 'index'
+est.warnings;         // 'index-unusable' / 'index-partial' when one was found and NOT used
+```
+
+What it costs you to know:
+
+- **An index is used only when the plan's projection is already known** —
+  that is, when the descriptor declares `table.columns`. Without that, the
+  table itself is inferred from the file's schema, and inferring it from an
+  index's *pruned* schema could change the answer. An index makes a known
+  plan cheaper; it never decides what the plan is.
+- **An index that does not cover every column the plan reads is not used.**
+  The footer is read and `index-partial` names the missing columns. A mixed
+  workload against one part (a 9-column search, then a download of all 57)
+  therefore pays the index once and the footer once.
+- **A missing statistic degrades pruning, never correctness, and never
+  triggers a footer read.** A `where` or time filter on a column the index
+  carries no statistics for keeps every row group it cannot decide and
+  raises the existing `no-statistics`: reading 7.9 MB to prune better is the
+  wrong trade, and the publisher expressed a preference by not carrying it.
+- **An index may be served from another host than the file** — its offsets
+  are absolute — which is what makes it testable before a publisher
+  republishes anything.
+- **`est.readBytes` stays `exact: true`** when the index carries
+  `uncompressed`, and becomes `exact: false` when it does not.
+- **`est.requests` is unchanged**: one metadata request per part either way.
+  The win is bytes and latency, not request depth.
+- **An index is bound to the file it describes** by the byte length and
+  `Last-Modified` it declares, and every range read checks that binding for
+  free, exactly as a kept footer's is checked. A file rewritten since the
+  index was generated fails the first row read as a retryable
+  `DATASET_UNRESOLVED` with `context.reason: 'index-stale'` and the index's
+  URL — and the index is then distrusted for the rest of the cache's window,
+  so the retry takes the footer path rather than rebuilding the same wrong
+  plan. **An `estimate()` reads no rows, so it never reaches that check**: an
+  index-built estimate is as trustworthy as its index, which is what
+  `metadataSource` is there to tell you.
+- `describeDataset` and `warmParts` take `options.columns` — what the queries
+  they are preparing for will ask for — and open whichever of index or footer
+  those queries will actually use. Warming the other one is worse than not
+  warming: the query pays for its own anyway.
 
 ### `createPlanCache(options?) => PlanCache`
 

@@ -29,6 +29,33 @@ export function coveringPaths(covering) {
   };
 }
 
+/**
+ * Every box a row group's geometry is known to lie in: the boxes a
+ * PUBLISHED INDEX split it into when it has them, else the single
+ * enclosing box `rowGroupBBoxFromStats` reads.
+ *
+ * `geometry.bbox_split` (design doc §6.7, decision D8) is the one thing an
+ * index can say that a parquet footer cannot. Parquet has no way to record
+ * two boxes, so a row group whose footprints cross the antimeridian carries
+ * a single bbox that degenerates to -180 … 180 and prunes nothing --
+ * measured as 15 of the 825 row groups of the live 2025 Sentinel-2 part.
+ * A row group is selected when ANY of its boxes meets the area, so a split
+ * only ever narrows the read; it cannot drop a row group the one enclosing
+ * box would have kept but which really does reach the area.
+ *
+ * @param {import('./parquet-io.js').RowGroupInfo} rg
+ * @param {ReturnType<typeof coveringPaths>} paths
+ * @returns {BBox[]|null}
+ */
+export function rowGroupBBoxesFromStats(rg, paths) {
+  if (paths?.native) {
+    const split = rg.columns.get(paths.native)?.geoStats?.split;
+    if (Array.isArray(split) && split.length > 0) return split;
+  }
+  const one = rowGroupBBoxFromStats(rg, paths);
+  return one ? [one] : null;
+}
+
 /** Read a row group's bbox from its covering-column statistics, or null if any stat is missing. @param {import('./parquet-io.js').RowGroupInfo} rg @param {ReturnType<typeof coveringPaths>} paths @returns {BBox|null} */
 export function rowGroupBBoxFromStats(rg, paths) {
   if (!paths) return null;
@@ -97,13 +124,18 @@ export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryCo
 
   const selected = [];
   for (const rg of rowGroups) {
+    // The map keeps the single ENCLOSING box, which is what the selectivity
+    // heuristic models rows with; the selection test uses every box the
+    // statistics give, which for a published index may be an antimeridian
+    // split (`rowGroupBBoxesFromStats`).
     const bbox = rowGroupBBoxFromStats(rg, paths);
     rowGroupBBoxes.set(rg.index, bbox);
-    if (!bbox) {
+    const boxes = rowGroupBBoxesFromStats(rg, paths);
+    if (!boxes) {
       selected.push(rg); // no statistics for this row group: can't prune it, must read it
       continue;
     }
-    if (areaBBoxes.some((abox) => bboxesIntersect(bbox, abox))) selected.push(rg);
+    if (boxes.some((box) => areaBBoxes.some((abox) => bboxesIntersect(box, abox)))) selected.push(rg);
   }
   return {
     selected,

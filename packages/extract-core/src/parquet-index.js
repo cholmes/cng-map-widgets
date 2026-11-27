@@ -377,6 +377,13 @@ export function metadataFromIndex(index) {
         const bbox = index.geometry?.bbox?.[g];
         if (bbox) {
           meta_data.geospatial_statistics = { bbox: { xmin: bbox[0], ymin: bbox[1], xmax: bbox[2], ymax: bbox[3] } };
+          // §6.7's antimeridian split, the one thing this format can say
+          // that a parquet footer cannot. Carried under a key of its own,
+          // deliberately NOT one thrift defines, so nothing can mistake it
+          // for a real `GeospatialStatistics` field; `parquet-io.js`'s
+          // `decodeRowGroups` is what reads it back out.
+          const split = index.geometry?.bbox_split?.[g];
+          if (Array.isArray(split) && split.length > 0) meta_data.geospatial_statistics.bbox_split = split;
         }
       }
       return { file_offset: 0n, meta_data };

@@ -291,11 +291,23 @@ const bufferOf = (bytes) => ({
   slice: async (start, end) => bytes.buffer.slice(bytes.byteOffset + start, bytes.byteOffset + (end ?? bytes.byteLength)),
 });
 
-/** A `cng-pqidx/1.0` document for `bytes`, generated from the file's own real footer. */
-export async function pqidxFor(bytes, href, columns) {
+/**
+ * A `cng-pqidx/1.0` document for `bytes`, generated from the file's own real footer.
+ *
+ * `stats` is worth passing for a STRING time column: the generator's default
+ * set is numeric, temporal and boolean columns, and an ISO-8601 `datetime`
+ * stored as a STRING (this fixture's, OpenAerialMap's) is none of those by
+ * type -- so without naming it, the index carries no time statistics and the
+ * time filter prunes nothing at all. That is a legitimate publisher choice
+ * (design doc D3: prune less, never read the footer for it), but it is not
+ * the choice a real publisher of a scene index would make.
+ */
+export async function pqidxFor(bytes, href, columns, stats) {
   const metadata = await hyparquet.parquetMetadataAsync(bufferOf(bytes), { initialFetchSize: 65_536, geoparquet: false });
   return JSON.parse(
-    JSON.stringify(indexFromMetadata(metadata, { file: { href, byteLength: bytes.byteLength }, ...(columns ? { columns } : {}), generator: 'fake-items' })),
+    JSON.stringify(
+      indexFromMetadata(metadata, { file: { href, byteLength: bytes.byteLength }, ...(columns ? { columns } : {}), ...(stats ? { stats } : {}), generator: 'fake-items' }),
+    ),
   );
 }
 
@@ -303,7 +315,7 @@ export async function pqidxFor(bytes, href, columns) {
 export async function s2IndexedHost(opts) {
   const files = [s2Items([0, 1, 2, 3]), s2Items([4, 5, 6, 7])];
   const resources = { [S2_URLS[0]]: files[0], [S2_URLS[1]]: files[1] };
-  for (let i = 0; i < files.length; i++) resources[S2_INDEX_URLS[i]] = await pqidxFor(files[i], S2_URLS[i]);
+  for (let i = 0; i < files.length; i++) resources[S2_INDEX_URLS[i]] = await pqidxFor(files[i], S2_URLS[i], undefined, ['datetime', 'eo:cloud_cover']);
   for (let i = 0; i < LONS.length; i++) resources[S2_ITEM_URL(i)] = s2ItemJson(i);
   const host = itemsHost(resources, opts);
   return {

@@ -144,6 +144,26 @@ test('a projection the index DOES cover uses it, and a projection of nothing is 
   assert.equal(none.fromIndex, true, 'no projection given: nothing is missing');
 });
 
+test("a published geometry.bbox_split reaches the pruning cascade as the row group's boxes", async () => {
+  const bytes = buildScenes();
+  const doc = await indexDocFor(bytes);
+  // The fixture's geometry column is a plain WKB blob with no native
+  // statistics, so this is the index telling us what the footer could not:
+  // one group's extent as two boxes either side of the antimeridian.
+  doc.geometry = {
+    column: 'geometry',
+    bbox: [[-180, -1, 180, 1], null, null, null],
+    bbox_split: [[[174.2, -1, 180, 1], [-180, -1, -174.1, 1]], null, null, null],
+  };
+  const host = indexedHost(bytes, doc);
+
+  const handle = await openParquetFile(SCENES_URL, host.fetch, { index: INDEX_URL });
+  const stats = handle.rowGroups[0].columns.get('geometry').geoStats;
+  assert.deepEqual([stats.xmin, stats.ymin, stats.xmax, stats.ymax], [-180, -1, 180, 1], 'the enclosing box, as a footer would give it');
+  assert.deepEqual(stats.split, [[174.2, -1, 180, 1], [-180, -1, -174.1, 1]]);
+  assert.equal(handle.rowGroups[1].columns.get('geometry').geoStats, undefined, 'a group with no published bbox has no statistics at all');
+});
+
 // --- staleness: the binding checked for free, on every read (§6.2, §9.4) ---
 
 test('an index whose byte_length is not the file\'s size fails the first row read as retryable index-stale, before anything is decoded', async () => {
