@@ -119,6 +119,45 @@ test('enumeratePartitions: stac-items enumeration resolves relative item and ass
   assert.deepEqual(selected.map((p) => p.keys.year), [2026]);
 });
 
+// Fix (imagery-first-load): a page that already fetched the collection
+// JSON (to build an ImageryProfile, say) must not pay for it a second time
+// just to enumerate a hive/stac-items dataset's parts.
+test('enumeratePartitions: stac-items enumeration uses an already-fetched collection document, skipping its own fetch', async () => {
+  const collectionUrl = 'https://example.test/mock/detections/collection.json';
+  const collectionDocument = {
+    links: [
+      { rel: 'item', href: './year=2025/2025.json' },
+      { rel: 'item', href: './year=2026/2026.json' },
+    ],
+  };
+  const calls = [];
+  const fetchImpl = async (url) => {
+    calls.push(String(url));
+    if (url === collectionUrl) throw new Error('the collection document was supplied; it must not be fetched again');
+    if (url === 'https://example.test/mock/detections/year=2025/2025.json') {
+      return { ok: true, json: async () => ({ bbox: [-10, -10, 10, 10], properties: {}, assets: { data: { href: './detections.parquet', roles: ['data'] } } }) };
+    }
+    if (url === 'https://example.test/mock/detections/year=2026/2026.json') {
+      return { ok: true, json: async () => ({ bbox: [-20, -20, 20, 20], properties: {}, assets: { data: { href: './detections.parquet', roles: ['data'] } } }) };
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const source = {
+    kind: 'hive',
+    scheme: 'hive',
+    glob: 'https://example.test/mock/detections/year=*/*.parquet',
+    keys: [{ name: 'year', type: 'int32' }],
+    enumeration: { kind: 'stac-items', collectionUrl },
+  };
+  const { parts, requests } = await enumeratePartitions(source, { fetch: fetchImpl, collectionDocument });
+  assert.equal(requests, 2, 'only the two item fetches -- zero for the collection itself');
+  assert.equal(calls.includes(collectionUrl), false);
+  assert.deepEqual(
+    parts.map((p) => p.url),
+    ['https://example.test/mock/detections/year=2025/detections.parquet', 'https://example.test/mock/detections/year=2026/detections.parquet'],
+  );
+});
+
 test('enumeratePartitions: cross product over two partition keys', async () => {
   const source = {
     kind: 'hive',

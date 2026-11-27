@@ -43,6 +43,10 @@ import { layersFromCollection } from './layers-from-collection.js';
  * @property {number[]} [bbox]
  * @property {[string|null, string|null]} [temporal]
  * @property {object} dataset   A `DatasetDescriptor`: one parquet file, or the collection itself to resolve.
+ * @property {object} [collectionDocument]  The collection JSON this profile was built from -- `undefined`
+ *   when `dataset.source.kind` is already `'parquet'` (nothing left to resolve). `ImagerySearch` forwards
+ *   it to `@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions`, so neither re-fetches the same
+ *   collection a search's own caller already has in memory.
  * @property {{ idColumn: string, geometryColumn: string, timeColumn?: string, timeInterval?: { start: string, end: string } }} table
  * @property {boolean} columnsKnown   Whether the collection declared its columns (else STAC defaults were assumed).
  * @property {string} [displayAsset]  The item asset key to draw.
@@ -227,6 +231,11 @@ export function imageryProfile(collection, options = {}) {
           attribution: scenes.attribution,
         }
       : { spec: 'cng-dataset/1.0', id: collection.id, title: scenes.title, source: { kind: 'portolan-collection', url: collectionUrl } };
+  // Kept so `ImagerySearch` can hand this exact document to `resolveDataset`/
+  // `enumeratePartitions` instead of fetching `collectionUrl` a second (and
+  // third) time -- only meaningful when there is a collection left to
+  // resolve at all (the `parquet` branch above already has a concrete source).
+  const collectionDocument = scenes.source.items.kind === 'parquet' ? undefined : collection;
 
   const hasInterval = columns ? columns.has('start_datetime') && columns.has('end_datetime') : true;
   const hasInstant = columns ? columns.has('datetime') : true;
@@ -249,6 +258,7 @@ export function imageryProfile(collection, options = {}) {
     ...(scenes.bbox ? { bbox: scenes.bbox } : {}),
     ...(scenes.temporal ? { temporal: scenes.temporal } : {}),
     dataset,
+    ...(collectionDocument ? { collectionDocument } : {}),
     table,
     columnsKnown: Boolean(columns),
     ...(displayAsset ? { displayAsset } : {}),

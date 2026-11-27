@@ -102,6 +102,24 @@ test('Sentinel-2: the dataset is the collection itself, to be resolved into its 
   assert.equal(p.columnsKnown, true);
 });
 
+// Fix (imagery-first-load): a cold search of a hive/`stac-items` collection
+// fetched its collection.json three times -- this page's own fetch, then
+// `resolveDataset`'s, then `enumeratePartitions`'s. The document a search
+// needs to resolve and enumerate this dataset is exactly the one
+// `imageryProfile` was handed in the first place, so it is kept on the
+// profile for `ImagerySearch` to forward instead of re-fetching it.
+test("Sentinel-2: the profile carries the collection document it was built from, for ImagerySearch to reuse", () => {
+  const doc = fixture('sentinel-2-c1-l2a');
+  const p = imageryProfile(doc, { baseUrl: URLS.s2 });
+  assert.equal(p.collectionDocument, doc, 'the exact same object, not a copy -- nothing re-reads it from the network');
+});
+
+test('NAIP: one file needs no collectionDocument -- there is nothing left to resolve', () => {
+  const p = imageryProfile(fixture('naip'), { baseUrl: URLS.naip });
+  assert.equal(p.dataset.source.kind, 'parquet');
+  assert.equal('collectionDocument' in p, false);
+});
+
 test('Sentinel-2: assets are a JSON string and are NOT read by a search', () => {
   // E14: that column is 85% of the file, about 6.5 MB per row group.
   const p = imageryProfile(fixture('sentinel-2-c1-l2a'), { baseUrl: URLS.s2 });

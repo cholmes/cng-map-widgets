@@ -71,8 +71,15 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  *   maxConcurrentRequests?: number,
  *   readRetries?: number,
  *   requestTimeoutMs?: number,
+ *   collectionDocument?: object,
+ *   deliveryOrder?: 'file'|'completion',
  * }} [options]  `requestTimeoutMs` abandons a row read that has not finished in that time (it is then made
  *   again, see `readRetries`). Off by default; set it when the reads are known to be small.
+ *   `collectionDocument`: an already-fetched collection JSON for a `portolan-collection` dataset -- see
+ *   `resolveDataset`'s doc comment; avoids re-fetching it to resolve the dataset and, for a `stac-items`
+ *   enumeration, to list its parts. `deliveryOrder` ('file', the default): `'completion'` hands each row
+ *   group's batch to `onRows`/`onProgress` as soon as it is read rather than holding it for file order --
+ *   see `engine-hyparquet.js`'s module doc comment for what that trades away.
  * @returns {Promise<{ rows: object[], truncated: boolean, plan: QueryPlan }>}
  */
 export async function queryRows(dataset, area, filter, options = {}) {
@@ -94,7 +101,14 @@ export async function queryRows(dataset, area, filter, options = {}) {
   let plannedUrls = [];
   async function attempt() {
     plannedUrls = [];
-    const enginePlan = await engine.plan(dataset, area, effective, { fetch: options.fetch, signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs });
+    const enginePlan = await engine.plan(dataset, area, effective, {
+      fetch: options.fetch,
+      signal,
+      cache: options.cache,
+      requestTimeoutMs: options.requestTimeoutMs,
+      collectionDocument: options.collectionDocument,
+      deliveryOrder: options.deliveryOrder,
+    });
     plannedUrls = enginePlan.plan.perPart.map((p) => p.handle.url);
     const { outputColumns, geometryColumn } = enginePlan.plan;
     const estimate = await finalizeEstimate(enginePlan.plan, area, effective, {});
@@ -114,7 +128,14 @@ export async function queryRows(dataset, area, filter, options = {}) {
         rows.push(...out);
         await options.onRows?.(out);
       },
-      { signal, rowFormat: 'objects', maxConcurrentRequests: options.maxConcurrentRequests, readRetries: options.readRetries, onProgress: options.onProgress },
+      {
+        signal,
+        rowFormat: 'objects',
+        maxConcurrentRequests: options.maxConcurrentRequests,
+        readRetries: options.readRetries,
+        onProgress: options.onProgress,
+        deliveryOrder: options.deliveryOrder,
+      },
     );
     return plan;
   }
@@ -169,7 +190,9 @@ export async function queryRows(dataset, area, filter, options = {}) {
  * asked for, and then it describes the first part.
  *
  * @param {import('./types.js').DatasetDescriptor} dataset
- * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean }} [options]
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean, collectionDocument?: object }} [options]
+ *   `collectionDocument`: an already-fetched collection JSON -- see `resolveDataset`'s doc comment. Forwarded
+ *   to the `stac-items` enumeration below too, so neither call fetches the collection a second time.
  * @returns {Promise<{
  *   dataset: import('./types.js').DatasetDescriptor,
  *   parts: number,
@@ -180,8 +203,11 @@ export async function queryRows(dataset, area, filter, options = {}) {
 export async function describeDataset(dataset, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
-  const resolved = await resolveDataset(dataset, { fetch: fetchImpl, signal });
-  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache });
+  // See `planRequest`'s identical comment: a fresh options object so
+  // `resolveDataset` can write back what it fetched for `listParts` to reuse.
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
+  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
   const readSchema = options.schema ?? parts.length === 1;
   if (!readSchema || parts.length === 0) return { dataset: resolved, parts: parts.length, columns: null, table: resolved.table ?? null };
   const handle = await openParquetFile(parts[0].url, fetchImpl, { signal, cache: options.cache });

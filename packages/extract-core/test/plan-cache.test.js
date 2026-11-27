@@ -232,3 +232,51 @@ test('describeDataset with schema: false never reads a footer', async () => {
   assert.equal(described.columns, null);
   assert.deepEqual(h.log, []);
 });
+
+// --- imagery-first-load fix: resolveDataset followed by enumeration must
+// not fetch the SAME collection document twice, even with no cache and no
+// caller-supplied `collectionDocument` (recipe 7's cold search used to pay
+// for the collection three times over: the page's own fetch, this one, and
+// `enumeratePartitions`'s `stac-items` enumeration re-fetching the same URL
+// to read its `links`). ---
+
+test('describeDataset on an unresolved portolan-collection/stac-items source fetches the collection exactly once', async () => {
+  const collectionUrl = 'https://example.invalid/collection.json';
+  const itemUrl = (year) => `https://example.invalid/year=${year}/${year}.json`;
+  const files = new Map([[PART(2024), buildParquet({ groups: 3, rowsPerGroup: 4 })], [PART(2025), buildParquet({ groups: 2, rowsPerGroup: 4 })]]);
+  const servers = new Map([...files].map(([url, bytes]) => [url, rangeFetch(bytes)]));
+  const log = [];
+  const fetch = async (url, init = {}) => {
+    const u = String(url);
+    log.push(u);
+    if (u === collectionUrl) {
+      return {
+        ok: true,
+        json: async () => ({
+          id: 'two-years',
+          'partition:scheme': 'hive',
+          'partition:glob': './year=*/*.parquet',
+          'partition:keys': [{ name: 'year', type: 'int32' }],
+          assets: {},
+          links: [{ rel: 'item', href: './year=2024/2024.json' }, { rel: 'item', href: './year=2025/2025.json' }],
+        }),
+      };
+    }
+    if (u === itemUrl(2024) || u === itemUrl(2025)) return { ok: true, json: async () => ({ assets: { data: { href: './data.parquet', roles: ['data'] } } }) };
+    const server = servers.get(u);
+    if (!server) return new Response(null, { status: 404 });
+    return server(url, init);
+  };
+  const portolanDataset = { spec: 'cng-dataset/1.0', id: 'two-years', source: { kind: 'portolan-collection', url: collectionUrl } };
+
+  const described = await describeDataset(portolanDataset, { fetch });
+  assert.equal(log.filter((u) => u === collectionUrl).length, 1, 'fetched once, not once by resolveDataset and again by enumeration');
+  assert.equal(described.parts, 2);
+  assert.equal(described.dataset.source.kind, 'hive');
+
+  // Same fix, through `planRequest` (what `estimate()`/`queryRows` use).
+  log.splice(0);
+  const plan = await planRequest(portolanDataset, null, filter, { fetch });
+  assert.equal(log.filter((u) => u === collectionUrl).length, 1);
+  assert.equal(plan.selectedParts.length, 2);
+});

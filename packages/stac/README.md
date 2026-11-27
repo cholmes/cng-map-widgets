@@ -186,6 +186,16 @@ reads only. `onPlan(plan)` fires before any row with what will be read
 `plan.requests` models one request per row group; the reader makes one per
 column chunk, so expect about four times as many on a wide table.
 
+For a *partitioned* collection (hive, `stac-items` enumeration — Sentinel-2),
+resolving the dataset and listing its parts both start from the same
+`collection.json`, and `ImagerySearch` never fetches that document itself: the
+profile carries the document `imageryProfile()` was handed (`profile.collectionDocument`),
+and `warm()`/`search()` forward it straight through to
+`@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions`. A cold search
+of such a collection used to fetch its `collection.json` three times over —
+once for the page's own `imageryProfile()` call, once more to resolve the
+dataset, and once more again to enumerate its parts.
+
 **`limit`, `sort` and `scanLimit`.** Rows come in file order, so the newest N
 cannot be had without reading every match. A search therefore reads up to
 `scanLimit` matching rows (5,000 by default), then sorts, then cuts to

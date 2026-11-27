@@ -44,7 +44,11 @@ function cartesian(arrays) {
 
 /**
  * @param {import('./types.js').HivePartitionedSource|import('./types.js').StacGeoparquetSource} source
- * @param {{ fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object }} [options]
+ *   `collectionDocument`: for a `stac-items` enumeration, the collection JSON
+ *   already fetched (by `resolveDataset`, or by the caller itself) -- used in
+ *   place of fetching `enumeration.collectionUrl` again. See `resolveDataset`'s
+ *   doc comment; `planRequest`/`describeDataset` both forward it automatically.
  * @returns {Promise<{ parts: import('./types.js').DatasetPart[], requests: number }>}
  */
 export async function enumeratePartitions(source, options = {}) {
@@ -106,7 +110,7 @@ export async function enumeratePartitions(source, options = {}) {
   }
 
   if (enumeration.kind === 'stac-items') {
-    return enumerateStacItems(enumeration.collectionUrl, keys, fetchImpl, options.signal);
+    return enumerateStacItems(enumeration.collectionUrl, keys, fetchImpl, options.signal, options.collectionDocument);
   }
 
   if (enumeration.kind === 'bucket-listing') {
@@ -295,12 +299,24 @@ function keysFromHiveUrl(url, keys) {
   return Object.keys(partKeys).length ? partKeys : undefined;
 }
 
-async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal) {
-  const res = await fetchImpl(collectionUrl, { signal });
-  if (!res.ok) throw new CngError(`Collection fetch failed: HTTP ${res.status}`, 'DATASET_UNRESOLVED', { context: { status: res.status, url: collectionUrl } });
-  const collection = await res.json();
+/**
+ * @param {string} collectionUrl
+ * @param {import('./types.js').PartitionKey[]} keys
+ * @param {typeof fetch} fetchImpl
+ * @param {AbortSignal|undefined} signal
+ * @param {object} [collectionDocument] Already-fetched collection JSON; skips the fetch of `collectionUrl` (fix for the
+ *   page-load / `resolveDataset` double fetch -- see `enumeratePartitions`'s doc comment).
+ */
+async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collectionDocument) {
+  let collection = collectionDocument;
+  let requests = 0;
+  if (collection === undefined) {
+    const res = await fetchImpl(collectionUrl, { signal });
+    if (!res.ok) throw new CngError(`Collection fetch failed: HTTP ${res.status}`, 'DATASET_UNRESOLVED', { context: { status: res.status, url: collectionUrl } });
+    collection = await res.json();
+    requests = 1;
+  }
   const itemLinks = (collection.links ?? []).filter((l) => l.rel === 'item').slice(0, STAC_ITEM_CAP);
-  let requests = 1;
   const parts = new Array(itemLinks.length);
   let cursor = 0;
   async function worker() {

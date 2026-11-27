@@ -667,6 +667,19 @@ asset, as OpenAerialMap does — resolves to that file,
 0.4.0 such a collection was reported unsupported. A collection with a `data`
 parquet resolves to that, mirror or no mirror, as it always did.
 
+**`options.collectionDocument`**, when given, is used instead of fetching
+`descriptor.source.url` — the seam for a caller that already has the
+collection JSON in memory (it's what `@cngeo/stac`'s `imageryProfile()` reads
+to build a profile, so `ImagerySearch` passes it straight through instead of
+fetching it again). When it is *not* given and `resolveDataset` has to fetch
+one, the fetched document is written back onto `options.collectionDocument`,
+so `planRequest`/`describeDataset` (both of which resolve the dataset and
+then enumerate its parts in the same call) forward that same document to a
+`stac-items` enumeration instead of fetching the collection a second time.
+Before this, a cold search of a hive/`stac-items` collection fetched its
+`collection.json` three times over: once by the page, once here, and once
+more inside `enumeratePartitions`.
+
 ### `descriptorFromCollection(collection, options?)` / `collectionDownloadSupport(collection, options?)`
 
 The same derivation, **synchronous**, on a collection JSON you already have.

@@ -805,6 +805,14 @@ Hard rules:
   only. `search.warm()`, when the panel opens, pays for the listing ahead of
   time — and for the footer too only when the items are one file (NAIP,
   OpenAerialMap), not a partitioned set (Sentinel-2).
+- `imageryProfile(collection, { baseUrl })` keeps the `collection` document
+  it was handed (`profile.collectionDocument`), and `ImagerySearch` forwards
+  it to `resolveDataset`/`enumeratePartitions` instead of fetching
+  `collectionUrl` again -- so the snippet above, which already fetches the
+  collection itself, issues **zero** further requests for it. Before this,
+  a cold search of a partitioned collection fetched its `collection.json`
+  three times over (this page, `resolveDataset`, and the `stac-items`
+  enumeration reading its `links`).
 - **Do not ask for `assets` in a search of Sentinel-2.** It is a JSON string
   of about 18 KB a row. `layerSpecFor(scene)` finds the one asset it needs.
 - `truncated: true` means `limit` cut the list, not that the search failed.

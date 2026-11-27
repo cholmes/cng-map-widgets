@@ -254,7 +254,16 @@ export class ImagerySearch {
           }, ms);
         }
       });
-      const work = describeDataset(this._given.dataset, { cache: this._cache, fetch: this._fetch, signal: limited ? controller.signal : undefined }).then((described) => {
+      const work = describeDataset(this._given.dataset, {
+        cache: this._cache,
+        fetch: this._fetch,
+        signal: limited ? controller.signal : undefined,
+        // The collection document the profile was already built from, if
+        // any -- so this does not re-fetch what the caller (and
+        // `imageryProfile()`) already read. See `resolveDataset`'s doc
+        // comment in `@cngeo/extract-core`.
+        collectionDocument: this._given.collectionDocument,
+      }).then((described) => {
         this._dataset = described.dataset;
         this.profile = settleProfile(this._given, described);
       });

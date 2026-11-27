@@ -161,7 +161,8 @@ export function inferTableFromSchema(metadata) {
  * loaded without the caller's signal, so a superseded search still leaves it
  * for the next one, and `requests` counts it only for the call that paid.
  * @param {any} src A resolved `DatasetDescriptor.source` (never `portolan-collection`).
- * @param {{ fetch: typeof fetch, signal?: AbortSignal, cache?: import('./plan-cache.js').PlanCache }} options
+ * @param {{ fetch: typeof fetch, signal?: AbortSignal, cache?: import('./plan-cache.js').PlanCache, collectionDocument?: object }} options
+ *   `collectionDocument`: forwarded to `enumeratePartitions` for a `stac-items` enumeration -- see its doc comment.
  * @returns {Promise<{ parts: import('./types.js').DatasetPart[], requests: number }>}
  */
 export async function listParts(src, options) {
@@ -169,11 +170,13 @@ export async function listParts(src, options) {
   if (src.kind === 'parquet-set') return { parts: src.parts ?? src.urls.map((url) => ({ url })), requests: 0 };
   // A source that lists its own parts costs nothing to enumerate, and has no
   // glob or enumeration to tell it from another such source: never cached.
-  if (!options.cache || (Array.isArray(src.parts) && src.parts.length > 0)) return enumeratePartitions(src, { fetch: options.fetch, signal: options.signal });
+  if (!options.cache || (Array.isArray(src.parts) && src.parts.length > 0)) {
+    return enumeratePartitions(src, { fetch: options.fetch, signal: options.signal, collectionDocument: options.collectionDocument });
+  }
   let listedHere = false;
   const shared = options.cache.parts(partListingKey(src), (loadSignal) => {
     listedHere = true;
-    return enumeratePartitions(src, { fetch: options.fetch, signal: loadSignal });
+    return enumeratePartitions(src, { fetch: options.fetch, signal: loadSignal, collectionDocument: options.collectionDocument });
   });
   const en = await raceAbort(shared, options.signal, "listing the dataset's parts");
   return { parts: en.parts, requests: listedHere ? en.requests : 0 };
@@ -194,7 +197,17 @@ export async function planRequest(dataset, area, filter, options = {}) {
   const signal = options.signal;
   let requests = 0;
 
-  const resolved = await resolveDataset(dataset, { fetch: fetchImpl, signal });
+  // `resolveOptions` is a fresh object (not `options` itself): `resolveDataset`
+  // writes the collection document it fetched (if any) back onto it, so the
+  // `listParts` call just below can forward that SAME document to a
+  // `stac-items` enumeration instead of fetching the collection a second
+  // time -- the "within extract-core alone" half of the fix (recipe 7's cold
+  // search used to fetch the collection three times: this page, this
+  // function, and `enumeratePartitions`). `options.collectionDocument` is
+  // the documented seam for a caller that already has the document (e.g.
+  // `ImagerySearch`, which built its profile from one).
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
 
   const requires = requirementsOf(filter, area);
   const engineCapabilities = options.engine?.capabilities ?? ['bbox', 'intersects'];
@@ -213,7 +226,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
   }
 
   // --- partition / part enumeration -------------------------------------
-  const listing = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache });
+  const listing = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
   const parts = listing.parts;
   requests += listing.requests;
 
