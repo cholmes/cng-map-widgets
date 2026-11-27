@@ -213,13 +213,20 @@ fails or poisons the search that follows. `warm()` with no window, or
 `warm({})`, costs exactly what it always did — the listing, never every
 part's footer opened blindly.
 
-**`limit`, `sort` and `scanLimit`.** Rows come in file order, so the newest N
-cannot be had without reading every match. A search therefore reads up to
-`scanLimit` matching rows (5,000 by default), then sorts, then cuts to
-`limit`. `truncated` says there were more matches than `scenes` returned;
-`partial: true` says the read itself stopped at `scanLimit`, so the order is
-over that subset only — narrow the area or the dates. `matched` is how many
-rows were read. `onScenes` batches are unsorted and uncut.
+**`limit`, `sort` and `scanLimit`.** Rows come in *completion* order — a
+search reads with `deliveryOrder: 'completion'` (extract-core's
+`queryRows`), so a scene from a row group that finished reading first
+reaches `onScenes` before one from an earlier, slower row group, rather
+than waiting for its turn — so the newest N cannot be had without reading
+every match either way. A search therefore reads up to `scanLimit`
+matching rows (5,000 by default), then sorts, then cuts to `limit`.
+`truncated` says there were more matches than `scenes` returned;
+`partial: true` says the read itself stopped at `scanLimit` — **by
+completion order, not file order**, so which matches make the cut can
+depend on which row group happened to finish first — and the order of
+what came back is over that subset only; narrow the area or the dates.
+`matched` is how many rows were read. `onScenes` batches are unsorted,
+uncut, and in completion order too.
 
 **A scene's files are resolved when you ask for them**, not for every row.
 `resolveAssets(scene)` returns the first of:

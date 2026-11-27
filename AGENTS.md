@@ -1189,6 +1189,17 @@ after (measured, live, 2026-11-17). Lower the option for a
 file with very large row groups: peak memory is one decoded row group per
 concurrent read.
 
+"Still delivers in row-group order" is the *default*, not the only mode.
+`queryRows`'s (and so `ImagerySearch.search()`'s) internal engine call can
+pass `deliveryOrder: 'completion'`: `onBatch`/`onRows` then fires the
+moment each row group's OWN read finishes, instead of waiting for every
+earlier one to arrive first — which is what let a slow first row group of
+a Sentinel-2 search hold up every scene behind it, even ones already read.
+`download()` and every format writer keep the default (`'file'`): a file's
+row order has to be stable, and `filter.limit` with `'completion'` is
+honoured by *completion* order, not file order (a deliberate difference,
+fine for a search's `scanLimit`, wrong for a download's page of rows).
+
 ### 10. `includeBbox: true` is a no-op without a covering — but `{ kind: 'none' }` no longer means "full scan"
 
 The covering *columns* come from `table.bbox`. On `{ kind: 'none' }` there is

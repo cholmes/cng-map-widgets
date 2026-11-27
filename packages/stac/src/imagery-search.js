@@ -393,6 +393,15 @@ export class ImagerySearch {
         // for good fails all of it. Two more tries, a moment apart (seen
         // live: a host that answered 520 to a read and to its first retry).
         readRetries: 2,
+        // A search sorts its own results (`sortScenes`, after the scan
+        // completes) and has no use for file order, so a slow early row
+        // group should not hold up `onScenes` for every later one that
+        // already finished reading (engine-hyparquet.js's module doc
+        // comment). `scanLimit` (`filter.limit` here) is then satisfied by
+        // completion order rather than file order -- a deliberate trade,
+        // documented there and acceptable for a soft scan ceiling almost
+        // never actually reached by a real search.
+        deliveryOrder: 'completion',
         onPlan: (plan) => {
           if (!stale()) query.onPlan?.(plan);
         },

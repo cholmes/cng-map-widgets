@@ -577,6 +577,17 @@ plan.rowGroups;     // { total: 825, selected: 27 }
   and deliberately not offered as a default for downloads: the limit covers
   the whole response, so a large read on a slow connection would trip it.
   Set it when the reads are known to be small, as a search's are.
+- `options.deliveryOrder: 'completion'` (default `'file'`) hands each row
+  group's batch to `onRows`/`onProgress` the moment ITS OWN read finishes,
+  instead of holding it for a strictly-earlier row group that is still
+  being read — the fix behind `ImagerySearch`'s "first scenes" latency,
+  which sets it. A search sorts its own results and has no use for file
+  order; a download keeps `'file'`, the default, because a written file's
+  row order has to be stable (AGENTS.md pitfall 9). One real consequence:
+  with `'completion'`, `filter.limit`'s cutoff is by *completion* order —
+  "the first `limit` matches found, in whichever order their row groups
+  finished" — not file order. See `engine-hyparquet.js`'s module doc
+  comment for the full reasoning.
 
 ### `describeDataset(dataset, options?) => Promise<{ dataset, parts, columns, table }>`
 
