@@ -458,25 +458,68 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
       requests += 1;
       if (!itemRes.ok) continue;
       const item = await itemRes.json();
-      const entries = Object.entries(item.assets ?? {});
-      const dataEntry = entries.find(([, a]) => a?.roles?.includes('data')) ?? entries[0];
-      const dataKey = dataEntry?.[0];
-      const dataAsset = dataEntry?.[1];
-      // Same relative-href problem one level down: an asset href is
-      // relative to the *item's* URL, not the collection's.
-      const partUrl = dataAsset?.href ? new URL(dataAsset.href, itemUrl).toString() : undefined;
-      const indexAsset = dataKey === undefined ? undefined : indexAssetFor(item.assets, dataKey);
-      parts[i] = {
-        url: partUrl,
-        bbox: item.bbox,
-        interval: [item.properties?.datetime ?? item.properties?.start_datetime ?? null, item.properties?.datetime ?? item.properties?.end_datetime ?? null],
-        keys: partUrl ? keysFromHiveUrl(partUrl, keys) : undefined,
-        ...(indexAsset ? { indexUrl: new URL(indexAsset.href, itemUrl).toString() } : {}),
-      };
+      parts[i] = partsFromStacItem(item, itemUrl, keys);
     }
   }
   await Promise.all(Array.from({ length: Math.min(STAC_ITEM_CONCURRENCY, itemLinks.length) }, worker));
-  return { parts: parts.filter(Boolean), requests };
+  // One item can be several parts, so the slots are flattened in item order:
+  // a part list stays stable across calls, which `partListingKey` and every
+  // `est.files` count depend on.
+  return { parts: parts.flat().filter(Boolean), requests };
+}
+
+/**
+ * The parts of ONE STAC item: one per asset whose `roles` include `data`.
+ *
+ * **Every such asset, not the first.** The live Sentinel-2 C1 item for 2026
+ * has five -- `data` (the year's archive, folded periodically) and `live`,
+ * `live-09`, `live-10`, `live-11` (rolling monthly tails, rewritten daily) --
+ * and they are DISJOINT: each live part is built with `--exclude-ids-from`
+ * the archive, so it holds rows the archive does not. Keeping only the first
+ * meant a search could not return any scene acquired since the last fold,
+ * and said nothing about it: `part-time` pruned against the ITEM's declared
+ * interval, which includes the missing days, while the one file read stopped
+ * two months earlier (spec-draft/parquet-sidecar.md §14).
+ *
+ * An asset's own `start_datetime`/`end_datetime`/`datetime` is its part's
+ * interval when it declares one -- which the real item does, for four of its
+ * five assets, and which is the whole reason a November window can now be
+ * narrowed to the file that holds November. An asset that declares none
+ * falls back to the item's span, so it can never be pruned away wrongly; it
+ * is simply read when it might not have needed to be.
+ *
+ * An item with no `data` role at all keeps the long-standing fallback of its
+ * first asset, which is order-dependent and known to be so.
+ *
+ * @param {any} item @param {string} itemUrl @param {import('./types.js').PartitionKey[]} keys
+ * @returns {import('./types.js').DatasetPart[]}
+ */
+function partsFromStacItem(item, itemUrl, keys) {
+  const entries = Object.entries(item.assets ?? {}).filter(([, a]) => a && typeof a === 'object' && typeof a.href === 'string' && a.href);
+  const dataEntries = entries.filter(([, a]) => Array.isArray(a.roles) && a.roles.includes('data'));
+  const chosen = dataEntries.length > 0 ? dataEntries : entries.slice(0, 1);
+  const itemStart = item.properties?.datetime ?? item.properties?.start_datetime ?? null;
+  const itemEnd = item.properties?.datetime ?? item.properties?.end_datetime ?? null;
+  const out = [];
+  for (const [key, asset] of chosen) {
+    // Same relative-href problem one level down: an asset href is relative
+    // to the *item's* URL, not the collection's.
+    let partUrl;
+    try {
+      partUrl = new URL(asset.href, itemUrl).toString();
+    } catch {
+      continue;
+    }
+    const indexAsset = indexAssetFor(item.assets, key);
+    out.push({
+      url: partUrl,
+      bbox: item.bbox,
+      interval: [asset.datetime ?? asset.start_datetime ?? itemStart, asset.datetime ?? asset.end_datetime ?? itemEnd],
+      keys: keysFromHiveUrl(partUrl, keys),
+      ...(indexAsset ? { indexUrl: new URL(indexAsset.href, itemUrl).toString() } : {}),
+    });
+  }
+  return out;
 }
 
 async function enumerateBucketListing(endpoint, prefix, fetchImpl, signal) {

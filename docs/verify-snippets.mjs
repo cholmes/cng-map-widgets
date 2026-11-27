@@ -1186,8 +1186,12 @@ async function groupAgents() {
       limit: 100,
     };
     const est = await estimate(dataset, area, filter);
-    assert.equal(est.files.total, 12); // one STAC item per year= partition
-    assert.equal(est.files.selected, 1, 'a one-week window selects one year');
+    // One part per `data`-role ASSET, not per STAC item: the current year
+    // publishes its archive plus a rolling file per month since the last
+    // fold, so this count moves over time (17 on 2026-11-27, of which 12
+    // are year archives). Asserted as a floor, deliberately.
+    assert.ok(est.files.total >= 12, `expected at least one part per year= partition, got ${est.files.total}`);
+    assert.equal(est.files.selected, 1, 'a one-week window in 2025 selects one part');
     assert.ok(!est.columns.includes('assets'), 'the fat assets column is not in the projection');
     assert.deepEqual(est.columns, ['id', 'datetime', 'eo:cloud_cover', 'geometry']);
     // This collection's `bbox` column is a LIST, not a struct covering, so

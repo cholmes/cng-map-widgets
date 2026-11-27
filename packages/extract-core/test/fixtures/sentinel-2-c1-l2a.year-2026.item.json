@@ -1,0 +1,140 @@
+{
+  "type": "Feature",
+  "stac_version": "1.1.0",
+  "stac_extensions": [
+    "https://stac-extensions.github.io/table/v1.2.0/schema.json",
+    "https://stac-extensions.github.io/file/v2.1.0/schema.json"
+  ],
+  "id": "2026",
+  "collection": "sentinel-2-c1-l2a",
+  "bbox": [
+    -180.0,
+    -82.853,
+    180.0,
+    82.8215
+  ],
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+      [
+        [
+          -180.0,
+          -82.853
+        ],
+        [
+          180.0,
+          -82.853
+        ],
+        [
+          180.0,
+          82.8215
+        ],
+        [
+          -180.0,
+          82.8215
+        ],
+        [
+          -180.0,
+          -82.853
+        ]
+      ]
+    ]
+  },
+  "properties": {
+    "title": "Sentinel-2 Collection 1 L2A scenes, 2026",
+    "datetime": null,
+    "start_datetime": "2026-01-01T00:04:48.157Z",
+    "end_datetime": "2026-11-27T02:25:06.828Z",
+    "table:row_count": 4751247,
+    "s2:platforms": [
+      "sentinel-2a",
+      "sentinel-2b",
+      "sentinel-2c"
+    ]
+  },
+  "assets": {
+    "data": {
+      "href": "./items.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "2026 scenes, GeoParquet 2.0",
+      "description": "The archive of the year: every scene the last fold merged into one file. GeoParquet 2.0, with a native Parquet GEOMETRY column in OGC:CRS84 and one row per upstream Earth Search item.",
+      "roles": [
+        "data"
+      ],
+      "start_datetime": "2026-01-01T00:04:48.157Z",
+      "end_datetime": "2026-09-21T22:31:59.036Z",
+      "table:row_count": 3836310,
+      "file:size": 4760938834
+    },
+    "live": {
+      "href": "./live.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "Rolling tail from before the monthly live parts, emptied by the first refresh that wrote them",
+      "description": "The tail this collection published before the monthly live parts. The first refresh that wrote those parts emptied it, and it stays in the bucket with zero rows. GeoParquet 2.0, with a native Parquet GEOMETRY column in OGC:CRS84 and one row per upstream Earth Search item.",
+      "roles": [
+        "data"
+      ],
+      "table:row_count": 0,
+      "file:size": 1857
+    },
+    "live-09": {
+      "href": "./live-09.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "September 2026 tail, refreshed daily since the last fold",
+      "description": "The rolling tail for September: the scenes the daily refresh fetched for that month since the last fold. The fold merges this file into the archive of the year and leaves it with zero rows. GeoParquet 2.0, with a native Parquet GEOMETRY column in OGC:CRS84 and one row per upstream Earth Search item.",
+      "roles": [
+        "data"
+      ],
+      "start_datetime": "2026-09-21T06:52:31.942Z",
+      "end_datetime": "2026-09-30T23:59:58.256Z",
+      "table:row_count": 139212,
+      "file:size": 210914244
+    },
+    "live-10": {
+      "href": "./live-10.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "October 2026 tail, refreshed daily since the last fold",
+      "description": "The rolling tail for October: the scenes the daily refresh fetched for that month since the last fold. The fold merges this file into the archive of the year and leaves it with zero rows. GeoParquet 2.0, with a native Parquet GEOMETRY column in OGC:CRS84 and one row per upstream Earth Search item.",
+      "roles": [
+        "data"
+      ],
+      "start_datetime": "2026-10-01T00:00:03.237Z",
+      "end_datetime": "2026-10-31T23:58:59.114Z",
+      "table:row_count": 435653,
+      "file:size": 639786813
+    },
+    "live-11": {
+      "href": "./live-11.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "November 2026 tail, refreshed daily since the last fold",
+      "description": "The rolling tail for November: the scenes the daily refresh fetched for that month since the last fold. The fold merges this file into the archive of the year and leaves it with zero rows. GeoParquet 2.0, with a native Parquet GEOMETRY column in OGC:CRS84 and one row per upstream Earth Search item.",
+      "roles": [
+        "data"
+      ],
+      "start_datetime": "2026-11-01T00:07:54.307Z",
+      "end_datetime": "2026-11-27T02:25:06.828Z",
+      "table:row_count": 340072,
+      "file:size": 500279140
+    }
+  },
+  "links": [
+    {
+      "rel": "root",
+      "href": "../../catalog.json",
+      "type": "application/json",
+      "title": "Sentinel-2 L2A STAC-GeoParquet Mirror"
+    },
+    {
+      "rel": "parent",
+      "href": "../collection.json",
+      "type": "application/json",
+      "title": "Sentinel-2 Collection 1 L2A scenes (item index)"
+    },
+    {
+      "rel": "collection",
+      "href": "../collection.json",
+      "type": "application/json",
+      "title": "Sentinel-2 Collection 1 L2A scenes (item index)"
+    }
+  ]
+}

@@ -399,7 +399,10 @@ const filter = {
 };
 
 const est = await estimate(dataset, area, filter);
-est.files;        // { total: 12, selected: 1 }
+est.files;        // { total: 17, selected: 1 } <- one part per `data`-role ASSET, not per
+                  //    item: this collection's current year publishes the year's archive
+                  //    plus a rolling monthly file per month since the last fold, and they
+                  //    hold different scenes. The count therefore moves over time.
 est.rowGroups;    // { total: 825, selected: 27 } -- pruned by the geometry's
                   //    native GeospatialStatistics (see pitfall 10)
 est.requests;     // 28  <- was 838 before native statistics were read
