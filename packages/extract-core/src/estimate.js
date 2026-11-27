@@ -4,7 +4,7 @@
 
 import { CngError } from '@cngeo/spec';
 import { resolveDataset } from './dataset-resolve.js';
-import { enumeratePartitions, partitionPruneCascade } from './partitions.js';
+import { enumeratePartitions, partitionPruneCascade, indexUrlForPart } from './partitions.js';
 import { openParquetFile } from './parquet-io.js';
 import { raceAbort, partListingKey } from './plan-cache.js';
 import { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, readBytesForRowGroups, coveringPaths, avgColumnBytesPerRow } from './prune.js';
@@ -183,6 +183,58 @@ export async function listParts(src, options) {
 }
 
 /**
+ * The top-level columns a plan will need from a part's METADATA: everything
+ * it will read, plus everything the pruning cascade reads statistics from.
+ *
+ * This is design doc §9.2's coverage check: synchronous, footer-free, and
+ * computed before any request, so an index whose coverage falls short is
+ * never used (and, where the coverage is already known from the plan cache,
+ * never even fetched).
+ *
+ * `null` means "cannot be computed without reading a footer", which every
+ * caller reads as "do not use an index for this part". That happens when
+ * the descriptor does not declare its columns: `planRequest` then takes
+ * `allColumns` from the file's own schema and `inferTableFromSchema` guesses
+ * the table from it -- and guessing a table from an index's PRUNED schema
+ * could change the answer (a different geometry column, a `bbox` covering
+ * that is not there), which hard rule 4 of the format forbids outright. An
+ * index is for making a known plan cheaper, never for deciding what the
+ * plan is.
+ *
+ * The geometry column is always included even when the output does not want
+ * it: its native `GeospatialStatistics` are what prune 825 row groups to 21
+ * on the collection this feature was built for.
+ *
+ * @param {import('./types.js').DatasetTable|undefined} table a RESOLVED descriptor's table
+ * @param {import('./types.js').FilterSpec} filter
+ * @param {import('@cngeo/spec').Area|null} area
+ * @returns {string[]|null}
+ */
+export function projectionFor(table, filter, area) {
+  if (!table || !Array.isArray(table.columns) || table.columns.length === 0) return null;
+  const geometryColumn = table.geometryColumn ?? 'geometry';
+  const covering = table.bbox;
+  const bboxCols = bboxColumnNames(covering);
+  const allColumns = table.columns.map((c) => (typeof c === 'string' ? c : c?.name)).filter(Boolean);
+  if (allColumns.length === 0) return null;
+  const outputColumns = resolveOutputColumns(filter.columns, allColumns, geometryColumn, bboxCols);
+  const needsGeometryForFilter = geometryNeededForFilter(area, covering, filter.spatial ?? { mode: 'intersects' });
+  const readColumns = resolveReadColumns(outputColumns, filter, table.timeColumn ?? null, bboxCols, geometryColumn, needsGeometryForFilter, table.timeInterval ?? null);
+  return [
+    ...new Set([
+      ...readColumns,
+      geometryColumn,
+      ...bboxCols,
+      ...(table.timeColumn ? [table.timeColumn] : []),
+      ...(table.timeInterval ? [table.timeInterval.start, table.timeInterval.end] : []),
+      // A `where` on a struct field (`bbox.xmin`) prunes from the struct's
+      // own leaf statistics, so it is the TOP-LEVEL column that must be covered.
+      ...(filter.where ?? []).map((w) => String(w.col).split('.')[0]),
+    ]),
+  ].filter(Boolean);
+}
+
+/**
  * Pre-fetch, for a dataset `describeDataset`/`queryRows` has already (or is
  * about to) list, what a later call with this exact `window` will need
  * beyond the listing itself: for a partitioned dataset, the FOOTERS of the
@@ -206,8 +258,13 @@ export async function listParts(src, options) {
  *
  * @param {import('./types.js').DatasetDescriptor} dataset
  * @param {{ area?: import('@cngeo/spec').Area|null, time?: import('./types.js').TimeFilter }} [window]
- * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object, requestTimeoutMs?: number }} [options]
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object, requestTimeoutMs?: number, columns?: string[] }} [options]
  *   Warming without `options.cache` is wasted work: nothing opened here is kept for anything to reuse.
+ *   `columns`: the columns the search this is warming for will ask for (`filter.columns.include`).
+ *   It is what lets warming open the same thing the search will -- a part's published INDEX when
+ *   that covers the projection, its footer when it does not. Warming the wrong one of the two
+ *   throws the whole benefit away: the search then pays for the other anyway. Omit it and warming
+ *   opens footers, exactly as it did before indexes existed.
  * @returns {Promise<{ parts: number, warmed: number }>} `warmed`: how many parts' footers this call opened
  *   (already-cached ones included -- it is an attempt count, not a "newly fetched" count).
  */
@@ -222,9 +279,23 @@ export async function warmParts(dataset, window = {}, options = {}) {
   if (parts.length <= 1 || (!area && !time)) return { parts: parts.length, warmed: 0 };
   const areaBBoxes = area ? area.bboxes : null;
   const { selected } = partitionPruneCascade(parts, areaBBoxes, time, undefined);
+  // The same filter shape the search will build, so `projectionFor` here and
+  // in `planRequest` cannot disagree about what the search needs.
+  const filterLike = {
+    spec: 'cng-filter/1.0',
+    spatial: { mode: 'intersects' },
+    ...(time ? { time } : {}),
+    ...(options.columns ? { columns: { include: options.columns, includeBbox: true } } : {}),
+  };
+  const indexColumns = options.columns ? projectionFor(resolved.table, filterLike, area) : null;
   await Promise.all(
     selected.map((part) =>
-      openParquetFile(part.url, fetchImpl, { signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs }).catch(() => {}),
+      openParquetFile(part.url, fetchImpl, {
+        signal,
+        cache: options.cache,
+        requestTimeoutMs: options.requestTimeoutMs,
+        ...(indexColumns ? { index: indexUrlForPart(part, resolved.source), indexColumns } : {}),
+      }).catch(() => {}),
     ),
   );
   return { parts: parts.length, warmed: selected.length };

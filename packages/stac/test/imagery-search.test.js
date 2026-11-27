@@ -7,7 +7,7 @@ import { buildArea, validateLayerSpec } from '@cngeo/spec';
 import { readFileSync } from 'node:fs';
 import { ImagerySearch, sortScenes } from '../src/imagery-search.js';
 import { imageryProfile } from '../src/imagery-profile.js';
-import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL, S2_URLS } from './helpers/fake-items.js';
+import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, s2IndexedHost, s2IndexedProfile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL, S2_URLS } from './helpers/fake-items.js';
 
 const ids = (scenes) => scenes.map((s) => s.id);
 const byId = (scenes, id) => scenes.find((s) => s.id === id);
@@ -544,4 +544,14 @@ test('sortScenes: newest first by default, nulls last in either direction, ties 
   assert.deepEqual(ids(sortScenes(scenes, { by: 'eo:cloud_cover', order: 'asc' })), ['d', 'a', 'c', 'b']);
   assert.deepEqual(ids(sortScenes(scenes, { by: 'eo:cloud_cover', order: 'desc' })), ['a', 'c', 'd', 'b']);
   assert.deepEqual(ids(scenes), ['a', 'b', 'c', 'd'], 'the input is not reordered');
+});
+
+// --- warm() over parts that publish a cng-pqidx index -------------------------------
+
+test('warm({ time }) over parts with a published index opens the INDEXES, and reads no footer', async () => {
+  const host = await s2IndexedHost();
+  const search = new ImagerySearch(s2IndexedProfile(), { fetch: host.fetch });
+  await search.warm({ time: window(1, 12) });
+  assert.equal(host.indexRequests(), 2, 'one small document per part the window selects');
+  assert.deepEqual(host.parquetOverhead(), [], 'and not one byte of either file was read to plan it');
 });

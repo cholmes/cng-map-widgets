@@ -121,6 +121,21 @@ export async function enumeratePartitions(source, options = {}) {
 }
 
 /**
+ * The published `cng-pqidx/1.0` index of one part, or `null` for "there is
+ * none, do not look" (design doc §8). Nothing here ever makes a request, and
+ * nothing guesses: a 404 probe on every part of every dataset that publishes
+ * no index is the cost the whole discovery design exists to avoid.
+ * @param {import('./types.js').DatasetPart} part
+ * @param {any} source a RESOLVED `DatasetDescriptor.source`
+ * @returns {string|null}
+ */
+export function indexUrlForPart(part, source) {
+  // Explicit beats everything, and an explicit `null` is an answer.
+  if (part?.indexUrl !== undefined) return part.indexUrl ?? null;
+  return null;
+}
+
+/**
  * The path forms an absolute URI could be compared by, most specific first.
  *
  * Two forms, because the same file's `s3://` and `https://` spellings put

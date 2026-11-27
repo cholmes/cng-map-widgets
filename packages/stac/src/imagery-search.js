@@ -315,7 +315,15 @@ export class ImagerySearch {
       this._footerWarmKey = key;
       this._footerWarm = base.then(
         () =>
-          warmParts(this._dataset, { area, time }, { cache: this._cache, fetch: this._fetch }).catch(() => {}),
+          // `columns` is what a search will ask for, and it is what decides
+          // whether a part's PUBLISHED INDEX can answer it (0.25 MB) or its
+          // footer must be read (7.9 MB, measured on Sentinel-2's 2025
+          // part). Warming the wrong one of the two is worse than not
+          // warming at all: the search then pays for the other anyway. It
+          // is read from `this.profile`, which `base` has by now settled
+          // against the item table, so it is the same list `search()` will
+          // put in `filter.columns.include`.
+          warmParts(this._dataset, { area, time }, { cache: this._cache, fetch: this._fetch, columns: this.profile.searchColumns }).catch(() => {}),
         () => {}, // the base preparation's own failure is base's to report, not this
       );
     }

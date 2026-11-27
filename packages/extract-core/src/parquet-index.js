@@ -407,9 +407,21 @@ export function metadataFromIndex(index) {
  * @returns {{ ok: true } | { ok: false, missing: string[] }}
  */
 export function indexCovers(index, columns) {
-  const have = new Set(index.coverage.columns);
-  const missing = columns.filter((c) => !have.has(c));
+  const missing = coverageMisses(index.coverage, columns);
   return missing.length ? { ok: false, missing } : { ok: true };
+}
+
+/**
+ * The same test against a bare `coverage` block, for a caller that kept the
+ * coverage of a plan it built earlier and no longer has the document
+ * (plan-cache.js keeps exactly that, per design doc §9.3).
+ * @param {{ columns: string[] }|null|undefined} coverage
+ * @param {string[]} columns
+ * @returns {string[]} the columns `coverage` does not name; empty when it covers them all.
+ */
+export function coverageMisses(coverage, columns) {
+  const have = new Set(coverage?.columns ?? []);
+  return columns.filter((c) => !have.has(c));
 }
 
 // ---------------------------------------------------------------------------

@@ -16,6 +16,8 @@ import { planRequest, warmParts } from '../src/estimate.js';
 import { describeDataset } from '../src/query.js';
 import { openParquetFile, readRows } from '../src/parquet-io.js';
 import { buildParquet, rangeFetch } from './helpers/fake-parquet-host.js';
+import { buildScenes } from './helpers/scenes-fixture.js';
+import { indexDocFor } from './helpers/pqidx-fixture.js';
 
 const LISTING = 'https://example.invalid/values.json';
 const PART = (year) => `https://example.invalid/year=${year}/data.parquet`;
@@ -389,4 +391,158 @@ test('warmParts: a part whose footer fails to open is not fatal, and does not po
   const plan = await planRequest(h.dataset, null, { ...filter, time: window2025 }, { fetch: h.fetch, cache });
   assert.equal(plan.selectedParts.length, 1);
   assert.equal(plan.perPart[0].handle.rowGroups.length, 2);
+});
+
+// --- a published index in the cache (design doc §9.3, §16 step 5) ----------------
+//
+// The cached value gains `coverage`: null for a real footer, the index's
+// `coverage` block for a plan built from one. That is what lets a caller
+// whose projection exceeds a kept index's coverage be upgraded to the
+// footer -- synchronously, with no index fetch -- and leaves the FOOTER
+// cached so the next such caller pays nothing.
+
+/** Two parquet parts, each with its own published index served from another host. */
+async function indexHost({ columns } = {}) {
+  const files = new Map([
+    [PART(2024), buildScenes({ groups: 3 })],
+    [PART(2025), buildScenes({ groups: 2 })],
+  ]);
+  const indexUrl = (year) => `https://index.invalid/year=${year}.pqidx.json`;
+  const docs = new Map();
+  for (const [url, bytes] of files) {
+    const year = /year=(\d+)/.exec(url)[1];
+    docs.set(indexUrl(year), await indexDocFor(bytes, { href: url, ...(columns ? { columns } : {}) }));
+  }
+  const servers = new Map([...files].map(([url, bytes]) => [url, rangeFetch(bytes)]));
+  const log = [];
+  const fetch = async (url, init = {}) => {
+    const u = String(url);
+    log.push(u);
+    if (docs.has(u)) return new Response(JSON.stringify(docs.get(u)), { status: 200 });
+    const server = servers.get(u);
+    if (!server) return new Response(null, { status: 404 });
+    return server(url, init);
+  };
+  return {
+    fetch,
+    log,
+    indexUrl,
+    parts: [
+      { url: PART(2024), indexUrl: indexUrl(2024), interval: ['2024-01-01T00:00:00Z', '2024-12-31T00:00:00Z'] },
+      { url: PART(2025), indexUrl: indexUrl(2025), interval: ['2025-01-01T00:00:00Z', '2025-12-31T00:00:00Z'] },
+    ],
+    indexRequests: () => log.filter((u) => u.startsWith('https://index.invalid/')).length,
+    parquetRequests: () => log.filter((u) => u.includes('example.invalid')).length,
+    reset: () => log.splice(0),
+  };
+}
+
+test('two concurrent callers of one part share a single index load', async () => {
+  const h = await indexHost();
+  const cache = createPlanCache();
+  const open = () => openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id', 'geometry'] });
+  const [a, b] = await Promise.all([open(), open()]);
+  assert.equal(a.fromIndex, true);
+  assert.equal(b.fromIndex, true);
+  assert.equal(h.indexRequests(), 1, 'one document, not one each');
+  assert.equal(h.parquetRequests(), 0, 'and no footer read at all');
+  assert.ok(a.fromCache === false || b.fromCache === false, 'exactly one of them paid for it');
+});
+
+test("a caller whose projection exceeds a cached index's coverage gets the footer, and the footer is what stays cached", async () => {
+  // An index over three columns only -- a search sidecar, not the whole file.
+  const h = await indexHost({ columns: ['id', 'n', 'datetime'] });
+  const cache = createPlanCache();
+
+  const narrow = await openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id', 'datetime'] });
+  assert.equal(narrow.fromIndex, true);
+  assert.equal(h.parquetRequests(), 0);
+  h.reset();
+
+  // A download of everything: the kept plan cannot answer it.
+  const wide = await openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id', 'geometry'] });
+  assert.equal(wide.fromIndex, false, 'the footer was read instead');
+  assert.deepEqual(wide.indexNote, { code: 'index-partial', indexUrl: h.indexUrl(2024), missing: ['geometry'] });
+  assert.ok(h.parquetRequests() > 0, 'it paid for a footer');
+  assert.equal(h.indexRequests(), 0, 'and did NOT re-fetch the index: the kept coverage answered synchronously');
+  h.reset();
+
+  // The next caller, wide or narrow, now finds the footer.
+  const again = await openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id', 'geometry'] });
+  assert.equal(again.fromCache, true);
+  assert.equal(again.fromIndex, false);
+  const narrowAgain = await openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id'] });
+  assert.equal(narrowAgain.fromIndex, false, 'the footer answers everything, so it is not downgraded back to the index');
+  assert.deepEqual(h.log, [], 'nothing went over the wire for either');
+});
+
+test('a caller that did not ask for an index is never handed a cached index plan', async () => {
+  const h = await indexHost({ columns: ['id', 'n', 'datetime'] });
+  const cache = createPlanCache();
+  await openParquetFile(PART(2024), h.fetch, { cache, index: h.indexUrl(2024), indexColumns: ['id'] });
+  h.reset();
+  // It has told us nothing about what it will read; a plan over a pruned
+  // schema would make hyparquet refuse the read rather than degrade.
+  const plain = await openParquetFile(PART(2024), h.fetch, { cache });
+  assert.equal(plain.fromIndex, false);
+  assert.equal(plain.indexNote, null, 'and it is not told about an index it never asked for');
+  assert.ok(h.parquetRequests() > 0);
+});
+
+test('evict() and maxAgeMs treat an index-built entry exactly like a footer', async () => {
+  const h = await indexHost();
+  let clock = 1_000;
+  const cache = createPlanCache({ now: () => clock });
+  const open = () => openParquetFile(PART(2025), h.fetch, { cache, index: h.indexUrl(2025), indexColumns: ['id'] });
+  await open();
+  assert.equal(h.indexRequests(), 1);
+  await open();
+  assert.equal(h.indexRequests(), 1, 'kept');
+  cache.evict(PART(2025));
+  await open();
+  assert.equal(h.indexRequests(), 2, 'evict() made it read again -- and the index is still trusted');
+  clock += 600_001;
+  await open();
+  assert.equal(h.indexRequests(), 3, 'and an entry older than maxAgeMs is not used');
+});
+
+test('warmParts warms the INDEX the first search will use, not the footer it will not', async () => {
+  const h = await indexHost();
+  const cache = createPlanCache();
+  const dataset = {
+    spec: 'cng-dataset/1.0',
+    id: 'indexed-years',
+    source: { kind: 'parquet-set', parts: h.parts },
+    table: {
+      geometryColumn: 'geometry',
+      geometryEncoding: 'WKB',
+      crs: 'OGC:CRS84',
+      bbox: { kind: 'none' },
+      timeColumn: 'datetime',
+      columns: ['id', 'n', 'big', 'datetime', 'xmin', 'ymin', 'xmax', 'ymax', 'geometry'].map((name) => ({ name, type: 'unknown' })),
+    },
+  };
+  const window2025 = { start: '2025-02-01T00:00:00Z', end: '2025-03-01T00:00:00Z' };
+
+  const warmed = await warmParts(dataset, { time: window2025 }, { fetch: h.fetch, cache, columns: ['id', 'datetime'] });
+  assert.equal(warmed.warmed, 1);
+  assert.equal(h.indexRequests(), 1, 'the one part the window selects, by its index');
+  assert.equal(h.parquetRequests(), 0, 'nothing was read from the parquet file');
+  h.reset();
+
+  // Opening it again with the same projection the warm used finds it kept.
+  const handle = await openParquetFile(PART(2025), h.fetch, { cache, index: h.indexUrl(2025), indexColumns: ['id', 'datetime', 'geometry'] });
+  assert.equal(handle.fromIndex, true);
+  assert.equal(handle.fromCache, true);
+  assert.deepEqual(h.log, []);
+});
+
+test('warmParts with no `columns` warms footers, exactly as it did before indexes existed', async () => {
+  const h = await indexHost();
+  const cache = createPlanCache();
+  const dataset = { spec: 'cng-dataset/1.0', id: 'indexed-years', source: { kind: 'parquet-set', parts: h.parts } };
+  const window2025 = { start: '2025-02-01T00:00:00Z', end: '2025-03-01T00:00:00Z' };
+  await warmParts(dataset, { time: window2025 }, { fetch: h.fetch, cache });
+  assert.equal(h.indexRequests(), 0);
+  assert.ok(h.parquetRequests() > 0);
 });

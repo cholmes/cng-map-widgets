@@ -7,7 +7,7 @@
 import { CngError, CancelledError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { raceAbort } from './plan-cache.js';
-import { parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError } from './parquet-index.js';
+import { parseParquetIndex, metadataFromIndex, indexCovers, coverageMisses, ParquetIndexError } from './parquet-index.js';
 
 /**
  * Map a thrown error to `CancelledError` when the operation's own signal is
@@ -360,7 +360,47 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
     }
     return loadFooter(loadSignal);
   });
-  const footer = await raceAbort(shared, opts.signal, `reading the parquet footer of ${url}`);
+  let footer = await raceAbort(shared, opts.signal, `reading the parquet footer of ${url}`);
+
+  // §9.3: a KEPT index plan that cannot answer this caller is upgraded, and
+  // the FOOTER is what stays cached, so the next caller pays nothing. Two
+  // ways it cannot answer:
+  //
+  //   - its coverage does not include every column this plan will read.
+  //     That is the cost the design accepts: a mixed workload against one
+  //     part (a 9-column search, then a download of all 57) pays the index
+  //     once and then the footer once.
+  //   - this caller did not ask for an index AT ALL (no `opts.index`), so
+  //     it has not told us what it will read and must not silently be
+  //     handed a plan over a pruned schema -- hyparquet would refuse the
+  //     read ("parquet column not found") rather than degrade.
+  const missesOf = () => (opts.index ? coverageMisses(footer.coverage, opts.indexColumns ?? []) : null);
+  let upgradeNote = null;
+  for (let attempt = 0; attempt < 2 && footer.indexUrl; attempt++) {
+    const missing = missesOf();
+    if (missing && missing.length === 0) break;
+    if (missing?.length) upgradeNote = { code: 'index-partial', indexUrl: footer.indexUrl, missing };
+    opts.cache.evict(url);
+    footer = await raceAbort(
+      opts.cache.footer(url, (loadSignal) => {
+        loadedHere = true;
+        return loadFooter(loadSignal);
+      }),
+      opts.signal,
+      `reading the parquet footer of ${url}`,
+    );
+  }
+  if (footer.indexUrl) {
+    const missing = missesOf();
+    if (!missing || missing.length) {
+      // Two callers with narrow projections kept re-seeding an index plan
+      // between this call's evict and its reload. Vanishingly rare, and
+      // still answerable: read the footer for this caller alone.
+      loadedHere = true;
+      footer = await loadFooter(opts.signal);
+    }
+  }
+
   if (footer.indexUrl) return indexedHandle(hyparquet, url, footer, timed, opts, opts.cache).then((handle) => ({ ...handle, fromCache: !loadedHere, indexNote: callNote ?? loadNote ?? null }));
   const file = await hyparquet.asyncBufferFromUrl({
     url,
@@ -379,7 +419,7 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
     fromIndex: false,
     coverage: null,
     indexUrl: null,
-    indexNote: callNote ?? loadNote ?? null,
+    indexNote: callNote ?? loadNote ?? upgradeNote ?? null,
   };
 }
 
