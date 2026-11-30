@@ -521,6 +521,11 @@ function partsFromStacItem(item, itemUrl, keys) {
   const itemStart = item.properties?.datetime ?? item.properties?.start_datetime ?? null;
   const itemEnd = item.properties?.datetime ?? item.properties?.end_datetime ?? null;
   const out = [];
+  // Two asset KEYS can resolve to the identical file (`./items.parquet` and
+  // `items.parquet` are the same path against the same item URL): keeping
+  // both would read every row of that file twice, silently. Dedupe by the
+  // RESOLVED url, keeping the first declared.
+  const seenUrls = new Set();
   for (const [key, asset] of chosen) {
     // Same relative-href problem one level down: an asset href is relative
     // to the *item's* URL, not the collection's.
@@ -530,6 +535,8 @@ function partsFromStacItem(item, itemUrl, keys) {
     } catch {
       continue;
     }
+    if (seenUrls.has(partUrl)) continue;
+    seenUrls.add(partUrl);
     const indexAsset = indexAssetFor(item.assets, key);
     out.push({
       url: partUrl,

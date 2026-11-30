@@ -194,6 +194,25 @@ test('a data asset that is not parquet is never a part when a parquet one is the
   assert.ok(parts[0].url.endsWith('/rows.parquet'));
 });
 
+test('two data-role assets that resolve to the SAME url become one part, not two (reviewer finding 1)', async () => {
+  // `./items.parquet` and `items.parquet` both resolve, against the same
+  // item URL, to the identical absolute path -- two asset KEYS for the one
+  // file. Without a dedupe, both become parts and every row of that file is
+  // read twice.
+  const item = {
+    bbox: [0, 0, 1, 1],
+    properties: {},
+    assets: {
+      a: { href: './items.parquet', roles: ['data'] },
+      b: { href: 'items.parquet', roles: ['data'] },
+    },
+  };
+  const { fetchImpl } = host({ 2026: item });
+  const { parts } = await enumeratePartitions(source, { fetch: fetchImpl });
+  assert.equal(parts.length, 1, 'the duplicate resolved URL is dropped, keeping the first');
+  assert.ok(parts[0].url.endsWith('/items.parquet'));
+});
+
 test('when nothing qualifies as a slice, the first data asset is kept -- exactly the old behaviour', async () => {
   const item = {
     bbox: [0, 0, 1, 1],
