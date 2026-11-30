@@ -329,7 +329,7 @@ show. `@cngeo/stac` produces them; `@cngeo/maplibre`'s `LayerManager` draws them
 |---|---|
 | `LAYER_SPEC` | `'cng-layer/1.0'`. |
 | `LAYER_KINDS` | `['pmtiles-vector','cog','scenes','geojson','timeline','table','unsupported']`, frozen. |
-| `RENDERABLE_KINDS` | The kinds a map can draw: all but `table` and `unsupported`. |
+| `RENDERABLE_KINDS` | The kinds a renderer *may* be registered for: all but `table` and `unsupported`. `@cngeo/maplibre` ships renderers for `pmtiles-vector`, `geojson`, `cog` and `timeline`, and none for `scenes`, so `add()` refuses a `scenes` spec there too, with `LAYER_UNSUPPORTED`. |
 | `validateLayerSpec(spec)` | Returns a normalised copy (`title` defaults to `id`, `attribution` to `[]`) or throws `LAYER_INVALID` with `context.field`. |
 | `layerSlug(id)` | The id reduced to `[A-Za-z0-9_-]`, for use inside MapLibre layer ids. |
 
