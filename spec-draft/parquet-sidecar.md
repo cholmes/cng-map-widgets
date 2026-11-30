@@ -462,6 +462,14 @@ breaking change.
 
 ### 6.6 `columns` — one entry per covered **leaf**
 
+**`columns[]` MUST be in schema-leaf order** — the same depth-first,
+file-order sequence `§6.4`'s pruned `schema` walks (equivalently,
+`hyparquet`'s own `path_in_schema` join order). A client MAY rely on this to
+avoid re-sorting; `parseParquetIndex` REJECTS (`reason: 'invalid'`) a
+document whose `columns[].path` sequence does not match the schema's leaf
+sequence exactly — including a missing or an extra entry, which such a
+mismatch also catches.
+
 ```jsonc
 "columns": [
   { "path": "datetime",                 // REQUIRED. Dotted leaf path, hyparquet's `path_in_schema.join('.')`.
@@ -493,9 +501,16 @@ number instead of two is worth it: **computed**, `dict` as a 0/1 array costs
 ~1.6 KB per column against ~6 KB for a second offset array.
 
 `uncompressed` is RECOMMENDED rather than required because only *our* byte
-accounting wants it: without it `est.readBytes` stops being `exact: true` and
-the row-count model loses its divisor. A client MUST degrade (report
-`exact: false`) rather than refuse.
+accounting wants it: without it `avgColumnBytesPerRow` (the per-row
+uncompressed-geometry figure `est.outputBytes`'s model is built from) has
+nothing to divide and reports `null` — "unknown" — for that column, and a
+format's `estimateBytes` falls back to its generic per-row constant.
+`est.readBytes` is unaffected either way: it is the summed
+`total_compressed_size`, which `length` above always carries. A client MUST
+degrade the OUTPUT-SIZE model (fall back to the generic estimate) rather
+than refuse, and must never read a missing `uncompressed` as `0` — that is a
+different, wrong answer ("this column is zero bytes"), not the same as
+"unknown" (2026-11-30: found doing exactly that).
 
 #### 6.6.1 Statistics
 

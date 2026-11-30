@@ -270,6 +270,20 @@ export function parseParquetIndex(json, _opts = {}) {
     }
   }
 
+  // §6.4/§6.6 (finding 7): `columns[]` MUST be in schema-leaf order --
+  // the exact depth-first, file-order sequence the (pruned) schema's
+  // covered subtrees walk. Checked by comparing the WHOLE sequence, which
+  // also catches a `columns[]` entry for a leaf outside any covered
+  // subtree (an "extra" the half-covered-struct check above cannot see,
+  // since that one only ever looks for a MISSING entry).
+  const expectedOrder = subtrees.flatMap((s) => s.leaves);
+  const actualOrder = d.columns.map((c) => c?.path);
+  if (actualOrder.length !== expectedOrder.length || actualOrder.some((p, i) => p !== expectedOrder[i])) {
+    throw invalid(
+      `columns[] must be in schema-leaf order: expected [${expectedOrder.join(', ')}], got [${actualOrder.join(', ')}]`,
+    );
+  }
+
   // --- columns[]: required fields, and every parallel array has length n ---
   for (const col of d.columns) {
     if (typeof col !== 'object' || col === null) throw invalid('every columns[] entry must be an object');

@@ -76,6 +76,25 @@ test('parseParquetIndex accepts coverage.complete: false WITH file_columns', () 
   assert.equal(index.coverage.complete, false);
 });
 
+// Reviewer finding 7: `columns[]` MUST be in schema-leaf (depth-first,
+// file) order (spec §6.4/§6.6).
+test('parseParquetIndex rejects columns[] out of schema-leaf order', () => {
+  const doc = validDoc();
+  doc.columns = [doc.columns[1], doc.columns[0]]; // 'n' before 'id' -- the schema says id, n
+  assert.throws(() => parseParquetIndex(doc), (err) => err instanceof ParquetIndexError && err.reason === 'invalid' && /order/i.test(err.message));
+});
+
+test('parseParquetIndex rejects columns[] with an extra entry beyond the schema leaves', () => {
+  const doc = validDoc();
+  doc.columns.push({ path: 'ghost', type: 'INT32', codec: 'SNAPPY', encodings: ['PLAIN'], offset: [0, 0], length: [0, 0], num_values: 0 });
+  assert.throws(() => parseParquetIndex(doc), (err) => err instanceof ParquetIndexError && err.reason === 'invalid');
+});
+
+test('parseParquetIndex accepts columns[] in the correct schema-leaf order (sanity)', () => {
+  const index = parseParquetIndex(validDoc());
+  assert.deepEqual(index.columns.map((c) => c.path), ['id', 'n']);
+});
+
 test('parseParquetIndex rejects a half-covered struct: a leaf with no columns[] entry', () => {
   const doc = validDoc();
   // Turn 'n' into a 2-leaf struct (n.a, n.b) but leave only one columns[] entry.
