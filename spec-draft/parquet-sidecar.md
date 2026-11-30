@@ -1341,6 +1341,27 @@ yet. It is the only thing in this format that a parquet footer cannot express,
 **measured as affecting 15 of 825 row groups**, and leaving the field
 unspecified means a later publisher invents their own.
 
+**D9. An explicit "this asset is a slice of that one" binding, instead of
+inferring it from `roles`?** (Code-review finding 2, 2026-11-30.)
+*Not yet decided; not implemented.* `partsFromStacItem`'s rule — `roles`
+exactly `['data']` and plainly parquet — is a heuristic over a STAC
+convention nobody wrote down for this purpose, and it is already known to
+guess wrong in one direction: an asset with a role *beyond* `data`
+(`['data', 'aggregate']`) is excluded as "a different product" even when it
+really is another slice of the same table, with no way for a publisher to
+say otherwise. The `data-asset-skipped` warning (finding 2a; AGENTS.md's
+warning table) makes the guess visible instead of silent, which is the
+fix that shipped. The larger fix an explicit binding would buy — e.g.
+`cng:slice_of: "<key>"` on an asset, naming the data asset it is a slice
+of, the same way `cng:indexes` already names the data asset an index
+asset belongs to (§8) — is not specified or implemented here.
+*Recommend, for whoever picks this up:* follow `cng:indexes`'s shape
+exactly (a flat string naming a sibling asset key), make it override the
+`roles` heuristic rather than replace it (a collection with no such
+binding keeps working exactly as today), and require it, like
+`cng:indexes`, to be unambiguous without fetching anything beyond the one
+item/row already in hand.
+
 ---
 
 ## 16. Implementation plan

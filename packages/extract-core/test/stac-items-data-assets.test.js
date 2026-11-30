@@ -177,6 +177,15 @@ test('an asset with a role BEYOND data is a different product, not another slice
   assert.equal(parts.length, 1);
   assert.ok(parts[0].url.endsWith('/detections.parquet'));
   assert.deepEqual(parts[0].interval, ['2000-11-01T00:13:00Z', '2000-12-31T23:47:00Z'], "the item's own span: the asset declares none");
+  // Reviewer finding 2a: the other `data`-role, plainly-parquet assets this
+  // selection passed over are not silently dropped -- they are surfaced as
+  // a note on the one part this item did produce, for `estimate()` to turn
+  // into a flat `data-asset-skipped` warning.
+  assert.ok(parts[0].notes, 'a note was attached');
+  const note = parts[0].notes.find((n) => n.code === 'data-asset-skipped');
+  assert.ok(note, 'the skipped aggregates are reported');
+  assert.deepEqual(note.assets.sort(), ['aggregate-r5', 'aggregate-r8']);
+  assert.equal(note.url, 'https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2000/2000.json', 'the ITEM url, for a UI to point at');
 });
 
 test('a data asset that is not parquet is never a part when a parquet one is there', async () => {

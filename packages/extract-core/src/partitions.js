@@ -345,12 +345,20 @@ function mirrorAssets(row) {
 /** Best-effort mapping of a collection-mirror (STAC-GeoParquet) row to a DatasetPart. */
 function partFromMirrorRow(row, keys, mirrorUrl) {
   const url = resolveMirrorPartUrl(row, mirrorUrl);
+  const assets = mirrorAssets(row);
+  // The SAME "which asset is plainly a slice" rule a STAC item's assets get
+  // (finding 2b: this used to hardcode the key `'data'`). A mirror row with
+  // only one data-shaped asset -- every fixture and every real mirror this
+  // package has seen -- still resolves to that same key; this only matters
+  // once a mirror row carries more than one, the way a STAC item can.
+  const { chosen, skipped } = selectDataAssets(assets);
+  const dataKey = chosen[0]?.[0] ?? 'data';
   // The same per-part index binding a STAC item carries (§8). A mirror row's
   // hrefs are relative to the ITEM's own URL, which the row does not
   // inherently know -- `resolveMirrorPartUrl` is the whole of that problem --
   // so the index href is resolved against the data file's resolved URL,
   // which is the directory it is published beside.
-  const indexAsset = indexAssetFor(mirrorAssets(row), 'data');
+  const indexAsset = indexAssetFor(assets, dataKey);
   let indexUrl;
   if (indexAsset && url) {
     try {
@@ -382,6 +390,7 @@ function partFromMirrorRow(row, keys, mirrorUrl) {
     bytes: row.file_size ?? row.bytes,
     interval: start || end ? [start, end] : undefined,
     ...(indexUrl ? { indexUrl } : {}),
+    ...(skipped.length > 0 ? { notes: [{ code: DATA_ASSET_SKIPPED, url: url ?? mirrorUrl, assets: skipped.map(([k]) => k) }] } : {}),
   };
 }
 
@@ -468,6 +477,39 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
   return { parts: parts.flat().filter(Boolean), requests };
 }
 
+/** The one `spec` value an estimate warning uses for a silently-passed-over data-role asset (finding 2a). */
+const DATA_ASSET_SKIPPED = 'data-asset-skipped';
+
+/**
+ * Choose which asset(s) of one STAC item (or collection-mirror row) are
+ * PARTS of one table, and which OTHER `data`-role parquet assets were
+ * passed over as a result -- shared by `partsFromStacItem` (one item -> N
+ * parts) and `partFromMirrorRow` (one row -> one part) so the two paths
+ * cannot disagree about what counts as a slice.
+ *
+ * `chosen`: every asset entry `[key, asset]` this item/row contributes as a
+ * part. See `partsFromStacItem`'s doc comment for the full rule.
+ *
+ * `skipped`: a `data`-role asset that is ALSO plainly parquet but was not
+ * chosen, because a different asset qualified as a slice and this one
+ * carries a role beyond `data` (e.g. `['data', 'aggregate']`). This is the
+ * case the selection rule cannot tell from "a different product" (FIRMS'
+ * `aggregate-r5`/`aggregate-r8` beside `data`) without false positives, so
+ * rather than guess it is reported as a note instead of silently dropped.
+ *
+ * @param {Record<string, any>|undefined} assets
+ * @returns {{ chosen: [string, any][], skipped: [string, any][] }}
+ */
+function selectDataAssets(assets) {
+  const entries = Object.entries(assets ?? {}).filter(([, a]) => a && typeof a === 'object' && typeof a.href === 'string' && a.href);
+  const dataEntries = entries.filter(([, a]) => Array.isArray(a.roles) && a.roles.includes('data'));
+  const looksParquet = (a) => /parquet/i.test(a.type ?? '') || /\.(parquet|pq)$/i.test(a.href.split(/[?#]/)[0]);
+  const slices = dataEntries.filter(([, a]) => a.roles.length === 1 && looksParquet(a));
+  const chosen = slices.length > 0 ? slices : dataEntries.length > 0 ? dataEntries.slice(0, 1) : entries.slice(0, 1);
+  const skipped = slices.length > 0 ? dataEntries.filter(([, a]) => a.roles.length !== 1 && looksParquet(a)) : [];
+  return { chosen, skipped };
+}
+
 /**
  * The parts of ONE STAC item: one per asset whose `roles` include `data`.
  *
@@ -513,11 +555,7 @@ async function enumerateStacItems(collectionUrl, keys, fetchImpl, signal, collec
  * @returns {import('./types.js').DatasetPart[]}
  */
 function partsFromStacItem(item, itemUrl, keys) {
-  const entries = Object.entries(item.assets ?? {}).filter(([, a]) => a && typeof a === 'object' && typeof a.href === 'string' && a.href);
-  const dataEntries = entries.filter(([, a]) => Array.isArray(a.roles) && a.roles.includes('data'));
-  const looksParquet = (a) => /parquet/i.test(a.type ?? '') || /\.(parquet|pq)$/i.test(a.href.split(/[?#]/)[0]);
-  const slices = dataEntries.filter(([, a]) => a.roles.length === 1 && looksParquet(a));
-  const chosen = slices.length > 0 ? slices : dataEntries.length > 0 ? dataEntries.slice(0, 1) : entries.slice(0, 1);
+  const { chosen, skipped } = selectDataAssets(item.assets);
   const itemStart = item.properties?.datetime ?? item.properties?.start_datetime ?? null;
   const itemEnd = item.properties?.datetime ?? item.properties?.end_datetime ?? null;
   const out = [];
@@ -545,6 +583,12 @@ function partsFromStacItem(item, itemUrl, keys) {
       keys: keysFromHiveUrl(partUrl, keys),
       ...(indexAsset ? { indexUrl: new URL(indexAsset.href, itemUrl).toString() } : {}),
     });
+  }
+  // The skipped-asset note (finding 2a): attached to the first part this
+  // item produced, never repeated per part, so a 5-asset Sentinel-2-shaped
+  // item with one skipped asset reports it once, not five times.
+  if (skipped.length > 0 && out.length > 0) {
+    out[0].notes = [...(out[0].notes ?? []), { code: DATA_ASSET_SKIPPED, url: itemUrl, assets: skipped.map(([key]) => key) }];
   }
   return out;
 }

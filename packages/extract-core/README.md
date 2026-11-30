@@ -280,12 +280,16 @@ Warning codes: `no-covering`, `no-statistics`, `single-row-group`,
 }`, fires over `SLOW_DOWNLOAD_SECONDS`, 120 s, at an assumed
 `DEFAULT_THROUGHPUT_BYTES_PER_SECOND`, 10 MB/s), `index-unusable`
 (`{ indexUrl, reason }`, `reason` one of `'spec'` / `'invalid'` /
-`'fetch-failed'` / `'stale'`) and `index-partial` (`{ indexUrl, missing }`) —
-eleven codes so far. The last two are about a part's published
+`'fetch-failed'` / `'stale'`), `index-partial` (`{ indexUrl, missing }`) and
+`data-asset-skipped` (`{ url, assets }` — a `data`-role, plainly-parquet
+asset of the same STAC item or collection-mirror row was passed over
+because another asset already qualified as the slice; FIRMS'
+`aggregate-r5`/`aggregate-r8` beside `data` raise this correctly) — twelve
+codes so far. `index-unusable`/`index-partial` are about a part's published
 `cng-pqidx/1.0` index (below): it was found and not used, the footer was read
-instead, and the answer is unchanged. They are informational — a UI should
-not show them to an end user — and they are the only way to tell a 0.25 MB
-plan from a 7.9 MB one after the fact.
+instead, and the answer is unchanged. All three of these are informational —
+a UI should not show them to an end user — and the index pair is the only way
+to tell a 0.25 MB plan from a 7.9 MB one after the fact.
 
 Raw passthrough (`output.format: 'parquet-raw'`, below) adds three more:
 `raw-passthrough-unfiltered` (`{ dropped }` — which

@@ -410,6 +410,14 @@ export async function planRequest(dataset, area, filter, options = {}) {
       ...(index ? { index, indexColumns } : {}),
     });
     if (handle.indexNote) indexNotes.push(handle.indexNote);
+    // Enumeration-time notes (finding 2a: a `data`-role parquet asset
+    // silently passed over because another asset of the same item/row
+    // already qualified as a slice). Travels the same channel as an
+    // index note -- collected per selected part, turned into a flat
+    // `est.warnings` entry by `finalizeEstimate` below -- because it is
+    // the same shape of problem: something true about this part that an
+    // estimate should disclose, not fail over.
+    if (part.notes) for (const note of part.notes) indexNotes.push(note);
     if (!handle.fromCache) requests += 1;
     if (!table) {
       table = inferTableFromSchema(handle.metadata);
@@ -778,7 +786,12 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   // a plan over twelve parts should not report the same thing twelve times.
   const notesSeen = new Set();
   for (const note of plan.indexNotes ?? []) {
-    const key = `${note.code} ${note.indexUrl}`;
+    // Deduplicated per URL -- `note.indexUrl` for an index note, `note.url`
+    // (the item/mirror-row URL) for a `data-asset-skipped` note. Keyed on
+    // whichever the note carries, NOT just `note.indexUrl`: that field is
+    // undefined on every `data-asset-skipped` note, and keying on it alone
+    // would collapse every such note from every item into one.
+    const key = `${note.code} ${note.indexUrl ?? note.url}`;
     if (notesSeen.has(key)) continue;
     notesSeen.add(key);
     if (note.code === 'index-partial') {
@@ -787,6 +800,19 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
         message: `The published index does not cover ${note.missing.join(', ')}, so the file's own footer was read instead.`,
         indexUrl: note.indexUrl,
         missing: note.missing,
+      });
+    } else if (note.code === 'data-asset-skipped') {
+      // Informational (finding 2a): a `data`-role, plainly-parquet asset
+      // was passed over because another asset of the same item/row already
+      // qualified as the slice. FIRMS' `aggregate-r5`/`aggregate-r8`
+      // (beside `data`) raise this -- correctly: they are a different
+      // table, not a bigger answer -- so this is disclosure, not a defect
+      // to fix by reading them too.
+      warnings.push({
+        code: 'data-asset-skipped',
+        message: `Asset(s) ${note.assets.join(', ')} were not read as part of this dataset: another asset already qualified as its slice.`,
+        url: note.url,
+        assets: note.assets,
       });
     } else {
       warnings.push({

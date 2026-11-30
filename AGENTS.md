@@ -629,9 +629,14 @@ inherits a share-alike license), `large-download` (`{ bytes, estimatedSeconds
 120 s at an assumed 10 MB/s), `index-unusable` (`{ indexUrl, reason }` —
 a part's published parquet-footer index was found and not used, `reason`
 one of `'spec'` / `'invalid'` / `'fetch-failed'` / `'stale'`), `index-partial`
-(`{ indexUrl, missing }` — it does not cover those columns) — eleven codes so
-far. The last two are informational: the footer was read instead and the
-answer is the same, only dearer. Do not show them to an end user.
+(`{ indexUrl, missing }` — it does not cover those columns), `data-asset-skipped`
+(`{ url, assets }` — a `data`-role, plainly-parquet asset of the same STAC
+item or collection-mirror row was passed over because another asset already
+qualified as the slice; FIRMS' `aggregate-r5`/`aggregate-r8` beside `data`
+raise this, correctly — they are a different table, not a bigger answer) —
+twelve codes so far. `index-unusable`/`index-partial`/`data-asset-skipped`
+are all informational: nothing was read wrong, only dearer or narrower than
+it might have been. Do not show them to an end user.
 
 The raw path (recipe 3e) raises `share-alike` exactly as the decoded path
 does — it matters most there, since a single file is handed over verbatim
@@ -655,7 +660,7 @@ neither this warning nor any other signal fires for the second group — a
 known gap, not a correctness bug (`basis` itself is never wrong; there is
 just no way yet to say "some of these").
 
-**All fourteen codes above — the eleven first, plus these three raw-only ones
+**All fifteen codes above — the twelve first, plus these three raw-only ones
 — are FLAT on the warning object** (`w.bytes`, never `w.context.bytes`), so a
 consumer can switch on `w.code` without special-casing any of them.
 
