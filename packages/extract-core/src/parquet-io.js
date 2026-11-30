@@ -627,9 +627,19 @@ function decodeRowGroups(metadata) {
       // Only well-formed boxes are kept, so a malformed document degrades to
       // the single enclosing bbox rather than pruning on nonsense.
       const splitRaw = meta.geospatial_statistics?.bbox_split;
-      const split = Array.isArray(splitRaw)
+      const wellFormedSplit = Array.isArray(splitRaw)
         ? splitRaw.filter((b) => Array.isArray(b) && b.length === 4 && b.every((v) => typeof v === 'number' && Number.isFinite(v)))
         : [];
+      // Finding 10: every box of a split MUST be CONTAINED in the row
+      // group's own enclosing bbox. A split box that reaches outside it is
+      // not a narrower answer -- it is a WRONG one: a query against the
+      // split alone could miss a row the enclosing box would correctly
+      // have kept. If any box fails containment, the whole split is
+      // untrustworthy (which box is wrong is not knowable from here) and
+      // is dropped, falling back to the single enclosing box.
+      const isContained = (b) =>
+        geo && b[0] >= geo.xmin && b[1] >= geo.ymin && b[2] <= geo.xmax && b[3] <= geo.ymax;
+      const split = wellFormedSplit.length > 0 && wellFormedSplit.every(isContained) ? wellFormedSplit : [];
       // The chunk's byte range, as hyparquet's planner computes it
       // (`dictionary_page_offset || data_page_offset`, plus the compressed
       // size). Kept so a read's real request count can be planned -- and

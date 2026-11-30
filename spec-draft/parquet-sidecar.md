@@ -556,6 +556,16 @@ split, same convention as `Area.bboxes`) and a client intersects against all
 of them. A publisher that computes it must read rows, so it is optional and
 off by default.
 
+**Every box of a `bbox_split` entry MUST be CONTAINED in that row group's own
+`bbox`** (`split.xmin >= bbox.xmin`, and so on for the other three bounds).
+A box reaching outside the enclosing one is not a narrower answer, it is a
+WRONG one -- pruning against it alone could discard a row the enclosing box
+would correctly have kept. A client that finds a box not contained MUST
+drop the WHOLE split entry for that row group (which box is wrong is not
+decidable from the document alone) and fall back to the single enclosing
+`bbox`, exactly as it already does for a malformed box (finding 10,
+2026-11-30).
+
 ### 6.8 Hard rules
 
 1. **`spec` is the only version check.** `cng-pqidx/1.0` is the one value a

@@ -164,6 +164,30 @@ test("a published geometry.bbox_split reaches the pruning cascade as the row gro
   assert.equal(handle.rowGroups[1].columns.get('geometry').geoStats, undefined, 'a group with no published bbox has no statistics at all');
 });
 
+// Reviewer finding 10: a split box that is not CONTAINED in the row
+// group's own enclosing bbox is not a narrower answer, it is a wrong one --
+// a split split() cannot drop a row the enclosing box would have kept, but
+// a split box reaching OUTSIDE the enclosing box can make a query miss a
+// row that really is in range. Drop the whole split and fall back to the
+// enclosing box instead of trusting a malformed one.
+test('geometry.bbox_split is dropped (falls back to the enclosing box) when any of its boxes reaches outside the row group\'s own bbox', async () => {
+  const bytes = buildScenes();
+  const doc = await indexDocFor(bytes);
+  doc.geometry = {
+    column: 'geometry',
+    bbox: [[-180, -1, 180, 1], null, null, null],
+    // The second box reaches to -175.1, OUTSIDE the enclosing box's xmax of 180 -- wait,
+    // make it unambiguous: a box whose xmax (190) exceeds the enclosing box's xmax (180).
+    bbox_split: [[[174.2, -1, 180, 1], [-180, -1, 190, 1]], null, null, null],
+  };
+  const host = indexedHost(bytes, doc);
+
+  const handle = await openParquetFile(SCENES_URL, host.fetch, { index: INDEX_URL });
+  const stats = handle.rowGroups[0].columns.get('geometry').geoStats;
+  assert.deepEqual([stats.xmin, stats.ymin, stats.xmax, stats.ymax], [-180, -1, 180, 1], 'the enclosing box is still reported');
+  assert.equal(stats.split, undefined, 'the malformed split is dropped entirely, not trusted in part');
+});
+
 // --- staleness: the binding checked for free, on every read (§6.2, §9.4) ---
 
 test('an index whose byte_length is not the file\'s size fails the first row read as retryable index-stale, before anything is decoded', async () => {
