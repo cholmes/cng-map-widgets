@@ -219,8 +219,12 @@ export function parseParquetIndex(json, _opts = {}) {
   }
   const d = /** @type {Record<string, any>} */ (doc);
 
-  if (d.spec !== INDEX_SPEC) {
-    throw new ParquetIndexError(`Invalid cng-pqidx document: spec is ${JSON.stringify(d.spec)}, expected ${JSON.stringify(INDEX_SPEC)}`, 'spec', { spec: d.spec });
+  // §6.8 rule 1: only a MAJOR version bump means refuse. A 1.0 client MUST
+  // read any `cng-pqidx/1.<n>` by ignoring unknown keys (finding 9) --
+  // this used to accept the one literal string `cng-pqidx/1.0` and
+  // nothing else, which refused a perfectly readable `1.1` document.
+  if (typeof d.spec !== 'string' || !/^cng-pqidx\/1\.\d+$/.test(d.spec)) {
+    throw new ParquetIndexError(`Invalid cng-pqidx document: spec is ${JSON.stringify(d.spec)}, expected "cng-pqidx/1.<minor>"`, 'spec', { spec: d.spec });
   }
 
   // --- envelope ---

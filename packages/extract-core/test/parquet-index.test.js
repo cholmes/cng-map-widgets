@@ -44,7 +44,7 @@ test('parseParquetIndex rejects a non-object document', () => {
   assert.throws(() => parseParquetIndex([1, 2, 3]), (err) => err instanceof ParquetIndexError && err.reason === 'invalid');
 });
 
-test('parseParquetIndex rejects a document whose spec is not cng-pqidx/1.0', () => {
+test('parseParquetIndex rejects a document whose spec major is not 1', () => {
   assert.throws(
     () => parseParquetIndex(validDoc({ spec: 'cng-pqidx/2.0' })),
     (err) => err instanceof ParquetIndexError && err.reason === 'spec',
@@ -53,6 +53,25 @@ test('parseParquetIndex rejects a document whose spec is not cng-pqidx/1.0', () 
     () => parseParquetIndex(validDoc({ spec: undefined })),
     (err) => err instanceof ParquetIndexError && err.reason === 'spec',
   );
+  assert.throws(
+    () => parseParquetIndex(validDoc({ spec: 'cng-pqidx/0.9' })),
+    (err) => err instanceof ParquetIndexError && err.reason === 'spec',
+  );
+  assert.throws(
+    () => parseParquetIndex(validDoc({ spec: 'not-even-the-right-shape' })),
+    (err) => err instanceof ParquetIndexError && err.reason === 'spec',
+  );
+});
+
+// Reviewer finding 9: spec §6.8 rule 1 says a 1.0 client MUST be able to
+// read any 1.x document by ignoring unknown keys; only a MAJOR bump means
+// refuse. `parseParquetIndex` used to accept the one literal string
+// 'cng-pqidx/1.0' and nothing else.
+test('parseParquetIndex accepts any cng-pqidx/1.x minor, ignoring unknown keys', () => {
+  const doc = validDoc({ spec: 'cng-pqidx/1.1', 'an-unknown-1.1-key': { future: true } });
+  const index = parseParquetIndex(doc);
+  assert.equal(index.spec, 'cng-pqidx/1.1');
+  assert.equal(index.num_rows, 20);
 });
 
 test('parseParquetIndex rejects a parallel array of the wrong length', () => {
