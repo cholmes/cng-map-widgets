@@ -487,6 +487,13 @@ mismatch also catches.
 ]
 ```
 
+**Every `offset`, `length`, `num_values` and `uncompressed` value MUST be a
+non-negative safe integer** (never negative, fractional, `NaN`, or past
+`Number.MAX_SAFE_INTEGER`) — `parseParquetIndex` REJECTS (`reason:
+'invalid'`) any that is not, because `metadataFromIndex` hands every one of
+them straight to `BigInt(...)`, which accepts a value this document never
+should have carried without complaint (finding 12, 2026-11-30).
+
 Array fields are **parallel to `row_groups.num_rows`** and MUST have the same
 length. A scalar in place of an array means "this value, for every row group" —
 **measured**, `num_values` is 6,144 for 824 of 825 groups and `null_count` is 0

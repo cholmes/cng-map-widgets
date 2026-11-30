@@ -50,6 +50,19 @@ function invalid(msg, context) {
   return new ParquetIndexError(`Invalid cng-pqidx document: ${msg}`, 'invalid', context);
 }
 
+/**
+ * Finding 12: every byte offset, length, row/value count this document
+ * carries MUST be a JSON number that is a non-negative safe integer --
+ * never negative, never fractional, never NaN/Infinity, never past
+ * `Number.MAX_SAFE_INTEGER` (which `metadataFromIndex`'s `BigInt(...)`
+ * would otherwise accept silently, producing a plan that reads the wrong
+ * bytes with no warning at all).
+ * @param {unknown} v
+ */
+function isNonNegativeSafeInteger(v) {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+
 // ---------------------------------------------------------------------------
 // base64 <-> Uint8Array, with no node: import (design doc §6.6.1's `{b64}`
 // escape for a raw-bytes statistic with no converted form). `atob`/`btoa`
@@ -251,7 +264,7 @@ export function parseParquetIndex(json, _opts = {}) {
 
   const n = d.row_groups.num_rows.length;
   for (let g = 0; g < n; g++) {
-    if (typeof d.row_groups.num_rows[g] !== 'number') throw invalid(`row_groups.num_rows[${g}] must be a number`);
+    if (!isNonNegativeSafeInteger(d.row_groups.num_rows[g])) throw invalid(`row_groups.num_rows[${g}] must be a non-negative safe integer`);
   }
 
   // --- schema vs coverage.columns: every covered column is a whole subtree,
@@ -299,16 +312,31 @@ export function parseParquetIndex(json, _opts = {}) {
       if (!Array.isArray(col[field]) || col[field].length !== n) {
         throw invalid(`columns[] entry "${col.path}": ${field} must be an array of length ${n} (row_groups.num_rows.length)`);
       }
+      for (let g = 0; g < n; g++) {
+        if (!isNonNegativeSafeInteger(col[field][g])) {
+          throw invalid(`columns[] entry "${col.path}": ${field}[${g}] must be a non-negative safe integer`);
+        }
+      }
     }
     for (const field of ['uncompressed', 'dict', 'min', 'max']) {
       if (col[field] !== undefined && (!Array.isArray(col[field]) || col[field].length !== n)) {
         throw invalid(`columns[] entry "${col.path}": ${field}, when present, must be an array of length ${n}`);
       }
     }
+    if (Array.isArray(col.uncompressed)) {
+      for (let g = 0; g < n; g++) {
+        if (!isNonNegativeSafeInteger(col.uncompressed[g])) {
+          throw invalid(`columns[] entry "${col.path}": uncompressed[${g}] must be a non-negative safe integer`);
+        }
+      }
+    }
     if (Array.isArray(col.num_values) && col.num_values.length !== n) {
       throw invalid(`columns[] entry "${col.path}": num_values, as an array, must have length ${n}`);
     }
     if (col.num_values === undefined) throw invalid(`columns[] entry "${col.path}": num_values is required`);
+    for (const v of Array.isArray(col.num_values) ? col.num_values : [col.num_values]) {
+      if (!isNonNegativeSafeInteger(v)) throw invalid(`columns[] entry "${col.path}": num_values must be a non-negative safe integer (scalar or per-group)`);
+    }
     if (Array.isArray(col.null_count) && col.null_count.length !== n) {
       throw invalid(`columns[] entry "${col.path}": null_count, as an array, must have length ${n}`);
     }

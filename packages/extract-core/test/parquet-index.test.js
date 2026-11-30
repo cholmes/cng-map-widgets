@@ -80,6 +80,31 @@ test('parseParquetIndex rejects a parallel array of the wrong length', () => {
   assert.throws(() => parseParquetIndex(doc), (err) => err instanceof ParquetIndexError && err.reason === 'invalid' && /offset/.test(err.message));
 });
 
+// Reviewer finding 12: every byte offset/length/count in the document must
+// be a non-negative safe integer -- a negative offset, a float, NaN, or a
+// number past Number.MAX_SAFE_INTEGER (which `BigInt(...)` in
+// metadataFromIndex would accept just fine, silently producing a plan that
+// reads garbage) must all be refused here instead.
+test('parseParquetIndex rejects a negative, fractional, or unsafe-integer offset/length/num_values/uncompressed', () => {
+  const bad = (mutate) => {
+    const doc = validDoc();
+    mutate(doc);
+    assert.throws(() => parseParquetIndex(doc), (err) => err instanceof ParquetIndexError && err.reason === 'invalid', JSON.stringify(doc.columns));
+  };
+  bad((d) => { d.columns[0].offset[0] = -4; });
+  bad((d) => { d.columns[0].length[0] = 100.5; });
+  bad((d) => { d.columns[1].num_values = [10, Number.MAX_SAFE_INTEGER + 2]; });
+  bad((d) => { d.columns[1].uncompressed[0] = Number.NaN; });
+  bad((d) => { d.row_groups.num_rows[0] = -1; });
+});
+
+test('parseParquetIndex accepts a scalar num_values that is itself a valid non-negative integer', () => {
+  const doc = validDoc();
+  doc.columns[0].num_values = 10; // scalar form, as 'id' already uses
+  const index = parseParquetIndex(doc);
+  assert.equal(index.columns[0].num_values, 10);
+});
+
 test('parseParquetIndex rejects coverage.file_columns missing when complete is false (D4)', () => {
   const doc = validDoc();
   doc.coverage.complete = false;
