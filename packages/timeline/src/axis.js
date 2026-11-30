@@ -152,13 +152,24 @@ export function resizeSelection(sel, edge, index, bounds) {
 // -------------------------------------------------------- series and bar cost
 
 /**
+ * A bucket value as a number. Parquet INT64 decodes as `BigInt` (repo pitfall
+ * 5), which a `Float64Array` refuses and arithmetic will not mix with a
+ * number; anything else that is not a finite number is no count at all, and a
+ * single NaN in a prefix sum would blank every bar after it.
+ */
+const countOf = (value) => {
+  const n = typeof value === 'bigint' ? Number(value) : typeof value === 'number' ? value : NaN;
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
  * Prefix sums over the bucket values: every pixel column is then one
  * subtraction, and a repaint costs the track's width, not the axis's length.
  */
 export function makeSeries(values) {
   const n = values.length;
   const prefix = new Float64Array(n + 1);
-  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + (values[i] || 0);
+  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i] + countOf(values[i]);
   return { n, prefix };
 }
 
@@ -184,7 +195,7 @@ export function seriesFromBuckets(axis, buckets, { prefix = 'count_' } = {}) {
     } catch {
       continue;
     }
-    if (i >= 0 && i < axis.count) v[i] = value;
+    if (i >= 0 && i < axis.count) v[i] = countOf(value);
   }
   return makeSeries(v);
 }

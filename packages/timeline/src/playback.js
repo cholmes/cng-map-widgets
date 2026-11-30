@@ -87,6 +87,13 @@ export function createPlayback(options) {
     schedule(interval());
   }
 
+  function start() {
+    if (destroyed || playing) return;
+    playing = true;
+    schedule(interval());
+    emit();
+  }
+
   return {
     get state() {
       return state();
@@ -98,20 +105,17 @@ export function createPlayback(options) {
       return () => listeners.delete(fn);
     },
 
-    play() {
-      if (destroyed || playing) return;
-      playing = true;
-      schedule(interval());
-      emit();
-    },
+    play: start,
 
     pause() {
       stop();
     },
 
+    // `this`-free like the rest of the object, so `button.onclick =
+    // playback.toggle` works rather than throwing on a detached call.
     toggle() {
       if (playing) stop();
-      else this.play();
+      else start();
     },
 
     /** Steps a second. Takes effect at once. */

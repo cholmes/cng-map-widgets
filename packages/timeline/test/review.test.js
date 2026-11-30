@@ -71,8 +71,12 @@ test('ownership is still right after the faster path: an overlay, a patch, and t
   assert.deepEqual(ids(forSelection(set, { from: '20240101', to: '20241231' }, 'day')), ['2024', 'patch', 'week']);
   assert.deepEqual(ids(forSelection(set, { from: '20240601', to: '20240605' }, 'day')), ['patch']);
   assert.deepEqual(ids(forSelection(set, { from: '20241205', to: '20241206' }, 'day')), ['week']);
-  // Overlays do not count against the cap, however they are found.
-  assert.deepEqual(ids(forView(set, { from: '20240501', to: '20241231' }, { cap: 1 }).load), ['2024', 'patch', 'hidden', 'week']);
+  // Overlays are counted apart from the big ones, however they are found:
+  // three of them load beside one base chunk at a cap of 3...
+  assert.deepEqual(ids(forView(set, { from: '20240501', to: '20241231' }, { cap: 3 }).load), ['2024', 'patch', 'hidden', 'week']);
+  // ...and at a cap of 1 only the one nearest the middle of the view does.
+  // The rest of their buckets come from the year that contains them.
+  assert.deepEqual(ids(forView(set, { from: '20240501', to: '20241231' }, { cap: 1 }).load), ['2024', 'hidden']);
 });
 
 // --- Dates are calendar days in UTC, never local time ------------------------------------------------

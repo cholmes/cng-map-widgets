@@ -39,6 +39,18 @@ const UNITS = ['day', 'month'];
 const invalid = (message, context) => new CngError(message, 'TIMELINE_INVALID', { retryable: false, context });
 const day = (key) => keyIndex(key, 'day');
 
+/**
+ * `dayKeyOfDate`, with its refusal re-blamed on whoever supplied the date: it
+ * knows the value is not a date, and only the caller knows whose it was.
+ */
+function dayKeyFor(value, blame, context) {
+  try {
+    return dayKeyOfDate(value);
+  } catch (cause) {
+    throw invalid(`${blame} ${cause.message}.`, { ...context, value });
+  }
+}
+
 function isHttp(url) {
   try {
     const u = new URL(url);
@@ -65,8 +77,8 @@ export function validateChunks(list) {
     if (!id) throw invalid(`Chunk ${n} has no id.`, { index: n });
     if (seen.has(id)) throw invalid(`Two chunks are called "${id}": a chunk's id must be its own.`, { id });
     seen.add(id);
-    const start = dayKeyOfDate(raw.start);
-    const end = dayKeyOfDate(raw.end);
+    const start = dayKeyFor(raw.start, `Chunk "${id}"'s start:`, { id });
+    const end = dayKeyFor(raw.end, `Chunk "${id}"'s end:`, { id });
     if (!start || !end) throw invalid(`Chunk "${id}" needs a start and an end date (got ${JSON.stringify(raw.start)} and ${JSON.stringify(raw.end)}).`, { id });
     if (start > end) throw invalid(`Chunk "${id}" starts (${start}) after it ends (${end}).`, { id, start, end });
     const unit = raw.unit ?? 'day';
@@ -95,8 +107,8 @@ export function validateChunks(list) {
 export function chunksFromTemplate(options) {
   const { template, period, unit = 'day', format = 'pmtiles', priority = 0 } = options ?? {};
   if (typeof template !== 'string' || !template) throw invalid('chunksFromTemplate needs a url template.', {});
-  const start = dayKeyOfDate(options.start);
-  const end = dayKeyOfDate(options.end ?? new Date());
+  const start = dayKeyFor(options.start, "chunksFromTemplate's start:", {});
+  const end = dayKeyFor(options.end ?? new Date(), "chunksFromTemplate's end:", {});
   if (!start || !end) throw invalid(`chunksFromTemplate needs a start date (got ${JSON.stringify(options.start)} and ${JSON.stringify(options.end)}).`, {});
   if (start > end) throw invalid(`The range starts (${start}) after it ends (${end}).`, { start, end });
   const days = period === 'week' ? 7 : period === 'day' ? 1 : typeof period?.days === 'number' ? Math.trunc(period.days) : null;
@@ -136,14 +148,21 @@ export function extentOf(chunk) {
 
 // A chunk's numbers are parsed from its keys once and remembered: the rules
 // below are asked about thousands of chunks on every drag of a selection.
-/** @type {WeakMap<object, { span: [number, number], days: [number, number] }>} */
+/** @type {WeakMap<object, { span: [number, number], days: [number, number], bucketDays: [string, string] }>} */
 const measured = new WeakMap();
 function measure(chunk) {
   let m = measured.get(chunk);
   if (!m) {
+    const first = bucketKeyOfDay(chunk.start, chunk.unit);
+    const last = bucketKeyOfDay(chunk.end, chunk.unit);
     m = {
-      span: [keyIndex(bucketKeyOfDay(chunk.start, chunk.unit), chunk.unit), keyIndex(bucketKeyOfDay(chunk.end, chunk.unit), chunk.unit)],
+      span: [keyIndex(first, chunk.unit), keyIndex(last, chunk.unit)],
       days: [keyIndex(chunk.start, 'day'), keyIndex(chunk.end, 'day')],
+      // Its span as whole BUCKETS, in day keys. A month-unit chunk that starts
+      // on the 15th still has the whole of that month on the axis, and
+      // `covers`/`ownerOf` say so; measuring it by its declared days instead
+      // made a window inside that bucket find nothing at all.
+      bucketDays: [dayRangeOfKey(first, chunk.unit)[0], dayRangeOfKey(last, chunk.unit)[1]],
     };
     measured.set(chunk, m);
   }
@@ -257,7 +276,11 @@ export function gapsIn(chunks, axis) {
   return gaps;
 }
 
-const touches = (chunk, from, to) => chunk.start <= to && chunk.end >= from;
+/** Does the chunk have a bucket in `from`..`to`? Measured in buckets, as `covers` is. */
+const touches = (chunk, from, to) => {
+  const [first, last] = measure(chunk).bucketDays;
+  return first <= to && last >= from;
+};
 
 /** How many days of `from`..`to` the chunks cover between them. */
 function coverage(chunks, from, to) {
@@ -322,8 +345,15 @@ const COARSER_MUST_SHOW_DAYS = 32;
  * middle of the window load and the rest reads as not loaded.
  *
  * A chunk wholly inside another's span (a rolling week over its year) is an
- * overlay: it loads whenever it touches the window and does not count against
- * the cap, which exists to bound the big ones.
+ * overlay: it loads whenever it touches the window, and the cap counts it
+ * apart from the big ones it sits on. Apart, not exempt -- one wide chunk
+ * makes every narrower chunk of its unit an overlay, so a day-unit overview
+ * over a year of daily files would otherwise load all 367 of them. At most
+ * `cap` overlays load, the ones nearest the middle of the window, which is
+ * how the no-fit branch below chooses among base chunks; a view therefore
+ * never loads more than `2 * cap`. A bucket whose overlay did not load is
+ * drawn from the chunk that contains it -- `ownerOf`, `gapsIn` and the
+ * orchestrator all read what is LOADED, and the container has the data.
  *
  * @param {ChunkDescriptor[]} chunks  The whole set.
  * @param {{ from: string, to: string }} window  Day keys, inclusive.
@@ -333,14 +363,20 @@ const COARSER_MUST_SHOW_DAYS = 32;
 export function forView(chunks, window, { cap = 3 } = {}) {
   const { from, to } = window;
   const byStart = (a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.id < b.id ? -1 : 1);
+  const middle = (day(from) + day(to)) / 2;
+  const distance = (c) => Math.abs((measure(c).days[0] + measure(c).days[1]) / 2 - middle);
+  /** The `n` nearest the middle of the window. Ties by start, so the answer is stable. */
+  const nearest = (list, n) => (list.length <= n ? list : [...list].sort((a, b) => distance(a) - distance(b) || byStart(a, b)).slice(0, n));
   const present = UNITS.filter((u) => chunks.some((c) => c.unit === u));
   const plans = [];
   for (const unit of present) {
     const touching = chunks.filter((c) => c.unit === unit && touches(c, from, to));
     if (!touching.length) continue;
     const inside = overlaysOf(touching);
-    const overlays = touching.filter((c) => inside.has(c));
+    const overlays = nearest(touching.filter((c) => inside.has(c)), Math.max(0, cap));
     const base = touching.filter((c) => !inside.has(c));
+    // `covered` counts `touching`, not what loads: an overlay's days are by
+    // definition inside a wider chunk's, so dropping it shows nothing less.
     plans.push({ unit, base, overlays, fits: base.length <= cap, covered: coverage(touching, from, to) });
   }
   if (!plans.length) return { unit: present[0] ?? 'day', load: [] };
@@ -351,11 +387,9 @@ export function forView(chunks, window, { cap = 3 } = {}) {
   }
   // Nothing fits the cap at any unit: the finest, as much of it as the cap allows.
   const finest = plans[0];
-  const middle = (day(from) + day(to)) / 2;
-  const distance = (c) => Math.abs((day(c.start) + day(c.end)) / 2 - middle);
-  const nearest = [...finest.base].sort((a, b) => distance(a) - distance(b)).slice(0, Math.max(1, cap));
-  const kept = finest.overlays.filter((o) => nearest.some((c) => c.start <= o.start && c.end >= o.end));
-  return { unit: finest.unit, load: [...nearest, ...kept].sort(byStart) };
+  const keptBase = nearest(finest.base, Math.max(1, cap));
+  const kept = finest.overlays.filter((o) => keptBase.some((c) => c.start <= o.start && c.end >= o.end));
+  return { unit: finest.unit, load: [...keptBase, ...kept].sort(byStart) };
 }
 
 /**
