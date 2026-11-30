@@ -221,11 +221,26 @@ export class TileCache {
   }
 
   add(tile) {
-    this.tiles.set(tile.id, { z: tile.index.z, bbox: tile.bbox, cells: tile.content?.cells ?? [], points: tile.content?.points ?? [] });
+    this.tiles.set(tile.id, { id: tile.id, z: tile.index.z, bbox: tile.bbox, cells: tile.content?.cells ?? [], points: tile.content?.points ?? [] });
   }
 
   remove(tile) {
+    const held = this.tiles.get(tile.id);
     this.tiles.delete(tile.id);
+    if (!held) return;
+    // A cell record outlives its tile unless the last loaded tile holding a
+    // piece of it goes too. Without this the records only ever grew: panning
+    // a view with 200 cells a tile left tens of thousands of them behind,
+    // for tiles deck.gl had long unloaded. A cell still held by another
+    // loaded tile keeps its record, widened bounds and all.
+    for (const feature of held.cells) {
+      const id = this.#idOf(feature);
+      if (id === null) continue;
+      const record = this.cells.get(id);
+      if (!record) continue;
+      record.pieces.delete(held.id);
+      if (!record.pieces.size) this.cells.delete(id);
+    }
   }
 
   clear() {
@@ -254,9 +269,14 @@ export class TileCache {
     return { keys, values };
   }
 
-  #cell(feature, bbox, id) {
+  /**
+   * `piece` is the id of the tile this copy of the cell arrived in, so a
+   * record knows which loaded tiles still hold it (see `remove`). Two tiles
+   * at different zooms can share a north-west corner, which the bbox-derived
+   * key this used to be could not tell apart.
+   */
+  #cell(feature, bbox, id, piece) {
     let record = this.cells.get(id);
-    const piece = `${bbox.west}:${bbox.north}`;
     if (!record) {
       record = { ...featureBounds(feature, bbox), ...this.#buckets(feature.properties), pieces: new Set([piece]) };
       this.cells.set(id, record);
@@ -312,7 +332,7 @@ export class TileCache {
         }
         // Absorb every piece -- even from a tile off screen -- before the
         // seen test, so a cell's bounds are whole by the time it is tested.
-        const record = this.#cell(f, t.bbox, id);
+        const record = this.#cell(f, t.bbox, id, t.id);
         if (offscreen || seen.has(id)) continue;
         seen.add(id);
         if (record.s > view.n || record.n < view.s || !lngOverlaps(record.w, record.e, view.w, view.e)) continue;

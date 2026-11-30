@@ -18,13 +18,19 @@ import { timelineStatusOf, presetsFor, inputsFor, trackNews, unboundStatus, live
 import { TOKENS_LIGHT, TOKENS_DARK } from './layer-control-theme.js';
 
 const CSS = `
-.cng-timeline {${TOKENS_LIGHT}
+/* The tokens' defaults, at ZERO specificity: a host overrides one by
+   declaring it on this panel's own class -- \`.cng-timeline { --cng-focus: … }\`
+   -- and that wins however the stylesheets are ordered. The \`is-light\` /
+   \`is-dark\` rules below are real class selectors, so an explicit
+   \`theme\` still beats both of these. */
+:where(.cng-timeline) {${TOKENS_LIGHT} }
+@media (prefers-color-scheme: dark) { :where(.cng-timeline) {${TOKENS_DARK} } }
+.cng-timeline {
   color-scheme: light dark; font: 12px/1.3 system-ui, sans-serif; color: var(--cng-ink); background: var(--cng-bg);
   border-radius: 4px; box-shadow: 0 0 0 1px var(--cng-border), 0 2px 10px var(--cng-shadow);
   box-sizing: border-box; padding: 6px 8px 4px; display: flex; flex-direction: column; gap: 4px;
   width: 320px; /* then the map's own width; see _fit() */
 }
-@media (prefers-color-scheme: dark) { .cng-timeline {${TOKENS_DARK} } }
 /* \`theme: 'dark' | 'light'\` says it outright, whatever the system prefers: the track is a canvas and cannot follow a media query. */
 .cng-timeline.is-light {${TOKENS_LIGHT} color-scheme: light; }
 .cng-timeline.is-dark {${TOKENS_DARK} color-scheme: dark; }
@@ -121,12 +127,13 @@ export class TimelineControl {
     // The view: spans, zoom, fit.
     this._presets = this._el('span', 'cng-tl-group');
     this._presets.setAttribute('aria-label', 'Show');
-    const zoom = this._el('span', 'cng-tl-group');
+    const zoom = (this._zoom = this._el('span', 'cng-tl-group'));
     zoom.append(
       this._button('−', () => this._canvas?.zoomBy(0.5), 'Zoom out in time'),
       this._button('+', () => this._canvas?.zoomBy(2), 'Zoom in in time'),
       this._button('Fit', () => this._canvas?.fitToSelection(), 'Fit the view to the selection'),
     );
+    this._steps = [back, forward];
 
     // The selection, as two dates.
     const dates = this._el('span', 'cng-tl-group');
@@ -136,6 +143,9 @@ export class TimelineControl {
     this._to.setAttribute('aria-label', 'Selection to');
     for (const input of [this._from, this._to]) input.addEventListener('change', () => this._onDates());
     dates.append(this._from, this._el('span', 'cng-tl-sep', '–'), this._to);
+    // Everything that does nothing without a layer to drive, so `_detach` can
+    // put it out of reach rather than leave it enabled and inert.
+    this._transport = [this._play, ...this._steps, this._speed, this._from, this._to];
 
     this._progress = this._el('span', 'cng-tl-progress');
     this._retry = this._button('Retry', () => {
@@ -182,6 +192,8 @@ export class TimelineControl {
     });
 
     this._applyTheme();
+    // Nothing to drive until a session is bound (`_attach` enables it).
+    this._setTransport(false);
     this.ready = this._start();
     win.requestAnimationFrame?.(() => this._fit?.());
     return root;
@@ -255,6 +267,13 @@ export class TimelineControl {
     }
   }
 
+  /** Enable or disable everything that drives the layer: with no layer, none of it does anything. */
+  _setTransport(on) {
+    for (const el of this._transport ?? []) el.disabled = !on;
+    for (const el of this._zoom?.children ?? []) el.disabled = !on;
+    for (const el of this._presets?.children ?? []) el.disabled = !on;
+  }
+
   _detach() {
     for (const off of this._bound.splice(0)) off();
     this._playback?.destroy();
@@ -267,6 +286,15 @@ export class TimelineControl {
     if (this._retry) this._retry.hidden = true;
     if (this._progress) this._progress.textContent = '';
     this._status?.setAttribute('aria-live', 'polite');
+    // `createPlayback().destroy()` announces nothing, so the transport is put
+    // back to rest here. Without this the button still read "Pause", with
+    // `aria-pressed="true"`, over a layer that is no longer on the map -- and
+    // it, the steps, the presets and the dates all stayed enabled and inert.
+    if (this._play) {
+      this._play.textContent = 'Play';
+      this._play.setAttribute('aria-pressed', 'false');
+    }
+    this._setTransport(false);
   }
 
   _attach(session) {
@@ -327,6 +355,8 @@ export class TimelineControl {
     this._bound.push(this._playback.on('change', onPlayback));
     onPlayback(this._playback.state);
 
+    // There is a layer to drive again.
+    this._setTransport(true);
     this._bound.push(session.on('change', (state) => this._sync(state)));
     // Tile progress is not an event: look while something is loading.
     const tick = this._win.setInterval(() => this._renderProgress(), 500);

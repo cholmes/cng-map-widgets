@@ -70,8 +70,27 @@ try {
     const gapDays = first.gaps.reduce((n, [a, b]) => n + (b - a + 1), 0);
     check('the axis is the whole record, with only the rolling week and this year loaded', first.unit === 'day' && first.axis.min === '20001101' && first.axis.max >= latest.end && first.loaded.length === 2 && first.loaded.includes('latest') && first.loaded.includes(thisYear.id) && gapDays > axisDays * 0.9,
       `axis ${first.axis.min}..${first.axis.max} (${axisDays.toLocaleString()} days); loaded: ${first.loaded.join(', ')}; ${gapDays.toLocaleString()} days reported as not loaded`);
-    check('the rolling week draws the days it owns, though the year has them too', first.drawing.length === 1 && first.drawing[0] === 'latest' && first.selection.from >= latest.start,
-      `selection ${first.selection.from}..${first.selection.to}; drawing: ${first.drawing.join(', ')} (the week is ${latest.start}..${latest.end})`);
+    // The rule is ownership, not "the rolling week is up to date": where the
+    // week and the year both hold a day, the week owns it. The published week
+    // can be several days stale (seen live: a week ending 20261126 under a
+    // default selection running to 20261130), and the year then draws the
+    // days beyond it -- which is correct, so the check tests the rule.
+    const overlaps = first.selection.from <= latest.end && first.selection.to >= latest.start;
+    const beyond = first.selection.from < latest.start || first.selection.to > latest.end;
+    check('on the default selection, a chunk draws exactly when the selection reaches into what it owns',
+      first.drawing.includes('latest') === overlaps && first.drawing.includes(thisYear.id) === beyond,
+      `selection ${first.selection.from}..${first.selection.to}; drawing: ${first.drawing.join(', ') || 'nothing'}; the week is ${latest.start}..${latest.end} (overlapped=${overlaps}, reached past=${beyond}), the year ${thisYear.start}..${thisYear.end}`);
+
+    // A selection wholly inside the week: the year has those days too and
+    // must not draw them. Restored afterwards, so later checks are unaffected.
+    const was = { from: first.selection.from, to: first.selection.to };
+    await page.evaluate((w) => window.DEMO.control._canvas.setSelectionDays(w.start, w.end), latest);
+    await settle();
+    const inWeek = await state();
+    check('the rolling week draws the days it owns, though the year has them too', inWeek.drawing.length === 1 && inWeek.drawing[0] === 'latest',
+      `selection ${inWeek.selection.from}..${inWeek.selection.to}, inside the week ${latest.start}..${latest.end}; drawing: ${inWeek.drawing.join(', ') || 'nothing'}; loaded: ${inWeek.loaded.join(', ')}`);
+    await page.evaluate((s) => window.DEMO.control._canvas.setSelectionDays(s.from, s.to), was);
+    await settle();
   }
 
   // --- 3. The histogram --------------------------------------------------------------------------
@@ -401,14 +420,34 @@ try {
     const out = await page.evaluate(async () => {
       const D = window.DEMO;
       const session = D.session;
+      // Playing when the layer goes: the transport has to come to rest with it.
+      const play = document.querySelector('.cng-tl-play');
+      play.click();
+      await new Promise((r) => setTimeout(r, 600));
+      const whilePlaying = { label: play.textContent, pressed: play.getAttribute('aria-pressed'), playing: D.control.playing };
       D.manager.remove('fires');
       await new Promise((r) => setTimeout(r, 400));
+      const transport = [...document.querySelectorAll('.cng-timeline button, .cng-timeline select, .cng-timeline input')].filter((el) => !el.classList.contains('cng-tl-retry'));
+      const afterRemoval = {
+        label: play.textContent,
+        pressed: play.getAttribute('aria-pressed'),
+        playing: D.control.playing,
+        enabled: transport.filter((el) => !el.disabled).map((el) => el.getAttribute('aria-label') ?? el.textContent ?? el.type),
+        controls: transport.length,
+      };
       D.map.jumpTo({ center: [-60, -10], zoom: 4 }); // somewhere new: a live layer would fetch
       await new Promise((r) => setTimeout(r, 2500));
-      return { layers: D.manager.list().length, deck: D.manager.deckLayers().length, destroyed: session.destroyed, mounts: session.set.mounts().length, bound: Boolean(D.session), line: document.querySelector('.cng-tl-status').textContent, playDisabledOrIdle: !D.control.playing };
+      return { whilePlaying, afterRemoval, layers: D.manager.list().length, deck: D.manager.deckLayers().length, destroyed: session.destroyed, mounts: session.set.mounts().length, bound: Boolean(D.session), line: document.querySelector('.cng-tl-status').textContent, playDisabledOrIdle: !D.control.playing };
     });
     check('removing the layer leaves nothing behind: no chunk layer, no request', out.layers === 0 && out.deck === 0 && out.destroyed && out.mounts === 0 && !out.bound && tileRequests === requestsBefore,
       `${out.deck} deck.gl layers, ${out.mounts} mounted chunks, ${tileRequests - requestsBefore} tile requests after moving the map; the panel says "${out.line}"`);
+    // Review C4: `createPlayback().destroy()` announces nothing, so the
+    // button went on reading "Pause", aria-pressed="true", over a layer that
+    // was gone -- and it, the steps, the presets and the dates stayed enabled
+    // and inert.
+    check('when its layer is removed the transport comes to rest and is disabled',
+      out.whilePlaying.label === 'Pause' && out.whilePlaying.pressed === 'true' && out.afterRemoval.label === 'Play' && out.afterRemoval.pressed === 'false' && !out.afterRemoval.playing && out.afterRemoval.enabled.length === 0,
+      `playing: "${out.whilePlaying.label}" (aria-pressed=${out.whilePlaying.pressed}); after the layer went: "${out.afterRemoval.label}" (aria-pressed=${out.afterRemoval.pressed}), ${out.afterRemoval.controls - out.afterRemoval.enabled.length} of ${out.afterRemoval.controls} controls disabled${out.afterRemoval.enabled.length ? `, still enabled: ${out.afterRemoval.enabled.join(', ')}` : ''}`);
   }
 
   // --- 12. Hygiene -----------------------------------------------------------------------------------------------------------

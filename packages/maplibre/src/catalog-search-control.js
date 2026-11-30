@@ -21,9 +21,15 @@ import { createCatalogSearchModel, catalogStatusOf, extentsGeoJson } from './cat
 import { areaFromBounds } from './imagery-search-model.js';
 import { TOKENS_LIGHT, TOKENS_DARK } from './layer-control-theme.js';
 
+// The ids the FIRST panel on a map uses. A second one derives its own from
+// them (see the constructor): one source and one set of layers cannot be
+// shared by two panels.
 export const EXTENT_SOURCE = 'cng-layer-catalog-extent';
 export const EXTENT_FILL = 'cng-layer-catalog-extent--fill';
 export const EXTENT_LINE = 'cng-layer-catalog-extent--line';
+
+/** How many panels have been constructed: what makes the ids above unique per instance. */
+let instances = 0;
 
 const DEBOUNCE_MS = 200;
 
@@ -39,12 +45,16 @@ export const KIND_LABELS = Object.freeze({
 });
 
 const CSS = `
-.cng-catalog-search {${TOKENS_LIGHT}
+/* The tokens' defaults, at ZERO specificity: a host overrides one by
+   declaring it on this panel's own class -- \`.cng-catalog-search { --cng-focus: … }\`
+   -- and that wins however the stylesheets are ordered. */
+:where(.cng-catalog-search) {${TOKENS_LIGHT} }
+@media (prefers-color-scheme: dark) { :where(.cng-catalog-search) {${TOKENS_DARK} } }
+.cng-catalog-search {
   color-scheme: light dark; font: 13px/1.4 system-ui, sans-serif; color: var(--cng-ink); background: var(--cng-bg);
   width: 320px; max-width: calc(100vw - 20px); border-radius: 4px; box-shadow: 0 0 0 1px var(--cng-border), 0 2px 10px var(--cng-shadow);
   display: flex; flex-direction: column; max-height: 78vh; /* then set from the map's own height; see _fit() */
 }
-@media (prefers-color-scheme: dark) { .cng-catalog-search {${TOKENS_DARK} } }
 .cng-catalog-search * { box-sizing: border-box; }
 .cng-cs-header { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--cng-border); }
 .cng-cs-header h3 { flex: 1; margin: 0; font-size: 13px; font-weight: 600; }
@@ -77,7 +87,10 @@ const CSS = `
 .cng-cs-badge { display: inline-block; font-size: 10px; color: var(--cng-badge-ink); background: var(--cng-badge-bg); border-radius: 3px; padding: 0 5px; margin-right: 4px; }
 .cng-cs-desc { font-size: 12px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .cng-cs-btn { font: inherit; border: 1px solid var(--cng-border); background: var(--cng-bg); color: var(--cng-ink); border-radius: 3px; padding: 2px 8px; cursor: pointer; justify-self: start; margin-top: 2px; }
-.cng-cs-btn:disabled { color: var(--cng-meta); cursor: default; }
+/* "Added" / "Adding…" stays FOCUSABLE (it is aria-disabled, not disabled: a
+   disabled button drops focus to <body> under the person's hand), so the
+   disabled look follows that instead. */
+.cng-cs-btn:disabled, .cng-cs-btn[aria-disabled="true"] { color: var(--cng-meta); cursor: default; }
 .cng-cs-note { font-size: 12px; color: var(--cng-meta); }
 .cng-cs-note.is-error { color: var(--cng-error); }
 .cng-cs-note:empty { display: none; }
@@ -120,6 +133,12 @@ export class CatalogSearchControl {
     this._manager = options.manager;
     this._color = options.extentColor ?? '#1971c2';
     this._collapsed = options.collapsed ?? false;
+    // Two panels of this kind on one map would otherwise share one source,
+    // one pair of layers and one `setTopLayers` owner, and each would wipe
+    // out the other's extent. The first keeps exactly the exported ids (the
+    // docs and the verifiers name them); each later one is suffixed.
+    const suffix = ++instances === 1 ? '' : `-${instances}`;
+    this._ids = { source: `${EXTENT_SOURCE}${suffix}`, fill: `${EXTENT_FILL}${suffix}`, line: `${EXTENT_LINE}${suffix}` };
     /** The model; its `state` is the truth this panel shows. Replaced if the control is removed and added again. */
     this.model = this._newModel();
     this._cleanup = [];
@@ -211,6 +230,20 @@ export class CatalogSearchControl {
     root.append(header, body);
 
     // --- wiring ----------------------------------------------------------------------
+    // Hover and focus are delegated to the LIST, not bound per card: cards
+    // are kept across searches now (see `_renderCards`), but one that is
+    // replaced or moved would lose its own listeners, and a listener on the
+    // list survives every rebuild.
+    const cardOf = (node) => node?.closest?.('.cng-cs-card')?.dataset.key ?? null;
+    const leaves = (event) => !this._results.contains(event.relatedTarget);
+    this._results.addEventListener('pointerover', (event) => this.model.hover(cardOf(event.target)));
+    this._results.addEventListener('pointerout', (event) => {
+      if (leaves(event)) this.model.hover(null);
+    });
+    this._results.addEventListener('focusin', (event) => this.model.hover(cardOf(event.target)));
+    this._results.addEventListener('focusout', (event) => {
+      if (leaves(event)) this.model.hover(null);
+    });
     this._cleanup.push(this.model.on('change', () => this._render()));
     this._onMove = () => {
       this._readView();
@@ -249,9 +282,9 @@ export class CatalogSearchControl {
     this.model.destroy();
     const map = this._map;
     if (map) {
-      this._manager.setTopLayers?.([], EXTENT_SOURCE);
-      for (const id of [EXTENT_LINE, EXTENT_FILL]) if (map.getLayer?.(id)) map.removeLayer(id);
-      if (map.getSource?.(EXTENT_SOURCE)) map.removeSource(EXTENT_SOURCE);
+      this._manager.setTopLayers?.([], this._ids.source);
+      for (const id of [this._ids.line, this._ids.fill]) if (map.getLayer?.(id)) map.removeLayer(id);
+      if (map.getSource?.(this._ids.source)) map.removeSource(this._ids.source);
     }
     this._root?.remove();
     this._map = null;
@@ -323,43 +356,69 @@ export class CatalogSearchControl {
     wrap.hidden = values.length === 0 && !chosen;
   }
 
-  _renderCards(state) {
-    const cards = state.results.map((result) => {
-      const card = this._el('li', 'cng-cs-card');
-      card.dataset.key = result.key;
-      if (isHttp(result.thumbnail)) {
-        card.classList.add('has-thumb');
-        const img = this._el('img', 'cng-cs-thumb');
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.alt = '';
-        img.referrerPolicy = 'no-referrer';
-        img.src = result.thumbnail;
-        card.append(img);
-      }
-      const title = this._el('div', 'cng-cs-title', result.title);
-      title.title = result.id;
-      card.append(title);
-      const meta = this._el('div', 'cng-cs-meta');
-      for (const kind of result.kinds ?? []) meta.append(this._el('span', 'cng-cs-badge', KIND_LABELS[kind] ?? kind));
-      meta.append(this._doc.createTextNode([result.catalog, result.license, yearsOf(result)].filter(Boolean).join(' · ')));
-      card.append(meta);
-      if (result.description) card.append(this._el('div', 'cng-cs-desc', result.description));
-      const add = this._el('button', 'cng-cs-btn');
-      add.type = 'button';
-      add.dataset.role = 'add';
-      add.addEventListener('click', () => this.model.add(result.key));
-      card.append(add);
-      const note = this._el('div', 'cng-cs-note');
-      note.setAttribute('role', 'status');
-      card.append(note);
-      card.addEventListener('mouseenter', () => this.model.hover(result.key));
-      card.addEventListener('mouseleave', () => this.model.hover(null));
-      card.addEventListener('focusin', () => this.model.hover(result.key));
-      card.addEventListener('focusout', () => this.model.hover(null));
-      return card;
+  _buildCard(result) {
+    const card = this._el('li', 'cng-cs-card');
+    card.dataset.key = result.key;
+    if (isHttp(result.thumbnail)) {
+      card.classList.add('has-thumb');
+      const img = this._el('img', 'cng-cs-thumb');
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.alt = '';
+      img.referrerPolicy = 'no-referrer';
+      img.src = result.thumbnail;
+      card.append(img);
+    }
+    const title = this._el('div', 'cng-cs-title', result.title);
+    title.title = result.id;
+    card.append(title);
+    const meta = this._el('div', 'cng-cs-meta');
+    for (const kind of result.kinds ?? []) meta.append(this._el('span', 'cng-cs-badge', KIND_LABELS[kind] ?? kind));
+    meta.append(this._doc.createTextNode([result.catalog, result.license, yearsOf(result)].filter(Boolean).join(' · ')));
+    card.append(meta);
+    if (result.description) card.append(this._el('div', 'cng-cs-desc', result.description));
+    const add = this._el('button', 'cng-cs-btn');
+    add.type = 'button';
+    add.dataset.role = 'add';
+    // Fifty buttons all called "Add to map" say nothing in a screen reader's
+    // list of them; each is named after its collection. `_patchCards` keeps
+    // that name in step with the visible label.
+    add.dataset.title = result.title || result.id || result.key;
+    add.addEventListener('click', () => {
+      // aria-disabled, not disabled (the button keeps focus), so the click
+      // still arrives: ignore it. The model refuses a second add too.
+      if (add.getAttribute('aria-disabled') === 'true') return;
+      this.model.add(result.key);
     });
-    this._results.replaceChildren(...cards);
+    card.append(add);
+    const note = this._el('div', 'cng-cs-note');
+    note.setAttribute('role', 'status');
+    card.append(note);
+    return card;
+  }
+
+  /**
+   * The cards for what was found, reconciled by result key: a card already on
+   * screen is kept, moved at most. Replacing the lot on every search threw a
+   * keyboard user on a card's button out to <body>, and a card that is a new
+   * element never gets `mouseenter` under a motionless pointer, so the
+   * hovered extent went stale. Hover and focus are delegated to the list
+   * (see `onAdd`), so a kept card needs no listeners of its own.
+   */
+  _renderCards(state) {
+    const have = new Map();
+    for (const card of this._results.children) have.set(card.dataset.key, card);
+    const wanted = state.results.map((result) => {
+      const card = have.get(result.key);
+      have.delete(result.key);
+      return card ?? this._buildCard(result);
+    });
+    for (const card of have.values()) card.remove(); // no longer a result
+    // Insert or move only what is out of place.
+    for (let i = 0; i < wanted.length; i++) {
+      const at = this._results.children[i];
+      if (at !== wanted[i]) this._results.insertBefore(wanted[i], at ?? null);
+    }
   }
 
   /** What changes without the list changing: the hovered card, each card's button and note. */
@@ -370,9 +429,17 @@ export class CatalogSearchControl {
       const button = card.querySelector('[data-role="add"]');
       const added = state.added.has(key);
       const adding = state.adding.has(key);
-      const label = added ? 'Added' : adding ? 'Adding…' : 'Add to map';
+      // `adding` first: a layer the manager has only started loading is
+      // already one of this result's, and "Added" would be ahead of itself.
+      const label = adding ? 'Adding…' : added ? 'Added' : 'Add to map';
       if (button.textContent !== label) button.textContent = label;
-      button.disabled = added || adding;
+      // Named after its collection, in step with the label above.
+      const what = button.dataset.title ?? key;
+      button.setAttribute('aria-label', adding ? `Adding ${what}…` : added ? `Added ${what}` : `Add ${what} to map`);
+      // Focusable throughout: `disabled` on the button under the person's
+      // hand throws focus to <body> the moment they click it.
+      if (added || adding) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
       const note = card.querySelector('.cng-cs-note');
       const mine = state.addNote?.id === key ? state.addNote : null;
       const text = mine?.text ?? '';
@@ -387,10 +454,17 @@ export class CatalogSearchControl {
     // The status line is written only when its words change: it is a live
     // region, and this runs on every hover.
     const said = catalogStatusOf(state);
-    if (this._rendered.line !== said.line) this._status.textContent = said.line;
-    if (this._rendered.tone !== said.tone) this._status.classList.toggle('is-error', said.tone === 'error');
-    this._rendered.line = said.line;
-    this._rendered.tone = said.tone;
+    // A note whose result is no longer a card has nowhere on a card to be
+    // painted (the list moved on while the add was in flight). It is said
+    // here instead, named, rather than dropped: the button went
+    // "Adding…" and back to "Add to map" with no word anywhere.
+    const orphan = state.addNote && !state.results.some((r) => r.key === state.addNote.id) ? state.addNote : null;
+    const line = orphan ? `${orphan.title}: ${orphan.text}` : said.line;
+    const tone = orphan ? orphan.tone : said.tone;
+    if (this._rendered.line !== line) this._status.textContent = line;
+    if (this._rendered.tone !== tone) this._status.classList.toggle('is-error', tone === 'error');
+    this._rendered.line = line;
+    this._rendered.tone = tone;
     if (this._rendered.facets !== state.facets || this._rendered.filters !== JSON.stringify(state.filters)) {
       this._rendered.facets = state.facets;
       this._rendered.filters = JSON.stringify(state.filters);
@@ -423,24 +497,24 @@ export class CatalogSearchControl {
   _placeExtent(map) {
     const state = this.model.state;
     const stale = this._drawn?.results !== state.results || this._drawn?.hovered !== state.hovered;
-    const source = map.getSource(EXTENT_SOURCE);
+    const source = map.getSource(this._ids.source);
     if (!source) {
-      map.addSource(EXTENT_SOURCE, { type: 'geojson', data: extentsGeoJson(state.results, state.hovered) });
+      map.addSource(this._ids.source, { type: 'geojson', data: extentsGeoJson(state.results, state.hovered) });
       this._drawn = { results: state.results, hovered: state.hovered };
     } else if (stale) {
       source.setData(extentsGeoJson(state.results, state.hovered));
       this._drawn = { results: state.results, hovered: state.hovered };
     }
-    if (map.getLayer(EXTENT_FILL) && map.getLayer(EXTENT_LINE)) return;
+    if (map.getLayer(this._ids.fill) && map.getLayer(this._ids.line)) return;
     const anchor = this._manager.anchor?.();
     const before = anchor && map.getLayer(anchor) ? anchor : undefined;
     // Only the hovered result is drawn: fifty overlapping extents, a third of
     // them the whole world, would say nothing.
     const hovered = ['==', ['get', 'hovered'], true];
-    if (!map.getLayer(EXTENT_FILL)) map.addLayer({ id: EXTENT_FILL, type: 'fill', source: EXTENT_SOURCE, filter: hovered, paint: { 'fill-color': this._color, 'fill-opacity': 0.08 } }, before);
-    if (!map.getLayer(EXTENT_LINE)) map.addLayer({ id: EXTENT_LINE, type: 'line', source: EXTENT_SOURCE, filter: hovered, paint: { 'line-color': this._color, 'line-width': 2 } }, before);
+    if (!map.getLayer(this._ids.fill)) map.addLayer({ id: this._ids.fill, type: 'fill', source: this._ids.source, filter: hovered, paint: { 'fill-color': this._color, 'fill-opacity': 0.08 } }, before);
+    if (!map.getLayer(this._ids.line)) map.addLayer({ id: this._ids.line, type: 'line', source: this._ids.source, filter: hovered, paint: { 'line-color': this._color, 'line-width': 2 } }, before);
     // Above the layer stack is the manager's to keep (see LayerManager.setTopLayers).
-    this._manager.setTopLayers?.([EXTENT_FILL, EXTENT_LINE], EXTENT_SOURCE);
+    this._manager.setTopLayers?.([this._ids.fill, this._ids.line], this._ids.source);
   }
 }
 

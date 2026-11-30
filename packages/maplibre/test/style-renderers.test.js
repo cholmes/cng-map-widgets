@@ -301,8 +301,83 @@ test('geojson: inline data draws with a default style by geometry type', async (
   assert.deepEqual(map.sourceIds(), []);
 });
 
-test('geojson: a url is handed to MapLibre as the source data', async () => {
+// Handed to MapLibre as `data: url`, a 404 or an HTML error page was
+// reported only as a map `error` event: the layer sat in the list as "ready"
+// with nothing drawn. The document is fetched here instead, as
+// pmtiles-vector reads its archive header for the same reason.
+test('geojson: a url is fetched, and what it returns becomes the source data', async () => {
   const map = createFakeMap();
-  await manager(map).add({ spec: 'cng-layer/1.0', id: 'remote', kind: 'geojson', source: { url: 'https://example.org/a.geojson' } });
-  assert.equal(map.getSource('cng-layer-remote--data').data, 'https://example.org/a.geojson');
+  const data = { type: 'FeatureCollection', features: [{ type: 'Feature', geometry: null, properties: {} }] };
+  stubFetch(() => ({ body: data }));
+  const entry = await manager(map).add({ spec: 'cng-layer/1.0', id: 'remote', kind: 'geojson', source: { url: 'https://example.org/a.geojson' } });
+  assert.equal(entry.status, 'ready');
+  assert.deepEqual(fetched, ['https://example.org/a.geojson']);
+  assert.deepEqual(map.getSource('cng-layer-remote--data').data, data);
+  assert.deepEqual(map.ours(), ['cng-layer-remote--fill', 'cng-layer-remote--line', 'cng-layer-remote--circle']);
+});
+
+test('geojson: a url that cannot be read fails the layer, instead of drawing nothing as "ready"', async () => {
+  for (const [label, respond] of [
+    ['a 404', () => ({ status: 404 })],
+    ['an HTML error page', () => ({ status: 200, body: '<!doctype html><title>Not found</title>' })],
+    ['JSON that is not GeoJSON', () => ({ status: 200, body: { hello: 'world' } })],
+  ]) {
+    const map = createFakeMap();
+    stubFetch(respond);
+    const m = manager(map);
+    await assert.rejects(
+      m.add({ spec: 'cng-layer/1.0', id: 'remote', kind: 'geojson', source: { url: 'https://example.org/a.geojson' } }),
+      (e) => e.code === 'LAYER_LOAD_FAILED',
+      label,
+    );
+    // It stays in the list as an error, so a panel can say what went wrong.
+    assert.deepEqual(m.list().map((e) => [e.id, e.status]), [['remote', 'error']], label);
+    assert.deepEqual(map.ours(), [], label);
+    assert.deepEqual(map.sourceIds(), [], label);
+  }
+});
+
+test('geojson: removing a layer mid-fetch aborts it, and the add settles as removed', async () => {
+  const map = createFakeMap();
+  let release;
+  const data = { type: 'FeatureCollection', features: [] };
+  globalThis.fetch = (url, options) =>
+    new Promise((resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new Error('The operation was aborted.')));
+      release = () => resolve({ ok: true, status: 200, json: async () => data });
+    });
+  const m = manager(map);
+  const pending = m.add({ spec: 'cng-layer/1.0', id: 'remote', kind: 'geojson', source: { url: 'https://example.org/a.geojson' } });
+  await Promise.resolve();
+  m.remove('remote');
+  const entry = await pending; // removed while loading is not a failure
+  assert.equal(entry.id, 'remote');
+  assert.deepEqual(m.list(), []);
+  assert.deepEqual(map.ours(), []);
+  assert.equal(typeof release, 'function');
+});
+
+// MapLibre sets a source's `attribution` as innerHTML, and a published style
+// supplies its own. It reaches addSource through this package, so this
+// package sanitises it.
+test("a published style's own source attribution is sanitised, not passed through", async () => {
+  const map = createFakeMap();
+  stubFetch(() => ({
+    body: {
+      ...style(),
+      sources: {
+        data: {
+          type: 'vector',
+          url: 'pmtiles://../sites.pmtiles',
+          attribution: '<img src=x onerror=alert(1)><a href="javascript:alert(2)">bad</a> &copy; <a href="https://ocha.example" onclick="alert(3)">OCHA</a>',
+        },
+      },
+    },
+  }));
+  await manager(map).add(spec({ attribution: [{ text: 'Fallback', license: 'CC0-1.0' }] }));
+  const html = map.getSource('cng-layer-sites--data').attribution;
+  assert.doesNotMatch(html, /<img|onerror|onclick|javascript:/);
+  assert.match(html, /&copy;/);
+  assert.match(html, /<a href="https:\/\/ocha\.example\/" target="_blank" rel="noopener noreferrer">OCHA<\/a>/);
+  assert.match(html, /bad/, 'the text of a dropped link is kept');
 });

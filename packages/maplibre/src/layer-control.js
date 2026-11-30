@@ -137,7 +137,15 @@ export class LayerControl {
       if (!root.querySelector('.layer-control-item-dragging, .layer-control-drop-placeholder')) this._syncPanelOrder();
       this._renderNotes(root);
     });
-    observer.observe(root, { childList: true, subtree: true });
+    // The PANEL, not the whole map container: everything this watches for --
+    // the header the Add button goes in, the rows the notes and the order
+    // belong to -- is inside it, while the map container also holds every
+    // other control's status line (rewritten four to sixteen times a second
+    // while a timeline plays, and none of it news here). 0.18.3 builds its
+    // panel inside `onAdd`, so it is already there; a version that did not
+    // would leave us watching the container, as before.
+    const panel = this._inner?.panel ?? root.querySelector('.layer-control-panel') ?? root;
+    observer.observe(panel, { childList: true, subtree: true });
     this._cleanup.push(() => observer.disconnect());
     this._ensureAddButton(root, doc);
     this._syncPanelOrder();
