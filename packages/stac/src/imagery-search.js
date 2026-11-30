@@ -304,9 +304,16 @@ export class ImagerySearch {
         // `imageryProfile()`) already read. See `resolveDataset`'s doc
         // comment in `@cngeo/extract-core`.
         collectionDocument: this._given.collectionDocument,
-        // What a search will ask for, so that for a single-file item table
-        // this reads the part's published index rather than its footer when
-        // one covers the search -- the same plan the first search will use.
+        // What a search will ask for -- in principle, so that for a
+        // single-file item table this reads the part's published index
+        // rather than its footer when one covers the search. In practice,
+        // `describeDataset({ columns })` can only do that for a dataset
+        // whose descriptor declares `table.columns` (its `projectionFor`
+        // returns null otherwise, finding 11), and `imageryProfile()`'s
+        // single-file dataset declares no `table` at all -- so today this
+        // always reads the footer here, exactly as omitting `columns`
+        // would. Left in place for the partitioned case (`warmParts`
+        // below), and in case a future profile DOES declare a table.
         columns: this._given.searchColumns,
       }).then((described) => {
         this._dataset = described.dataset;

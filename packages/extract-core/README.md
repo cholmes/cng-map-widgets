@@ -621,7 +621,12 @@ part's. `options.schema: false` never reads a footer.
 With `options.columns` — what the queries this is preparing for will ask for
 — the one metadata read may be the part's [published
 index](#a-published-index-of-a-parquet-footer-cng-pqidx10) rather than its
-footer. `columns` then describes what the FILE holds, from the index's
+footer. **This needs a descriptor that declares `table.columns`**: without
+one, `projectionFor` has nothing to derive a projection from and returns
+`null`, so an index is never even considered and the footer is read exactly
+as if `options.columns` had been omitted -- true today of every single-file
+`@cngeo/stac` imagery profile, whose dataset declares no `table` at all.
+`columns` then describes what the FILE holds, from the index's
 `coverage.file_columns`, never the index's pruned schema; those entries carry
 a `name` and no `struct`, because an index says which columns exist and not
 how they are encoded. **Treat a missing `struct` as "not known", never as
