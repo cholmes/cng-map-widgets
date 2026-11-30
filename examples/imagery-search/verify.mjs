@@ -305,6 +305,57 @@ async function runCase(key, expect, page) {
       `oldest first: ${oldest?.scenes.length} scenes, ${oldest?.status}${oldest?.error ? ` (${oldest.error})` : ''}, in date order: ${oldestOk}; ${cloud === null ? 'no cloud cover to order by' : `least cloudy first: ${cloud.scenes.slice(0, 4).map((s) => s.cloud?.toFixed(1)).join(', ')}… (${cloud.status}${cloud.error ? `: ${cloud.error}` : ''})`}; ${asked} requests made`);
   }
 
+  // --- 6c. Cards are kept, not rebuilt, as batches arrive (review, C6) ---------------------
+  // Every arriving batch used to replace the whole list. A keyboard user on
+  // the third card's button was thrown to <body>, and a card that is a new
+  // element never gets `mouseenter` under a motionless pointer, so the
+  // highlighted footprint went stale. A card whose scene is still a result
+  // must be the SAME element at the end of the search as when it appeared.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const list = document.querySelector('.cng-is-results');
+      const run = D.control.search();
+      const until = Date.now() + 120_000;
+      while (list.children.length === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      // Mark the elements of the first batch, as elements.
+      const early = [...list.children].map((card) => {
+        card.dataset.probe = '1';
+        return card.dataset.sceneId;
+      });
+      await run;
+      const cards = [...list.children];
+      return { early, ids: cards.map((c) => c.dataset.sceneId), marked: cards.filter((c) => c.dataset.probe === '1').map((c) => c.dataset.sceneId) };
+    });
+    const survivors = out.early.filter((id) => out.ids.includes(id));
+    check(key, 'a card whose scene is still a result survives the batches that follow', survivors.length > 0 && survivors.every((id) => out.marked.includes(id)),
+      `${out.early.length} cards in the first batch, ${out.ids.length} at the end; ${survivors.length} of those first scenes are still results and ${survivors.filter((id) => out.marked.includes(id)).length} of them are still the same element`);
+  }
+
+  // --- 6d. A settled profile does not rebuild the form under the typist (review, C5) --------
+  // `warm()` replaces `state.profile` with a settled object whose filters are
+  // the same ones already on screen. The panel rebuilt the whole filter grid
+  // and Order menu for it: values survived, focus and the caret did not.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const field = document.querySelector('.cng-is-filters input[type="number"]') ?? document.querySelector('.cng-is-form select');
+      if (!field) return null;
+      const which = field.dataset.cngField;
+      field.focus();
+      // Exactly what warm() does: the same filters, as a new object.
+      const profile = D.model.state.profile;
+      D.model.state.profile = { ...profile, filters: (profile.filters ?? []).map((f) => ({ ...f })) };
+      D.model.hover('\u0000none'); // a change, to make the panel render
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      const active = document.activeElement;
+      return { which, same: active === field, stillThere: document.body.contains(field), field: active?.dataset?.cngField ?? null, tag: active?.tagName ?? null };
+    });
+    check(key, 'a settled profile with the same filters leaves the form, and the focus in it, alone', out === null || (out.same && out.stillThere && out.field === out.which),
+      out === null ? 'this collection offers no filters and no order to type in' : `focus was in "${out.which}" and is in "${out.field}" (${out.tag}); the same element: ${out.same}`);
+  }
+
   // --- 7. "Add to map" ends in a ready layer and in pixels --------------------------------
   {
     const firstScene = await page.evaluate(() => {
@@ -329,6 +380,34 @@ async function runCase(key, expect, page) {
     const ok = added.list.length === 1 && layer.kind === 'cog' && layer.status === 'ready' && layer.group === info.id && added.added.includes(firstScene.id) && added.button === 'Added';
     check(key, '"Add to map" adds the scene as a ready cog layer in the collection\'s group', ok,
       layer ? `${layer.id}: ${layer.kind}, ${layer.status}, group ${layer.group}; button reads "${added.button}"${layer.error ? `; error: ${layer.error}` : ''}${layer.note ? `; note: ${layer.note}` : ''}` : `nothing was added; ${added.addError}`);
+
+    // Review C8/C9: every button is named after its own scene, and the one
+    // just clicked keeps focus -- `disabled` on the button under the
+    // person's hand threw focus to <body> -- while still refusing a second add.
+    {
+      const layersBefore = await page.evaluate(() => window.DEMO.manager.list().length);
+      const buttons = await page.evaluate(() => {
+        const first = document.querySelector('.cng-is-card [data-role="add"]');
+        return {
+          focused: document.activeElement === first,
+          label: first?.getAttribute('aria-label') ?? null,
+          title: document.querySelector('.cng-is-card .cng-is-title')?.textContent ?? '',
+          aria: first?.getAttribute('aria-disabled') ?? null,
+          disabled: first?.disabled ?? null,
+          names: [...document.querySelectorAll('.cng-is-card [data-role="add"]')].map((b) => b.getAttribute('aria-label')),
+        };
+      });
+      // A second click on the same (aria-disabled) button must do nothing.
+      // Dispatched, because Playwright's own `click()` refuses an
+      // aria-disabled button -- browser behaviour we are not relying on.
+      await page.evaluate(() => document.querySelector('.cng-is-card [data-role="add"]').click());
+      await page.waitForTimeout(400);
+      const layersAfter = await page.evaluate(() => window.DEMO.manager.list().length);
+      const distinct = new Set(buttons.names).size === buttons.names.length;
+      check(key, 'each "Add to map" button is named after its scene, keeps focus when clicked, and refuses a second add',
+        buttons.focused && buttons.aria === 'true' && buttons.disabled === false && buttons.label === `Added ${buttons.title}` && distinct && layersAfter === layersBefore,
+        `${buttons.names.length} buttons, ${new Set(buttons.names).size} distinct names, e.g. "${buttons.names[1] ?? buttons.names[0]}"; the clicked one reads "${buttons.label}" (aria-disabled=${buttons.aria}, disabled=${buttons.disabled}), still focused: ${buttons.focused}; layers ${layersBefore} -> ${layersAfter}`);
+    }
 
     // Pixels: the part of the scene that is in view, with the layer shown and
     // hidden. Polled, because tiles arrive after the layer is "ready".
@@ -424,8 +503,9 @@ async function runCase(key, expect, page) {
       observer.observe(live, { childList: true, characterData: true, subtree: true });
       const cards = [...document.querySelectorAll('.cng-is-card')];
       for (const card of cards.slice(0, 3)) {
-        card.dispatchEvent(new MouseEvent('mouseenter'));
-        card.dispatchEvent(new MouseEvent('mouseleave'));
+        // Hover is delegated to the list now, so these have to bubble.
+        card.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        card.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
       }
       await new Promise((r) => setTimeout(r, 50));
       observer.disconnect();
@@ -433,6 +513,32 @@ async function runCase(key, expect, page) {
     });
     check(key, 'hovering does not close the plan narration or re-announce the status', out.open && !out.hidden && out.stages > 0 && out.mutations === 0 && out.live === 'polite',
       `narration open after three hovers: ${out.open} (${out.stages} stages); ${out.mutations} changes to the live region ("${out.text}")`);
+  }
+
+  // --- 9b2. An add error for a scene that is off screen (review, C2) --------------------------
+  // `addError` is one slot keyed by scene id, painted by a loop over the
+  // cards on screen. When the list has moved on -- another keystroke, or a
+  // `moveend` re-ran the search while the scene's assets were being read --
+  // there is no card to paint it on, and the message was simply dropped.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const line = document.querySelector('.cng-is-status-line');
+      const before = line.textContent;
+      D.model.state.addError = { id: 'a-scene-that-is-not-a-result', title: 'Scene of Somewhere', error: new Error('its files could not be worked out') };
+      D.model.hover('\u0000none'); // a change, to make the panel render
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      const said = { text: line.textContent, error: document.querySelector('.cng-is-status').classList.contains('is-error'), cards: [...document.querySelectorAll('.cng-is-card-error')].map((n) => n.textContent).filter(Boolean) };
+      D.model.state.addError = undefined;
+      D.model.hover('\u0000none');
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      return { before, said, after: line.textContent };
+    });
+    check(key, 'an add error for a scene that is off screen is said in the status line, named',
+      out.said.text.includes('Scene of Somewhere') && out.said.text.includes('could not be worked out') && out.said.error && out.said.cards.length === 0 && out.after === out.before,
+      `the status line said "${out.said.text}" (error tone: ${out.said.error}); ${out.said.cards.length} card errors; back to "${out.after}" afterwards`);
   }
 
   // --- 9c. `map.setStyle()` (Phase 2 review, I3) -------------------------------------------------

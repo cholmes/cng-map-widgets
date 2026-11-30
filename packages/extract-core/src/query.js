@@ -108,8 +108,11 @@ export async function queryRows(dataset, area, filter, options = {}) {
 
   /** The files the attempt in progress was planned over, for the catch below. */
   let plannedUrls = [];
+  /** And the part listing those files came from, which can be just as stale. */
+  let plannedPartsKey = null;
   async function attempt(attemptOptions = {}) {
     plannedUrls = [];
+    plannedPartsKey = null;
     const enginePlan = await engine.plan(dataset, area, effective, {
       fetch: options.fetch,
       signal,
@@ -121,6 +124,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       noIndex: attemptOptions.noIndex,
     });
     plannedUrls = enginePlan.plan.perPart.map((p) => p.handle.url);
+    plannedPartsKey = enginePlan.plan.partsKey ?? null;
     const { outputColumns, geometryColumn } = enginePlan.plan;
     const estimate = await finalizeEstimate(enginePlan.plan, area, effective, {});
     const plan = {
@@ -157,11 +161,16 @@ export async function queryRows(dataset, area, filter, options = {}) {
    * footer: a file rewritten on a host that shows neither its size nor its
    * `Last-Modified` to a script decodes as garbage, with nothing to say why.
    * Forgetting the footers it used costs the next query one re-read, and
-   * without it every query fails the same way until the cache expires.
+   * without it every query fails the same way until the cache expires. The
+   * part LISTING those files came from goes too: a file rewritten under a kept
+   * footer is exactly the moment a dataset's set of parts may have changed
+   * as well, and re-planning from the same kept list would plan over the old
+   * files again.
    */
-  const forgetFooters = (err) => {
+  const forgetPlan = (err) => {
     if (!options.cache || signal?.aborted || err?.code === 'CANCELLED') return;
     for (const url of plannedUrls) options.cache.evict(url);
+    if (plannedPartsKey) options.cache.evictParts?.(plannedPartsKey);
   };
 
   let plan;
@@ -173,9 +182,10 @@ export async function queryRows(dataset, area, filter, options = {}) {
     // nothing was delivered: rows already handed to `onRows` cannot be taken
     // back, and the retry would deliver them a second time.
     if (!isFileChanged(err) || rows.length > 0 || signal?.aborted) {
-      forgetFooters(err);
+      forgetPlan(err);
       throw err;
     }
+    forgetPlan(err); // the footer is already gone; this drops the file list too
     try {
       // When the first attempt tripped specifically on a STALE PUBLISHED
       // INDEX, the retry must not use any index at all -- see the comment
@@ -185,7 +195,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       // make the retry read the real file.
       plan = await attempt({ noIndex: isIndexStale(err) });
     } catch (again) {
-      forgetFooters(again);
+      forgetPlan(again);
       throw again;
     }
   }

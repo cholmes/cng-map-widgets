@@ -99,7 +99,11 @@ function declaredColumns(collection) {
 function structFields(type) {
   const m = /^struct\s*([<(])/i.exec(type);
   if (!m) return [];
-  const [open, close, nameEnd] = m[1] === '<' ? ['<', '>', /:\s/] : ['(', ')', /\s/];
+  // Arrow's terminator is the COLON itself, not "colon then whitespace":
+  // `struct<visual:string>` (no space after the colon) is just as valid as
+  // `struct<visual: string>`, and requiring the space turned the whole
+  // `'visual:string'` into the field name.
+  const [open, close, nameEnd] = m[1] === '<' ? ['<', '>', /:/] : ['(', ')', /\s/];
   const body = type.slice(m[0].length, type.lastIndexOf(close));
   const fields = [];
   let depth = 0;
@@ -111,7 +115,7 @@ function structFields(type) {
     else if ((ch === ',' && depth === 0) || i === body.length) {
       const field = body.slice(start, i).trim();
       const end = field.search(nameEnd);
-      const name = (end === -1 ? field : field.slice(0, end)).replace(/^"|"$/g, '');
+      const name = (end === -1 ? field : field.slice(0, end)).trim().replace(/^"+|"+$/g, '');
       if (name) fields.push(name);
       start = i + 1;
     }

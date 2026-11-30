@@ -38,7 +38,11 @@ test('a date becomes its UTC day, whatever the local time zone', () => {
   assert.equal(dayKeyOfDate(new Date(Date.UTC(2026, 10, 25, 23, 59))), '20261125');
   // An instant late in the UTC day is still that UTC day, where a local-time reading east of Greenwich says tomorrow.
   assert.equal(dayKeyOfDate('2024-12-31T23:30:00Z'), '20241231');
-  assert.equal(dayKeyOfDate('not a date'), null);
+  // A string that is neither a day key nor ISO 8601 is refused rather than
+  // handed to `Date.parse`, which would read it in the machine's zone (see
+  // keys-zone.test.js). One that is well formed but names no real day is null.
+  assert.throws(() => dayKeyOfDate('not a date'), (e) => e.code === 'TIMELINE_INVALID');
+  assert.equal(dayKeyOfDate('2024-13-45'), null);
   assert.equal(dayKeyOfDate(null), null);
 });
 

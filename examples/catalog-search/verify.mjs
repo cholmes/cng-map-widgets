@@ -261,6 +261,32 @@ async function runPass(pass, indexUrl) {
       check(pass, '"Add to map" adds a vector-tile layer that is ready and draws features', out.list.length === 1 && addedLayer.kind === 'pmtiles-vector' && addedLayer.status === 'ready' && out.features > 0 && out.button === 'Added' && !out.note,
         addedLayer ? `${addedLayer.id}: ${addedLayer.kind}, ${addedLayer.status}, ${out.features} features on screen, with its published style: ${!addedLayer.note}; button "${out.button}"${addedLayer.error ? `; ${addedLayer.error}` : ''}` : `nothing added: ${JSON.stringify(out.note)}`);
       check(pass, "the collection's credit is displayed", Boolean(out.attribution) && out.credits.includes(out.attribution), `"${out.attribution}" in: ${out.credits.slice(0, 160)}`);
+      // Review C8/C9: every button is named after its own collection, and the
+      // one just clicked keeps focus -- `disabled` on the button under the
+      // person's hand threw focus to <body> -- while still refusing a second add.
+      const a11y = await page.evaluate((k) => {
+        const button = document.querySelector(`.cng-cs-card[data-key="${k}"] [data-role="add"]`);
+        const title = document.querySelector(`.cng-cs-card[data-key="${k}"] .cng-cs-title`)?.textContent ?? '';
+        return {
+          focused: document.activeElement === button,
+          label: button?.getAttribute('aria-label') ?? null,
+          aria: button?.getAttribute('aria-disabled') ?? null,
+          disabled: button?.disabled ?? null,
+          title,
+          names: [...document.querySelectorAll('.cng-cs-card [data-role="add"]')].map((b) => b.getAttribute('aria-label')),
+        };
+      }, target.key);
+      const layersBefore = await page.evaluate(() => window.DEMO.manager.list().length);
+      // A real click, dispatched: Playwright's own `click()` refuses an
+      // aria-disabled button, which is the browser behaviour we are NOT
+      // relying on -- the handler must refuse it too.
+      await page.evaluate((k) => document.querySelector(`.cng-cs-card[data-key="${k}"] [data-role="add"]`).click(), target.key);
+      await page.waitForTimeout(400);
+      const layersAfter = await page.evaluate(() => window.DEMO.manager.list().length);
+      check(pass, 'each "Add to map" button is named after its collection, keeps focus when clicked, and refuses a second add',
+        a11y.focused && a11y.aria === 'true' && a11y.disabled === false && a11y.label === `Added ${a11y.title}` && new Set(a11y.names).size === a11y.names.length && layersAfter === layersBefore,
+        `${a11y.names.length} buttons, ${new Set(a11y.names).size} distinct names, e.g. "${a11y.names.find((n) => n !== a11y.label) ?? a11y.names[0]}"; the clicked one reads "${a11y.label}" (aria-disabled=${a11y.aria}, disabled=${a11y.disabled}), still focused: ${a11y.focused}; layers ${layersBefore} -> ${layersAfter}`);
+
       if (first.hasRender) check(pass, 'with a render column, adding a collection fetches no collection JSON', usedJson === 0, `${usedJson} collection.json request(s)`);
       else check(pass, 'without a render column, adding a collection fetches its JSON once', usedJson === 1, `${usedJson} collection.json request(s)`);
     }
@@ -356,8 +382,9 @@ async function runPass(pass, indexUrl) {
         const observer = new MutationObserver((records) => { mutations += records.length; });
         observer.observe(live, { childList: true, characterData: true, subtree: true });
         for (const card of [...document.querySelectorAll('.cng-cs-card')].slice(0, 3)) {
-          card.dispatchEvent(new MouseEvent('mouseenter'));
-          card.dispatchEvent(new MouseEvent('mouseleave'));
+          // Hover is delegated to the list now, so these have to bubble.
+          card.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+          card.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
         }
         await new Promise((r) => setTimeout(r, 50));
         observer.disconnect();
@@ -396,6 +423,32 @@ async function runPass(pass, indexUrl) {
       });
       check(pass, 'the control can be removed and added again', out.gone.panels === 0 && !out.gone.source && out.panels === 1 && out.status === 'done' && out.results > 0 && out.cards === out.results,
         `removed: ${out.gone.panels} panels, source left: ${out.gone.source}; added again: ${out.status}, ${out.results} results, ${out.cards} cards`);
+    }
+
+    // --- 9b. A note for a result that is no longer on screen (review, C2) ----------------------------
+    // `addNote` is one slot keyed by result key, painted by a loop over the
+    // cards on screen. When the list has moved on -- another keystroke, or a
+    // `moveend` re-ran the search while the collection JSON was being fetched
+    // -- there is no card to paint it on, and the message was simply dropped.
+    // It belongs in the panel's own status line, with the item's title.
+    {
+      const out = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const status = document.querySelector('.cng-cs-status');
+        const before = status.textContent;
+        D.model.state.addNote = { id: 'a-key-that-is-not-a-result', title: 'Buildings of Somewhere', tone: 'error', text: 'the collection could not be fetched' };
+        D.model.hover('\u0000none'); // a change, to make the panel render
+        D.model.hover(null);
+        await new Promise((r) => setTimeout(r, 0));
+        const said = { text: status.textContent, error: status.classList.contains('is-error'), notes: [...document.querySelectorAll('.cng-cs-note')].map((n) => n.textContent).filter(Boolean) };
+        D.model.state.addNote = null;
+        D.model.hover('\u0000none');
+        D.model.hover(null);
+        await new Promise((r) => setTimeout(r, 0));
+        return { before, said, after: status.textContent };
+      });
+      check(pass, 'a note whose result is off screen is said in the status line, named', out.said.text.includes('Buildings of Somewhere') && out.said.text.includes('could not be fetched') && out.said.error && out.said.notes.length === 0 && out.after === out.before,
+        `the status line said "${out.said.text}" (error tone: ${out.said.error}); ${out.said.notes.length} card notes; back to "${out.after}" afterwards`);
     }
 
     // --- 10. Hygiene ---------------------------------------------------------------------------------------

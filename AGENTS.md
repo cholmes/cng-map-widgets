@@ -154,6 +154,11 @@ setMinisearchModules({ MiniSearch });                      // catalog search (re
 `@cngeo/stac` reads parquet through `@cngeo/extract-core`, so the
 `setDownloadModules` call above covers it.
 
+`setDeckModules()` must be called once, before the first deck-backed layer;
+a second call with a *different* module set is refused
+(`DECK_MODULES_INVALID`, `context.reason: 'already-injected'`). Handing the
+same object in again is a no-op.
+
 ---
 
 ## Recipe 1 — an `Area` from a live gazetteer
@@ -630,9 +635,13 @@ metadata (a declared `bbox`/`interval`/`rowCount`, or a probed size), so
 there is no "which kind of metadata" to report. Read it as absent, not as
 `'footer'` by default.
 
-Warning codes and what they mean for you: `no-covering` (no bbox column →
-full scan), `single-row-group` (a file that cannot be pruned at all),
-`no-statistics`, `degraded-to-bbox` (the `Area` has no usable
+Warning codes and what they mean for you: `no-covering` (no bbox column —
+or a declared covering none of the files can be read from — → full scan),
+`single-row-group` (a file that cannot be pruned at all), `no-statistics`
+(also raised, with a flat `columns` array, when a declared
+`timeColumn`/`timeInterval` is not in the data files or cannot hold a time:
+planning drops it instead of failing every read, and the window is not
+applied to it), `degraded-to-bbox` (the `Area` has no usable
 `filterGeometry`), `antimeridian-split`, `estimate-wide` (`max/estimate > 10`
 — say "between X and Y", do not pretend to know), `share-alike` (the output
 inherits a share-alike license), `large-download` (`{ bytes, estimatedSeconds
@@ -738,7 +747,9 @@ map).
 ## Recipe 6 — a layer stack, from STAC or by hand
 
 A `LayerSpec` is plain JSON: `{ spec: 'cng-layer/1.0', id, title, kind,
-source, style?, bbox?, attribution[], group? }`. `kind` is one of
+source, style?, bbox?, attribution[], group? }` (`group` is carried on the
+spec for a host's own use; the shipped layer panel does not group by it).
+`kind` is one of
 `pmtiles-vector`, `cog`, `geojson`, `timeline` (drawable), `scenes` (a
 collection of imagery: not one picture, so it is *searched* — recipe 7 — and
 each scene found becomes a `cog`), `table` and `unsupported` (nothing to
@@ -761,7 +772,7 @@ layer.attribution;       // what your UI MUST display
 validateLayerSpec(layer);   // throws a CngError (`LAYER_INVALID`) for a spec that is not one
 ```
 
-In a browser (`examples/layers-demo/verify.mjs`, 15 checks):
+In a browser (`examples/layers-demo/verify.mjs`, 16 checks):
 
 ```js
 import { LayerManager, LayerControl, urlAddProvider } from '@cngeo/maplibre';
@@ -786,7 +797,15 @@ Hard rules:
   (`LAYER_LOAD_FAILED`), **leaves the layer in the list** with
   `status: 'error'`. Read `list()`, do not assume.
 - A COG is read by range request and reprojected in the browser from its own
-  CRS (UTM included). It does not need to be in Web Mercator.
+  CRS (UTM included). It does not need to be in Web Mercator. A browser with
+  no WebGL2 cannot draw a `cog` or a `timeline` at all, and `add()` refuses
+  one there with `LAYER_UNSUPPORTED` rather than reporting `ready` over an
+  empty map (`deckSupport()` is the same probe, if you would rather not
+  offer the layer).
+- A `geojson` layer given `source.url` is fetched by the renderer, not
+  handed to MapLibre as a URL: a 404, an HTML error page or a body that is
+  not GeoJSON is `LAYER_LOAD_FAILED` rather than a layer that is `ready`
+  with nothing drawn.
 - `source` is data. A function anywhere in it fails validation.
 
 ## Recipe 7 — imagery search over STAC-GeoParquet
@@ -836,12 +855,16 @@ Hard rules:
   rejects.** Check the flag before you clear a list.
 - **A time filter means "overlaps the window"**, per row, as
   `start_datetime ?? datetime` … `end_datetime ?? datetime`. OpenAerialMap
-  items have no `datetime` at all, and are found.
+  items have no `datetime` at all, and are found. A zone-less `time.start`/
+  `time.end` (what an `<input type="datetime-local">` produces) is read as
+  UTC, not the reader's own zone.
 - The first search of a collection pays for its part listing and footers
   (Sentinel-2: about 8 MB, several seconds, more on a slow day — the snippet
   above has measured between 10 and 36 s cold). Both are kept for ten
-  minutes (`options.maxAgeMs`), so a repeated search pays for row reads
-  only. `search.warm()`, when the panel opens, pays for the listing ahead of
+  minutes and up to 64 entries, least recently used dropped first
+  (`options.maxAgeMs`; a bigger bound needs your own `options.cache`, a
+  `createPlanCache({ maxEntries })`), so a repeated search pays for row
+  reads only. `search.warm()`, when the panel opens, pays for the listing ahead of
   time — and for the footer too only when the items are one file (NAIP,
   OpenAerialMap), not a partitioned set (Sentinel-2) **unless you tell it
   the window**: `search.warm({ time, area? })` additionally opens the
@@ -882,6 +905,8 @@ Hard rules:
   another host, since an index's offsets are absolute). `indexNaming` is the
   one form that can 404; a miss reads the footer and raises
   `index-unusable`.
+- A non-finite or non-positive `limit` (`0`, a negative number, `NaN`) is
+  not refused: it falls back to the default (200).
 - `truncated: true` means `limit` cut the list, not that the search failed.
 
 ## Recipe 8 — catalog search over a `collections.parquet`
@@ -910,7 +935,9 @@ source;            // 'render' (read from the index) or 'collection' (its JSON w
 
 `search()` also takes `area` (an `Area`), `time: { start?, end? }`,
 `license`, `catalog` and `kinds`. Results whose extent *fits* the area rank
-above global ones.
+above global ones. A zone-less `time.start`/`time.end` is read as UTC, not
+the reader's own zone, and a non-finite or non-positive `limit` falls back
+to the default (50).
 
 ```js
 const one = facets.catalog[0];                                            // { value, count }
@@ -920,8 +947,8 @@ const one = facets.catalog[0];                                            // { v
 **An option `search()` does not know is ignored, not refused**: `within:
 'unosat'` returns everything, unfiltered. The names are exactly those above.
 
-In a browser (`examples/catalog-search/verify.mjs`: 21 checks against the
-live registry, and the same 21 again against an index with a `render` column
+In a browser (`examples/catalog-search/verify.mjs`: 23 checks against the
+live registry, and the same 23 again against an index with a `render` column
 when `experiments/e13-render-column/build.mjs` has built one locally):
 
 ```js
@@ -996,7 +1023,7 @@ chunks.length;   // 27 -- one request per item
 skipped;         // [{ href, reason }] for an item that is gone or has no tiles
 ```
 
-In a browser (`examples/timeline-firms/verify.mjs`, 24 checks):
+In a browser (`examples/timeline-firms/verify.mjs`, 26 checks):
 
 ```js
 import { LayerManager, LayerControl, TimelineControl, describePmtilesChunk } from '@cngeo/maplibre';
@@ -1064,13 +1091,20 @@ Hard rules:
   `describePmtilesChunk(url)`. A catalog's item dates can lag its file too.
 - The **axis** is the whole chunk set; what is **loaded** follows the view
   (`cap`, default 3 big chunks); what **draws** follows the selection. What is
-  not loaded is hatched, never drawn as zero: `state.gaps`.
+  not loaded is hatched, never drawn as zero: `state.gaps`. A chunk wholly
+  inside another's span (a rolling "latest" week inside its year) is an
+  **overlay** and is capped separately — at most `cap` of them, nearest the
+  middle of the view — so `forView` returns at most `2 × cap` chunks. A
+  bucket whose overlay did not load is drawn from the chunk that contains
+  it, not as a gap.
 - Where chunks overlap, each bucket has **one owner**: higher `priority`,
   then the narrower span.
 - A chunk that will not open is in `state.failed`, with a `retry(id)`. It
   does not fail the layer unless the layer has never shown anything.
 - Day keys are **UTC calendar days**. A date-time with no zone is read as
-  UTC, not in the viewer's zone.
+  UTC, not in the viewer's zone. A date in a descriptor must be a day key
+  (`YYYYMMDD`) or ISO 8601; any other string (`'2024/01/01'`) is refused with
+  `TIMELINE_INVALID` rather than read in the viewer's zone.
 - A page with a timeline needs `@cngeo/timeline` in its import map (see
   Setup). It fails when the layer is added, not at load, without it.
 
@@ -1308,9 +1342,16 @@ live on 2026-11-17, against a Kenya bbox:
 The fallback also fires when a declared covering turns out to be *unusable* —
 which is not hypothetical: a STAC-GeoParquet `bbox` column is a LIST
 (`[xmin, ymin, xmax, ymax]`), not a struct, so a `struct` covering inferred
-from its name reads `bbox.xmin`, gets nothing, and used to report
-`basis: 'covering bbox'` while pruning nothing *and* suppressing the
-`no-covering` warning.
+from its name read `bbox.xmin` and got nothing. Two things changed in 0.4:
+the inference now requires a *plain* struct, so a LIST named `bbox` infers
+`{ kind: 'none' }` in the first place; and a **declared** covering that no
+selected file can be read from is downgraded to `{ kind: 'none' }` at plan
+time when there are no native statistics to fall back to — the stage then
+reports `no covering — full scan`, `no-covering` fires, and the row-level
+test reads the geometry. That last part is a correctness fix, not
+cosmetics: a row whose bbox is *unknowable* was being treated as a row
+outside the area, which returned **zero rows** for a `dropGeometry` or
+`mode: 'bbox'` request against such a file.
 
 There is still no per-ROW bbox in a native-stats file, so a row-level test
 decodes geometry exactly as `{ kind: 'none' }` does.
@@ -1443,8 +1484,18 @@ layer to stop the requests.
 
 **W7. `add()` can reject and still leave a layer in the list**
 (`LAYER_LOAD_FAILED`, `status: 'error'`), so the panel can show what failed
-and why. There is no retry: `manager.remove(id)`, then `add()` again. Render
-from `manager.list()`, not from which promises resolved.
+and why. There is no retry: `manager.remove(id)`, then `add()` again — which
+is safe at any point, including while the first `add()` is still in flight:
+the abandoned add resolves as removed, releases its own map ids and any
+session it had opened, and a renderer with a request in flight is told to
+abort it. Render from `manager.list()`, not from which promises resolved.
+
+**W8. A panel's Add button is `aria-disabled`, not `disabled`, while a scene
+or collection is being added or is added, so it keeps focus.** Playwright's
+`click()` refuses an aria-disabled element, so a test that means to check
+the refusal must dispatch the click (`el.click()`). The first panel of a
+kind on a map keeps the documented source/layer ids; a second one derives
+its own with a numeric suffix.
 
 ---
 
@@ -1471,7 +1522,13 @@ try {
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` is `true` by default for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
-`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`. Full tables:
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`. A failed lazy
+load of pmtiles, the layer panel or hyparquet is `NETWORK` (retryable, and
+not remembered: the next call tries again); the deck.gl bundle is
+`DECK_LOAD_FAILED`. One `DATASET_UNRESOLVED` sub-case opts out:
+`context.reason: 'schema'` (a read of a column the file does not have)
+carries `retryable: false` and `context.column`, and the engine does not
+retry it. Full tables:
 [extract-core](packages/extract-core/README.md#error-codes),
 [upload-core](packages/upload-core/README.md#error-codes),
 [spec](packages/spec/README.md#errors).

@@ -177,9 +177,21 @@ decoding geometry:
 | `{ kind: 'columns', xmin, ymin, xmax, ymax }` | Four top-level columns. |
 | `{ kind: 'none' }` | No covering. Pruning cannot narrow the read, and the estimate says so (`no-covering`). |
 
+**A covering the files cannot be read from is downgraded, not believed.** Once
+the first footer is in, a declared `struct`/`columns` covering that yields no
+bbox for any row group — a renamed field, or STAC-GeoParquet's `bbox`, which is
+a LIST of four doubles and not a struct at all — falls back to the geometry
+column's native statistics if the file has them, and otherwise becomes
+`{ kind: 'none' }`: the `row-group-bbox` stage says `no covering — full scan`,
+`no-covering` fires, and the row-level test reads the geometry instead. It has
+to: a row whose bbox is *unknowable* is not a row outside the area, and
+treating it as one returned zero rows for a `dropGeometry` or `mode: 'bbox'`
+request against such a file. The output projection is unchanged by the
+downgrade — the column is still a column of the file.
+
 Omit `table` entirely and it is inferred from the first file's parquet schema —
-`geometry` if present, a `bbox` struct if present, and STAC's time columns by
-name **and type**: `datetime` becomes the `timeColumn`, and a
+`geometry` if present, a plain `bbox` **struct** if present (a LIST named
+`bbox` is not one), and STAC's time columns by name **and type**: `datetime` becomes the `timeColumn`, and a
 `start_datetime` / `end_datetime` pair becomes `timeInterval` (below), when
 the column is a timestamp, a date or a string. A bare integer of that name is
 left alone — seconds, milliseconds or a year cannot be told apart, and a
@@ -218,6 +230,21 @@ before 0.3.0 that was all that ran, so a download carried every row of any
 group that merely overlapped it. A row whose time is null is in no window.
 With no declared `timeColumn` there is nothing to test per row; the
 estimate says so with `no-statistics`.
+
+**A declared time column is checked against the file.** `timeColumn` and
+`timeInterval` are derived from a collection's `table:columns` by name, and
+that list can describe another file or an older one — read literally, every
+row-group read then failed with `parquet column not found: start_datetime`.
+Planning now reconciles both against the first file's real footer and drops
+what it cannot answer for: a column the file lacks, or whose type cannot hold
+a time (an INT64 of epoch *seconds* read as epoch milliseconds prunes against
+a window a thousand years off). `no-statistics` then says which columns, in
+`warning.columns`, and the time filter is simply not applied to them. An
+interval is dropped whole when either side fails, since both the span
+predicate and the span prune need both columns.
+
+An **empty** window matches nothing, per row and per row group: `[t, t)`,
+`(t, t]` and `(t, t)` are empty, while `[t, t]` is the single instant `t`.
 
 **Interval data.** A table whose rows cover a span declares
 `table.timeInterval: { start, end }` beside `timeColumn` (found by name, as
@@ -752,13 +779,24 @@ row. Pass one cache as `options.cache` to `queryRows()` and `estimate()` and
 both are kept. With none, nothing changes.
 
 ```js
-const cache = createPlanCache({ maxAgeMs: 600_000, loadTimeoutMs: 120_000 });   // the defaults
-cache.stats();        // { partListings, footers, hits, misses }
-cache.evict(url);     // forget one file's footer
+const cache = createPlanCache({ maxAgeMs: 600_000, loadTimeoutMs: 120_000, maxEntries: 64 });   // the defaults
+cache.stats();          // { partListings, footers, hits, misses }
+cache.evict(url);       // forget one file's footer
+cache.evictParts(key);  // forget one part listing (`plan.partsKey`, from partListingKey())
 cache.clear();
 ```
 
 - It holds metadata only — part lists and decoded footers — never rows.
+- **It is bounded** (`maxEntries`, `PLAN_CACHE_MAX_ENTRIES` = 64 each for part
+  listings and footers; `0` for no bound). An age alone frees nothing: an
+  entry nobody asks for again is held until someone does, and one decoded
+  Sentinel-2 footer is ~8 MB. Past the bound the least recently *used* entry
+  goes (a hit counts as a use), expired entries first, and never one whose
+  load is still in flight — that one is shared, and dropping it would send
+  the next caller to the network for something already on its way. 64 is well
+  above the parts of the dataset in front of a user (FIRMS: 27 files;
+  Sentinel-2: 12) plus a few datasets they moved through, so the hit rate is
+  unaffected.
 - Concurrent plans share one load. A failed load is not kept.
 - A cached footer costs **no** request, not even a `HEAD`.
 - A load runs without the caller's abort signal: a search superseded
@@ -782,10 +820,15 @@ cache.clear();
     (`Access-Control-Expose-Headers`: source.coop sends `*`, GitHub Pages
     sends nothing).
   - Where a host shows neither, nothing can tell. So a `queryRows()` that
-    fails while reading also drops the footers it used: the next query
-    re-reads them, instead of every query failing until `maxAgeMs`.
+    fails while reading also drops the footers it used **and the part listing
+    they came from**: a file rewritten under a kept footer is exactly when a
+    dataset's set of parts may have changed too, and re-planning from the
+    same kept list would plan over the old files again.
 - A source that lists its own `parts` is never cached: it costs nothing to
-  enumerate and has nothing to key on.
+  enumerate and has nothing to key on. Neither is one whose identity cannot
+  be stated — `partListingKey()` is `null` for a source with no `url`, no
+  `urls`, no `glob` and no `enumeration`, and an entry no key can tell from
+  another dataset's is worse than no entry.
 
 ### `resolveDataset(descriptor, options?) => Promise<DatasetDescriptor>`
 
@@ -1212,6 +1255,7 @@ passed through unchecked.
 `boundedExact`, `boundedRange`, `addBounded`, `sumBounded`, `scaleBounded`,
 `capBounded`, `isEstimateWide`, `enumeratePartitions`,
 `partitionPruneCascade`, `pruneRowGroupsByBBox`, `pruneRowGroupsByTime`,
+`partListingKey`, `PLAN_CACHE_MAX_ENTRIES`,
 `CDN`, `loadHyparquet`, `loadHyparquetWriter`, `setHyparquetModules`,
 `clearHyparquetModules`, `CngError`, `CancelledError`,
 `CeilingExceededError`, `isCngError`, `VERSION`.
@@ -1230,7 +1274,7 @@ be reworded.**
 
 | code | retryable | what the UI should say / do |
 |---|---|---|
-| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. |
+| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. Two sub-cases carry a `context.reason` and are **not** retryable in the usual sense: `'file-changed'` (retryable, but only after a re-plan — see `createPlanCache`) and `'schema'` (`retryable: false`, `context.column`) for a read of a column the file does not have, which no second attempt can fix and which the engine therefore does not retry. |
 | `DATASET_UNSUPPORTED` | no | Design call #8's graceful refusal. "Downloads aren't supported for raster/zarr data." Names what was found. |
 | `DATASET_NO_GEOMETRY_COLUMN` | no | "This table has no geometry column." |
 | `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. |
@@ -1292,6 +1336,11 @@ restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.33.0`,
 Inside a bundler this is not optional hygiene: `import(CDN.hyparquet)` is a
 runtime-computed specifier no bundler can rewrite, so without injection a
 bundled app that already has hyparquet runs a second copy off the network.
+
+On the CDN path, a **failed** load is not remembered: it rejects with a
+retryable `CngError` (`NETWORK`, the import failure as `cause`) and the next
+`estimate()`/`download()` tries again. It used to keep the rejection, so one
+CDN hiccup made every later call fail until the page was reloaded.
 
 ---
 

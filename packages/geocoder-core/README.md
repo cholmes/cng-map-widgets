@@ -484,6 +484,10 @@ await geocoder.load();        // now works in Node, or against the host's copy
 package expects are in `src/cdn.js`: `hyparquet@1.33.0`,
 `hyparquet-compressors@1.1.3`.
 
+On the CDN path a failed load is not remembered: it rejects with a retryable
+`CngError` (`NETWORK`, the import failure as `cause`) and the next `load()`
+tries again.
+
 ## The index contract, briefly
 
 `indexUrl` points at a JSON manifest, not the parquet. You can read it yourself

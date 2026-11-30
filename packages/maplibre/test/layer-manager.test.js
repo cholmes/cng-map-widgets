@@ -565,3 +565,150 @@ test('destroy removes every layer, the overlay, and its map listeners', async ()
   assert.equal(map.listenerCount('style.load'), 0);
   await assert.rejects(manager.add(vector('late')), (e) => e.code === 'LAYER_INVALID' && e.context.reason === 'destroyed');
 });
+
+// --- review fixes: a dead entry's own resources, parked adds, a stale
+// beforeId, a non-finite move index, and guest-layer order ----------------
+
+test('a dead entry\'s map objects go even when another entry of ANOTHER kind took its id', async () => {
+  const map = createFakeMap();
+  const gate = deferred();
+  let removed = 0;
+  // The abandoned add lands LAST and puts its own source and layers on the
+  // map. Nothing else owns them: the replacement is a deck layer.
+  const slow = (ctx) => ({
+    async add() {
+      await gate.promise;
+      ctx.map.addSource('cng-layer-thing', { type: 'geojson' });
+      ctx.map.addLayer({ id: 'cng-layer-thing', type: 'fill', source: 'cng-layer-thing' });
+    },
+    remove() {
+      removed++;
+      if (ctx.map.getLayer('cng-layer-thing')) ctx.map.removeLayer('cng-layer-thing');
+      if (ctx.map.getSource('cng-layer-thing')) ctx.map.removeSource('cng-layer-thing');
+    },
+    setVisible() {},
+    setOpacity() {},
+    styleLayerIds: () => ['cng-layer-thing'],
+  });
+  const manager = new LayerManager(map, { renderers: { geojson: slow, cog: deckRenderer() } });
+  const first = manager.add(vector('thing'));
+  manager.remove('thing');
+  await manager.add(raster('thing'));
+  gate.resolve();
+  await first;
+  await manager.settled();
+  assert.equal(removed, 1, 'the abandoned entry released what it had put on the map');
+  assert.deepEqual(map.ours(), []);
+  assert.deepEqual(map.sourceIds(), []);
+  assert.deepEqual(manager.list().map((e) => [e.id, e.kind, e.status]), [['thing', 'cog', 'ready']]);
+});
+
+test('a dead entry\'s renderer.remove() runs when the heir owns no map ids: no leaked session', async () => {
+  const map = createFakeMap();
+  const sessions = [];
+  const releases = [];
+  // Modelled on timelineRenderer: remove() tears down a session (a 'moveend'
+  // listener, a live chunk set, timers), not map ids.
+  const sessionish = (ctx) => {
+    let mine = null;
+    return {
+      async add() {
+        if (mine) return;
+        await new Promise((r) => releases.push(r));
+        const onMove = () => {};
+        ctx.map.on('moveend', onMove);
+        mine = { destroyed: false, destroy() { this.destroyed = true; ctx.map.off('moveend', onMove); } };
+        sessions.push(mine);
+      },
+      remove() { mine?.destroy(); mine = null; },
+      setVisible() {},
+      setOpacity() {},
+      deckLayers: () => [],
+      handle: () => mine,
+    };
+  };
+  const manager = new LayerManager(map, { renderers: { geojson: sessionish } });
+  const first = manager.add(vector('fires'));
+  await Promise.resolve();
+  manager.remove('fires');                 // the documented way to retry
+  const second = manager.add(vector('fires'));
+  await Promise.resolve();
+  releases[1]();                           // the heir's session is created
+  await second;
+  releases[0]();                           // the abandoned add lands last
+  await first;
+  await manager.settled();
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions.filter((s) => s.destroyed).length, 1, 'the abandoned session was destroyed');
+  assert.equal(manager.handle('fires').destroyed, false, 'the live one was not');
+  assert.equal(map.listenerCount('moveend'), 1, 'only the live session still listens');
+});
+
+test('remove() while an add is parked on the style settles that add, and settled()', async () => {
+  const map = createFakeMap({ styleLoaded: false });
+  const manager = new LayerManager(map, { renderers: renderers() });
+  const pending = manager.add(vector('early'));
+  await Promise.resolve();
+  assert.equal(manager.get('early').status, 'loading');
+  manager.remove('early');
+  const entry = await Promise.race([pending, new Promise((r) => setTimeout(() => r('HUNG'), 200))]);
+  assert.notEqual(entry, 'HUNG');
+  assert.equal(entry.id, 'early');
+  assert.deepEqual(manager.list(), []);
+  const done = await Promise.race([manager.settled().then(() => 'settled'), new Promise((r) => setTimeout(() => r('HUNG'), 200))]);
+  assert.equal(done, 'settled');
+});
+
+test('a deck layer is never given a beforeId the style no longer has', async () => {
+  const map = createFakeMap();
+  let ctxOf;
+  const manager = new LayerManager(map, { renderers: { cog: (ctx) => { ctxOf = ctx; return deckRenderer()(ctx); } } });
+  await manager.add(raster('img'));
+  assert.equal(overlayOf(map).props.layers[0].beforeId, 'labels');
+  // What map.setStyle() does to the anchor, before _rebuild() has re-applied
+  // the order: a renderer's own timer can call redraw() in that window.
+  map.removeLayer('labels');
+  ctxOf.redraw();
+  assert.equal(overlayOf(map).props.layers[0].beforeId, undefined);
+});
+
+test('move(id, <not a number>) does nothing, rather than moving to the bottom', async () => {
+  const manager = new LayerManager(createFakeMap(), { renderers: renderers() });
+  for (const id of ['a', 'b', 'c']) await manager.add(vector(id));
+  const events = [];
+  manager.on('change', (e) => events.push(e.type));
+  for (const bad of [undefined, 'top', NaN, {}, Infinity]) manager.move('c', bad);
+  assert.deepEqual(manager.list().map((e) => e.id), ['a', 'b', 'c']);
+  assert.deepEqual(events, []);
+  manager.move('c', 0); // a real index still works
+  assert.deepEqual(manager.list().map((e) => e.id), ['c', 'a', 'b']);
+});
+
+test('an owner that lets go of its top layers keeps its place in the order', async () => {
+  const map = createFakeMap({ layers: [{ id: 'water', type: 'fill' }, { id: 'first', type: 'line' }, { id: 'second', type: 'line' }, { id: 'labels', type: 'symbol' }] });
+  const manager = new LayerManager(map, { renderers: renderers() });
+  manager.setTopLayers(['first'], 'scenes');
+  manager.setTopLayers(['second'], 'draw');
+  const order = () => map.order().filter((id) => id === 'first' || id === 'second');
+  assert.deepEqual(order(), ['first', 'second']);
+  manager.setTopLayers([], 'scenes');      // the search panel closes
+  manager.setTopLayers(['first'], 'scenes'); // and opens again
+  assert.deepEqual(order(), ['first', 'second'], 'declared first, still drawn first');
+});
+
+test('a cog or timeline layer is refused where the browser has no WebGL2', async () => {
+  clearDeckModules();
+  const had = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const before = globalThis.document;
+  // A browser with no WebGL2 at all: deck.gl would draw nothing, silently.
+  globalThis.document = { createElement: () => ({ getContext: () => null }) };
+  try {
+    const manager = new LayerManager(createFakeMap(), { renderers: { cog: deckRenderer() }, loadDeck: async () => fakeDeckModules(DECK_REQUIRED_EXPORTS) });
+    await assert.rejects(manager.add(raster('img')), (e) => e.code === 'LAYER_UNSUPPORTED' && /WebGL2/.test(e.message));
+    assert.equal(manager.get('img').status, 'error');
+  } finally {
+    if (had) globalThis.document = before;
+    else delete globalThis.document;
+    clearDeckModules();
+  }
+});

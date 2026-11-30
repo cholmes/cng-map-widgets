@@ -176,3 +176,41 @@ test('an interval ending at midnight does not include the day that starts then',
   const single = await chunksFromStac(collection([2023]), { baseUrl: COLLECTION_URL, fetch: one.fetch });
   assert.deepEqual([single.chunks[0].start, single.chunks[0].end], ['20230601', '20230601']);
 });
+
+// Review (S5): the midnight guard above only looked at `start_datetime`. An
+// item with `datetime` instead of `start_datetime` still has a start to
+// compare against, and must get the same exclusion.
+test('an interval ending at midnight still excludes that day when the item has `datetime` instead of `start_datetime`', async () => {
+  const { fetch } = host(() => ({ ...item(2023), properties: { datetime: '2023-01-01T00:00:00Z', end_datetime: '2024-01-01T00:00:00Z' } }));
+  const { chunks } = await chunksFromStac(collection([2023]), { baseUrl: COLLECTION_URL, fetch });
+  assert.deepEqual([chunks[0].start, chunks[0].end], ['20230101', '20231231']);
+});
+
+// Review (S7): a media type with a parameter is not `===` the plain type.
+test('the tiles asset is found by its base media type, ignoring a `;` parameter', async () => {
+  const { fetch } = host(() => ({ ...item(2003), assets: { tiles: { href: './t.pmtiles', type: 'application/vnd.pmtiles; version=3', roles: ['tiles'] } } }));
+  const { chunks } = await chunksFromStac(collection([2003]), { baseUrl: COLLECTION_URL, fetch });
+  assert.equal(chunks[0].url, `${BASE}/year=2003/t.pmtiles`);
+});
+
+// Review (S7): the same `.pmtiles` extension fallback `layersFromCollection`'s
+// `isPmtiles` has, for an asset published with no `type` at all.
+test('a `.pmtiles`-named asset with no declared type is still found, like layersFromCollection accepts', async () => {
+  const { fetch } = host(() => ({ ...item(2003), assets: { tiles: { href: './untyped.pmtiles', roles: ['tiles'] } } }));
+  const { chunks } = await chunksFromStac(collection([2003]), { baseUrl: COLLECTION_URL, fetch });
+  assert.equal(chunks[0].url, `${BASE}/year=2003/untyped.pmtiles`);
+});
+
+// Review (S7): "no asset of that type" and "its href is not http(s)" are
+// different reasons -- an s3:// asset of the right type is not "it has no
+// … asset".
+test('an asset of the right type whose href is s3:// is skipped with a DIFFERENT reason than having no such asset', async () => {
+  const { fetch: noAsset } = host(() => ({ ...item(2003), assets: { data: item(2003).assets.data } }));
+  const none = await chunksFromStac(collection([2003]), { baseUrl: COLLECTION_URL, fetch: noAsset });
+  assert.match(none.skipped[0].reason, /it has no application\/vnd\.pmtiles asset/);
+
+  const { fetch: s3 } = host(() => ({ ...item(2003), assets: { tiles: { href: 's3://bucket/fire-2003.pmtiles', type: 'application/vnd.pmtiles', roles: ['tiles'] } } }));
+  const remote = await chunksFromStac(collection([2003]), { baseUrl: COLLECTION_URL, fetch: s3 });
+  assert.match(remote.skipped[0].reason, /not http\(s\)/);
+  assert.notEqual(none.skipped[0].reason, remote.skipped[0].reason);
+});

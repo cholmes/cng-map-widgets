@@ -211,6 +211,9 @@ export function createImagerySearchModel(options) {
   const listeners = new Set();
   /** layer id -> scene id, for scenes this model added. */
   const layerIds = new Map();
+  /** scene id -> what to call it, for scenes this model has tried to add. An
+   * error can outlive the search that found the scene, and has to name it. */
+  const titles = new Map();
   let generation = 0;
   let destroyed = false;
 
@@ -229,7 +232,7 @@ export function createImagerySearchModel(options) {
     progress: null,
     /** @type {any} */
     error: undefined,
-    /** @type {{ id: string, error: any }|undefined} */
+    /** @type {{ id: string, title: string, error: any }|undefined} */
     addError: undefined,
     /** @type {string|null} */
     hovered: null,
@@ -262,10 +265,16 @@ export function createImagerySearchModel(options) {
       // A file that cannot be opened or drawn is reported some time AFTER
       // `add()` resolved. It is not "added" then, and its card should say why.
       state.added.delete(sceneId);
-      state.addError = { id: sceneId, error: manager.get?.(event.id)?.error ?? new Error('The layer could not be drawn.') };
+      state.addError = { id: sceneId, title: titles.get(sceneId) ?? sceneId, error: manager.get?.(event.id)?.error ?? new Error('The layer could not be drawn.') };
     } else return;
     emit();
   });
+
+  /**
+   * Is the layer really in the manager? A manager that cannot say (no
+   * `get`) is taken at its word that `add()` resolving means it is there.
+   */
+  const onMap = (layerId) => (typeof manager?.get === 'function' ? Boolean(manager.get(layerId)) : true);
 
   const api = {
     state,
@@ -408,29 +417,41 @@ export function createImagerySearchModel(options) {
     async add(id) {
       const scene = state.scenes.find((s) => s.id === id);
       if (!scene || state.added.has(id) || state.adding.has(id)) return;
+      const title = (typeof scene.properties?.title === 'string' && scene.properties.title) || id;
+      titles.set(id, title);
       state.adding.add(id);
       if (state.addError?.id === id) state.addError = undefined;
       emit();
       let spec = null;
+      // `manager.add()` announces the layer BEFORE it has loaded, so the row
+      // is in the layer panel while this is still in flight and removing it
+      // there is supported ("removed while loading"). The id is recorded
+      // before the await so that `remove` event can be matched to this
+      // scene, and what is really on the map is what decides "added".
+      const added = async () => {
+        layerIds.set(spec.id, id);
+        await manager.add(spec);
+        if (onMap(spec.id)) state.added.add(id);
+        else layerIds.delete(spec.id); // removed from the panel while it loaded: not added, and not a failure
+      };
       try {
         spec = await search.layerSpecFor(scene);
-        await manager.add(spec);
-        state.added.add(id);
-        layerIds.set(spec.id, id);
+        await added();
       } catch (error) {
         const duplicate = spec && error?.code === 'LAYER_INVALID' && error?.context?.reason === 'duplicate';
-        if (!duplicate) state.addError = { id, error };
-        else if (manager.get?.(spec.id)?.status === 'error') {
+        if (!duplicate) {
+          layerIds.delete(spec?.id);
+          state.addError = { id, title, error };
+        } else if (manager.get?.(spec.id)?.status === 'error') {
           // In the stack, but as a layer that failed to load (the manager
           // keeps those, to show the error). This click is "try again":
           // replace it, and call it added only if that works.
           try {
             manager.remove?.(spec.id);
-            await manager.add(spec);
-            state.added.add(id);
-            layerIds.set(spec.id, id);
+            await added();
           } catch (again) {
-            state.addError = { id, error: again };
+            layerIds.delete(spec.id);
+            state.addError = { id, title, error: again };
           }
         } else {
           // Already in the stack and fine (added before this search was run): that is "added".

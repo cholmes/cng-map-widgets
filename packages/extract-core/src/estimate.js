@@ -43,7 +43,7 @@ export function bboxColumnNames(covering) {
  * column, matching `predicate.js`'s dotted-path addressing of its children
  * (`bbox.xmin`) and `prune.js`'s/`columns.js`'s use of `covering.column`.
  * @param {readonly { name: string, num_children?: number }[]} schema
- * @returns {{ name: string, isStruct: boolean }[]}
+ * @returns {{ name: string, isStruct: boolean, isPlainStruct: boolean, fields: string[], el: any }[]}
  */
 function topLevelSchemaColumns(schema) {
   /** Size (element count) of the subtree rooted at `schema[index]`, including itself. */
@@ -78,7 +78,11 @@ function topLevelSchemaColumns(schema) {
     // the covering inference relies on; `isPlainStruct` is the strict one.
     const container = (t) => t === 'LIST' || t === 'MAP' || t === 'MAP_KEY_VALUE';
     const isPlainStruct = isGroup && !container(el.converted_type) && !container(el.logical_type?.type);
-    out.push({ name: el.name, isStruct: isGroup, isPlainStruct, fields: isPlainStruct ? childNames(i) : [] });
+    // `el` so a caller can ask about the column's own type (`isTimeLike`)
+    // without a second, flat `schema.find()` that a nested field of the same
+    // name would win -- the bug that made a struct's `datetime` field decide
+    // whether the top-level `datetime` column could be read as a time.
+    out.push({ name: el.name, isStruct: isGroup, isPlainStruct, fields: isPlainStruct ? childNames(i) : [], el });
     i += subtreeSize(i);
   }
   return out;
@@ -122,14 +126,18 @@ export function inferTableFromSchema(metadata) {
   const names = topLevel.map((c) => c.name);
   const geometryColumn = names.includes('geometry') ? 'geometry' : names[names.length - 1];
   const bboxCol = topLevel.find((c) => c.name === 'bbox');
-  const bbox = bboxCol?.isStruct ? { kind: 'struct', column: 'bbox' } : { kind: 'none' };
+  // A PLAIN struct, not "any group": a STAC-GeoParquet `bbox` is a LIST of
+  // four doubles, which is a group too -- and a `struct` covering inferred
+  // from it reads `bbox.xmin`, finds nothing, and used to prune nothing while
+  // reporting that it had.
+  const bbox = bboxCol?.isPlainStruct ? { kind: 'struct', column: 'bbox' } : { kind: 'none' };
   // STAC's own column names for time. Without this a bare item table (NAIP's,
   // OpenAerialMap's) had no time column at all, and a time filter on it was
   // silently not applied (E14, conclusion 5).
   // By name AND type: a `datetime` that is a bare integer could be seconds,
   // milliseconds or a year, and guessing wrong returns nothing with no
   // warning. A timestamp, a date or a string (ISO 8601) can be compared.
-  const holdsTime = (name) => isTimeLike(metadata.schema.find((el, i) => i > 0 && el.name === name));
+  const holdsTime = (name) => isTimeLike(topLevel.find((c) => c.name === name)?.el);
   const timeColumn = names.includes('datetime') && holdsTime('datetime') ? 'datetime' : undefined;
   const timeInterval =
     names.includes('start_datetime') && names.includes('end_datetime') && holdsTime('start_datetime') && holdsTime('end_datetime')
@@ -164,23 +172,27 @@ export function inferTableFromSchema(metadata) {
  * @param {any} src A resolved `DatasetDescriptor.source` (never `portolan-collection`).
  * @param {{ fetch: typeof fetch, signal?: AbortSignal, cache?: import('./plan-cache.js').PlanCache, collectionDocument?: object }} options
  *   `collectionDocument`: forwarded to `enumeratePartitions` for a `stac-items` enumeration -- see its doc comment.
- * @returns {Promise<{ parts: import('./types.js').DatasetPart[], requests: number }>}
+ * `key` is the cache key the listing was shared under, when it was shared at
+ * all -- what a caller hands `cache.evictParts()` to throw it away.
+ * @returns {Promise<{ parts: import('./types.js').DatasetPart[], requests: number, key?: string }>}
  */
 export async function listParts(src, options) {
   if (src.kind === 'parquet') return { parts: [{ url: src.url }], requests: 0 };
   if (src.kind === 'parquet-set') return { parts: src.parts ?? src.urls.map((url) => ({ url })), requests: 0 };
-  // A source that lists its own parts costs nothing to enumerate, and has no
-  // glob or enumeration to tell it from another such source: never cached.
-  if (!options.cache || (Array.isArray(src.parts) && src.parts.length > 0)) {
+  // A source that lists its own parts costs nothing to enumerate, and one with
+  // no url/glob/enumeration (`key === null`) cannot be told from another such
+  // source: neither is cached.
+  const key = partListingKey(src);
+  if (!options.cache || key === null || (Array.isArray(src.parts) && src.parts.length > 0)) {
     return enumeratePartitions(src, { fetch: options.fetch, signal: options.signal, collectionDocument: options.collectionDocument });
   }
   let listedHere = false;
-  const shared = options.cache.parts(partListingKey(src), (loadSignal) => {
+  const shared = options.cache.parts(key, (loadSignal) => {
     listedHere = true;
     return enumeratePartitions(src, { fetch: options.fetch, signal: loadSignal, collectionDocument: options.collectionDocument });
   });
   const en = await raceAbort(shared, options.signal, "listing the dataset's parts");
-  return { parts: en.parts, requests: listedHere ? en.requests : 0 };
+  return { parts: en.parts, requests: listedHere ? en.requests : 0, key };
 }
 
 /**
@@ -337,6 +349,72 @@ export function schemaColumns(handle) {
   return topLevelSchemaColumns(metadata.schema).map((c) => ({ name: c.name, struct: c.isPlainStruct, ...(c.isPlainStruct ? { fields: c.fields } : {}) }));
 }
 
+/**
+ * Check a DECLARED `timeColumn`/`timeInterval` against a file's real footer,
+ * and drop what the file cannot answer for.
+ *
+ * `dataset-resolve.js` derives both from a collection's `table:columns` by
+ * NAME alone, and that list can describe another file, an older one, or an
+ * intention. `columns.js` then adds those names to `readColumns` the moment
+ * `filter.time` is set, and hyparquet throws "parquet column not found" for
+ * every row group: the whole query fails over metadata that was only ever a
+ * hint. The type matters too -- `toEpochMs` reads a bare number as epoch
+ * MILLISECONDS, so an INT64 column of epoch seconds named `datetime` prunes
+ * against a window a thousand times off and returns nothing, which is why
+ * `inferTableFromSchema` has always applied `isTimeLike` and why the declared
+ * path now applies the same test.
+ *
+ * An interval is dropped whole when either side fails: the span predicate and
+ * the span prune both need both columns.
+ *
+ * Reconciled against the FIRST selected file only, exactly as
+ * `inferTableFromSchema` is. A part whose schema differs from the first part's
+ * still fails its read -- loudly, naming the column (`isSchemaError`) --
+ * rather than silently losing the time filter for the parts that did have it.
+ *
+ * A handle built from a PUBLISHED INDEX is only authoritative about the
+ * columns that index covers: its schema is pruned to them (§6.4), so a column
+ * missing from it may simply be one the index left out. Such a column is left
+ * alone rather than dropped -- `coverage.file_columns` says the file has it,
+ * and this plan's projection does not read it, so neither hazard above can
+ * bite. Only a column the file genuinely lacks is dropped on that path.
+ *
+ * @param {any} table
+ * @param {{ metadata: { schema: readonly any[] }, coverage?: object|null }} handle
+ * @returns {{ table: any, dropped: string[] }}
+ */
+function reconcileTimeColumns(table, handle) {
+  if (!table?.timeColumn && !table?.timeInterval) return { table, dropped: [] };
+  const topLevel = topLevelSchemaColumns(handle.metadata.schema);
+  const fileColumns = /** @type {any} */ (handle).coverage?.file_columns;
+  const readableAsTime = (name) => {
+    const column = topLevel.find((c) => c.name === name);
+    if (column) return isTimeLike(column.el);
+    // Not in this handle's schema. On an index-built handle that is only
+    // "not covered" when the file itself has the column: unknown, not absent.
+    if (Array.isArray(fileColumns) && fileColumns.includes(name)) return true;
+    return false;
+  };
+  /** @type {string[]} */
+  const dropped = [];
+  let next = table;
+  if (table.timeColumn && !readableAsTime(table.timeColumn)) {
+    dropped.push(table.timeColumn);
+    next = { ...next };
+    delete next.timeColumn;
+  }
+  if (table.timeInterval) {
+    const sides = [table.timeInterval.start, table.timeInterval.end];
+    const unusable = sides.filter((name) => !readableAsTime(name));
+    if (unusable.length > 0) {
+      dropped.push(...unusable);
+      next = { ...next };
+      delete next.timeInterval;
+    }
+  }
+  return { table: next, dropped };
+}
+
 export async function planRequest(dataset, area, filter, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
@@ -392,6 +470,9 @@ export async function planRequest(dataset, area, filter, options = {}) {
   let geometryColumn = table?.geometryColumn ?? 'geometry';
   let covering = table?.bbox;
   let allRowGroupsTotal = 0;
+  /** Declared time columns the first file turned out not to have; `no-statistics`. */
+  let droppedTimeColumns = [];
+  let timeChecked = false;
   const perPart = [];
   // Design doc §9.2: the coverage check is synchronous, from the declared
   // table alone, before any request. `null` means this plan's projection is
@@ -431,6 +512,12 @@ export async function planRequest(dataset, area, filter, options = {}) {
       geometryColumn = table.geometryColumn;
       covering = table.bbox;
     }
+    if (!timeChecked) {
+      timeChecked = true;
+      const reconciled = reconcileTimeColumns(table, handle);
+      table = reconciled.table;
+      droppedTimeColumns = reconciled.dropped;
+    }
     allRowGroupsTotal += handle.rowGroups.length;
     const bboxPrune = pruneRowGroupsByBBox(handle.rowGroups, covering, areaBBoxes, geometryColumn);
     const timePrune = pruneRowGroupsByTime(bboxPrune.selected, table.timeColumn ?? null, filter.time, table.timeInterval ?? null);
@@ -447,7 +534,22 @@ export async function planRequest(dataset, area, filter, options = {}) {
     table = { geometryColumn: 'geometry', geometryEncoding: 'WKB', crs: 'OGC:CRS84', bbox: { kind: 'none' } };
   }
 
-  const bboxCols = bboxColumnNames(covering);
+  // A DECLARED covering that no selected file can be read from (a
+  // STAC-GeoParquet LIST `bbox`, a renamed field) is worse than no covering.
+  // `pruneRowGroupsByBBox` already found it unreadable and fell back to native
+  // statistics where it could; what is left is a covering the ROW-level test
+  // would still ask for each row's box and get nothing back from -- and "no
+  // bbox" there is not "outside the area", it is "unknown", which dropped
+  // EVERY row of such a request. Downgraded here, before the read set is
+  // resolved, so the geometry is read for the row test and the narration is
+  // honest (`no covering — full scan`, plus the `no-covering` warning).
+  //
+  // The projection keeps using the DECLARED covering's column names, so what
+  // a download outputs (and `includeBbox`) is unchanged by the downgrade: the
+  // column is still a column of the file, it just cannot serve as a covering.
+  const declaredBboxCols = bboxColumnNames(covering);
+  if (perPart.length > 0 && perPart.every((p) => p.bboxPrune.coveringUnusable)) covering = { kind: 'none' };
+  const bboxCols = declaredBboxCols;
   const allColumns = table.columns?.map((c) => c.name) ?? [...new Set(perPart.flatMap((p) => topLevelSchemaColumns(p.handle.metadata.schema).map((c) => c.name)))];
   const outputColumns = resolveOutputColumns(filter.columns, allColumns, geometryColumn, bboxCols);
   // Geometry is always excluded from `outputColumns` when `dropGeometry` is
@@ -455,7 +557,11 @@ export async function planRequest(dataset, area, filter, options = {}) {
   // -- never output, just read -- when a spatial filter can't be decided
   // without it. See `columns.js`'s `geometryNeededForFilter` doc comment
   // for the exact rule and the design decision behind it.
-  const needsGeometryForFilter = geometryNeededForFilter(area, covering, filter.spatial);
+  // The `some` arm covers a MIXED dataset -- some parts' covering readable,
+  // others' not -- where the plan's covering is kept for the parts it prunes
+  // but the row test must still be able to fall back to the geometry.
+  const needsGeometryForFilter =
+    geometryNeededForFilter(area, covering, filter.spatial) || Boolean(area && perPart.some((p) => p.bboxPrune.coveringUnusable));
   const readColumns = resolveReadColumns(outputColumns, filter, table.timeColumn ?? null, bboxCols, geometryColumn, needsGeometryForFilter, table.timeInterval ?? null);
 
   const rowGroupBboxStage = {
@@ -521,6 +627,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
     geometryColumn,
     covering,
     perPart,
+    droppedTimeColumns,
     partStages,
     rowGroupBboxStage,
     rowGroupStatsStage,
@@ -529,6 +636,8 @@ export async function planRequest(dataset, area, filter, options = {}) {
     whereStatsSeen,
     avgGeometryBytes,
     parts,
+    /** The plan cache key the part listing was shared under, if any (`evictParts`). */
+    partsKey: listing.key ?? null,
     selectedParts,
     allRowGroupsTotal,
     selectedRowGroupsTotal: selectedRowGroups.length,
@@ -764,7 +873,17 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   }
   const shareAlike = (plan.resolved.attribution ?? []).filter((a) => a.shareAlike);
   if (shareAlike.length > 0) warnings.push({ code: 'share-alike', attribution: shareAlike });
-  if (filter.time && plan.rowGroupStatsStage.before === plan.rowGroupStatsStage.after && !plan.table.timeColumn) {
+  // A declared time column the data files do not have (or cannot hold a time
+  // in): planning dropped it rather than letting every read fail on it, and
+  // this is how the caller finds out the window was not applied to it.
+  const droppedTimeColumns = filter.time ? (plan.droppedTimeColumns ?? []) : [];
+  if (droppedTimeColumns.length > 0) {
+    warnings.push({
+      code: 'no-statistics',
+      message: `The declared time column(s) ${droppedTimeColumns.map((c) => `"${c}"`).join(', ')} are not in the data files, or cannot be read as a time; the time filter was not applied to them.`,
+      columns: droppedTimeColumns,
+    });
+  } else if (filter.time && plan.rowGroupStatsStage.before === plan.rowGroupStatsStage.after && !plan.table.timeColumn) {
     warnings.push({ code: 'no-statistics', message: 'No declared time column; the time filter could not prune row groups.' });
   }
   // Honest about `where[]` pushdown: say so when the predicate *could*

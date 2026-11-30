@@ -301,6 +301,39 @@ const setSlider = (id, value) => row(id).locator('.layer-control-opacity').evalu
     `Shift+F10 opens the menu=${menu.open} (role=${menu.role}, focused item role=${menu.focusedRole}); arrow to "Move to Top"=${reached}, Enter applies it=${onTop}; Escape closes=${closed.hidden}, focus returns=${closed.focusBack}`);
 }
 
+// --- Focus is not stolen after a keyboard move (review, C3) ---------------------------
+// A keyboard move asks for focus to stay on the row through the rebuild that
+// follows. That request used to be armed for 800 ms with nothing but the clock
+// to disarm it, and the observer watched the WHOLE map container -- so any DOM
+// change anywhere on the map within that window (another control's status
+// line, a note on a row) pulled focus back to the checkbox, mid-word, out of
+// whatever the person had clicked into.
+{
+  await row(ids.aoi).locator('.layer-control-checkbox').focus();
+  await page.keyboard.press('Alt+ArrowDown');
+  await settle();
+  const focusedRow = await page.evaluate((id) => document.activeElement?.closest('.layer-control-item')?.dataset.layerId === id, ids.aoi);
+  // Click into another control's text box and type, then make the panel's own
+  // DOM change under it, all inside the 800 ms.
+  await page.click('#addUrl');
+  await page.keyboard.type('https://exa');
+  await page.evaluate((id) => {
+    const D = window.DEMO;
+    D.manager.setVisible(id, false);
+    D.manager.setVisible(id, true);
+  }, ids.aoi);
+  await page.waitForTimeout(300);
+  const out = await page.evaluate(() => ({ id: document.activeElement?.id ?? document.activeElement?.className ?? null, value: document.getElementById('addUrl').value }));
+  await page.fill('#addUrl', '');
+  // Put the stack back as it was, from the row itself.
+  await row(ids.aoi).locator('.layer-control-checkbox').focus();
+  await page.keyboard.press('Alt+ArrowUp');
+  await settle();
+  check('a keyboard move keeps focus on its row, and lets go of it the moment the person clicks elsewhere',
+    focusedRow && out.id === 'addUrl' && out.value === 'https://exa',
+    `focus stayed on the row after the move: ${focusedRow}; after clicking into the URL box and typing, focus is on "${out.id}" and the box holds "${out.value}"`);
+}
+
 // --- Dark mode ----------------------------------------------------------------------
 {
   const light = await page.evaluate(() => getComputedStyle(document.querySelector('.layer-control-panel')).backgroundColor);

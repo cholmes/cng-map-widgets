@@ -387,7 +387,14 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
       lastModified = res.headers?.get?.('last-modified') ?? lastModified;
       return res;
     };
-    const handle = await openParquetFile(url, noting, { initialFetchSize: opts.initialFetchSize, signal: loadSignal });
+    // `requestTimeoutMs` too: without it the size probe and the footer read --
+    // the two requests a plan cache exists to make once -- were the only ones
+    // in the pipeline with no per-request limit at all.
+    const handle = await openParquetFile(url, noting, {
+      initialFetchSize: opts.initialFetchSize,
+      signal: loadSignal,
+      requestTimeoutMs: opts.requestTimeoutMs,
+    });
     return { metadata: handle.metadata, rowGroups: handle.rowGroups, byteLength: handle.byteLength, lastModified, coverage: null, indexUrl: null };
   };
 
@@ -485,6 +492,18 @@ export function isFileChanged(err) {
 /** Specifically: the plan came from a published index, and the index is stale. @param {unknown} err */
 export function isIndexStale(err) {
   return /** @type {any} */ (err)?.code === 'DATASET_UNRESOLVED' && /** @type {any} */ (err)?.context?.reason === INDEX_STALE;
+}
+
+/**
+ * `context.reason` on the error a read raises when it asked for a column the
+ * file does not have. Reading it again cannot help -- the schema is the
+ * schema -- so this one is NOT retryable and the engine does not retry it.
+ */
+export const SCHEMA_MISMATCH = 'schema';
+
+/** @param {unknown} err */
+export function isSchemaError(err) {
+  return /** @type {any} */ (err)?.code === 'DATASET_UNRESOLVED' && /** @type {any} */ (err)?.context?.reason === SCHEMA_MISMATCH;
 }
 
 /**
@@ -693,7 +712,7 @@ export function rowGroupBytesForColumns(rg, columnNames) {
  * wrapper is above the AsyncBuffer, so `sizeCheckedFetch`, `cache:
  * 'no-store'` and the abort signal all still see every response.
  *
- * @param {{ file: any, metadata: any, signal?: AbortSignal, coalesce?: object|null }} handle
+ * @param {{ file: any, metadata: any, signal?: AbortSignal, url?: string, coalesce?: object|null }} handle
  * @param {{ rowStart: number, rowEnd: number, columns?: string[] }} range
  */
 export async function readRows(handle, range) {
@@ -728,6 +747,18 @@ export async function readRows(handle, range) {
     // Already the right error, raised by `sizeCheckedFetch`: keep its
     // `retryable` and its context rather than burying them in a `cause`.
     if (isFileChanged(cause)) throw cause;
+    // A column this file does not have: hyparquet throws
+    // "parquet column not found: <name>" before it reads a byte. Nothing
+    // about a second attempt differs, so this one says which column, and
+    // says not to retry.
+    const missing = /parquet column not found:\s*(.+)$/i.exec(String(/** @type {any} */ (cause)?.message ?? ''))?.[1]?.trim();
+    if (missing) {
+      throw new CngError(`${handle.url ? `${handle.url} has ` : 'The file has '}no column "${missing}".`, 'DATASET_UNRESOLVED', {
+        cause,
+        retryable: false,
+        context: { reason: SCHEMA_MISMATCH, column: missing, ...(handle.url ? { url: handle.url } : {}) },
+      });
+    }
     throw new CngError('Failed to read parquet row data.', 'DATASET_UNRESOLVED', { cause });
   }
 }

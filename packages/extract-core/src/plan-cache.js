@@ -24,7 +24,12 @@
 //   Entries expire (`maxAgeMs`, 10 minutes by default). Published data
 //   changes -- Sentinel-2's "live" parts are rewritten as new scenes arrive --
 //   and a footer that no longer describes its file reads garbage. `evict(url)`
-//   drops one file for a caller that has noticed exactly that.
+//   drops one file for a caller that has noticed exactly that, and
+//   `evictParts(key)` the file list it was found in.
+//
+//   It is bounded (`maxEntries`, `PLAN_CACHE_MAX_ENTRIES` by default). An age
+//   alone frees nothing: an entry nobody asks for again is held until someone
+//   does, and a decoded footer can be megabytes.
 
 import { CngError, CancelledError } from '@cngeo/spec';
 
@@ -36,19 +41,35 @@ import { CngError, CancelledError } from '@cngeo/spec';
  * @property {(url: string) => void} evict   Forget one file's footer.
  * @property {(url: string) => void} distrustIndex  Stop using this file's published index (it was stale).
  * @property {(url: string) => boolean} indexTrusted  Whether this file's published index may still be used.
+ * @property {(key: string) => void} evictParts  Forget one part listing (the key `partListingKey` gives).
  * @property {() => void} clear              Forget everything.
  * @property {() => { partListings: number, footers: number, hits: number, misses: number }} stats
  */
 
 /**
- * @param {{ maxAgeMs?: number, loadTimeoutMs?: number, now?: () => number }} [options]
+ * How many entries each of the two maps holds by default.
+ *
+ * Footers are what makes this a size and not just a count: most are tens to
+ * hundreds of kilobytes, but a partitioned STAC-GeoParquet part's can be ~8 MB
+ * (Sentinel-2, E14). 64 is comfortably more than the parts of the dataset in
+ * front of a user (FIRMS: 27 files; Sentinel-2: 12) plus a few datasets they
+ * moved through, so the hit rate the cache exists for is unaffected -- and it
+ * is a bound, which is the point: the previous behaviour was none at all.
+ */
+export const PLAN_CACHE_MAX_ENTRIES = 64;
+
+/**
+ * @param {{ maxAgeMs?: number, loadTimeoutMs?: number, maxEntries?: number, now?: () => number }} [options]
  *   `maxAgeMs` (10 minutes): how long an entry is used. `loadTimeoutMs` (2 minutes): how long one
- *   listing or footer read may take before it is abandoned; `0` for no limit.
+ *   listing or footer read may take before it is abandoned; `0` for no limit. `maxEntries`
+ *   (`PLAN_CACHE_MAX_ENTRIES`): how many part listings, and how many footers, are kept at once;
+ *   `0` for no bound.
  * @returns {PlanCache}
  */
 export function createPlanCache(options = {}) {
   const maxAgeMs = options.maxAgeMs ?? 600_000;
   const loadTimeoutMs = options.loadTimeoutMs ?? 120_000;
+  const maxEntries = options.maxEntries ?? PLAN_CACHE_MAX_ENTRIES;
   const now = options.now ?? Date.now;
   /** @type {Map<string, { at: number, promise: Promise<any>, settled: boolean }>} */
   const partListings = new Map();
@@ -71,10 +92,29 @@ export function createPlanCache(options = {}) {
   let hits = 0;
   let misses = 0;
 
+  /**
+   * Make room: first what has expired, then the least recently used -- a Map
+   * iterates in insertion order and `get` re-inserts on a hit, so the front of
+   * it is the oldest use. An entry whose load is still running is skipped: it
+   * is shared, and dropping it would send the next caller to the network for
+   * something already on its way.
+   */
+  function makeRoom(map) {
+    const at = now();
+    for (const [key, entry] of map) if (at - entry.at > maxAgeMs) map.delete(key);
+    if (!(maxEntries > 0)) return;
+    for (const [key, entry] of map) {
+      if (map.size <= maxEntries) return;
+      if (entry.settled) map.delete(key);
+    }
+  }
+
   function get(map, key, load, what) {
     const held = map.get(key);
     if (held && now() - held.at <= maxAgeMs) {
       hits++;
+      map.delete(key); // re-inserted below, so a hit counts as a use
+      map.set(key, held);
       return held.promise;
     }
     misses++;
@@ -89,6 +129,7 @@ export function createPlanCache(options = {}) {
       },
     );
     map.set(key, entry);
+    makeRoom(map);
     return entry.promise;
   }
 
@@ -107,6 +148,9 @@ export function createPlanCache(options = {}) {
       if (now() - at <= maxAgeMs) return false;
       distrustedIndexes.delete(url);
       return true;
+    },
+    evictParts(key) {
+      partListings.delete(key);
     },
     clear() {
       partListings.clear();
@@ -197,12 +241,31 @@ export function raceAbort(promise, signal, what) {
   });
 }
 
-/** What makes two part listings the same listing. */
+/**
+ * What makes two part listings the same listing, or `null` when nothing in
+ * this source identifies it.
+ *
+ * The source's own URL(s) are part of its identity, not just how its parts are
+ * enumerated: two `stac-geoparquet` sources differing only in `source.url`
+ * used to produce the same key, and one dataset's file list then answered for
+ * the other's. A source with no url, no glob and no enumeration has nothing to
+ * tell it apart from any other, so it gets no key and is not cached at all --
+ * a cache that cannot say which dataset an entry belongs to is worse than no
+ * cache.
+ * @param {any} source
+ * @returns {string|null}
+ */
 export function partListingKey(source) {
-  return JSON.stringify({
-    kind: source.kind,
+  const identity = {
+    url: source.url ?? null,
+    urls: source.urls ?? null,
     glob: source.glob ?? null,
     enumeration: source.enumeration ?? null,
+  };
+  if (Object.values(identity).every((v) => v === null)) return null;
+  return JSON.stringify({
+    kind: source.kind,
+    ...identity,
     keys: (source.keys ?? []).map((k) => [k.name, k.values ?? null]),
   });
 }

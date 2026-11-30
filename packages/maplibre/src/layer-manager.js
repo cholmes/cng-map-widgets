@@ -25,7 +25,7 @@
 // and src/renderers/). This module knows nothing about PMTiles or COGs.
 
 import { CngError, RENDERABLE_KINDS, layerSlug, validateLayerSpec } from '@cngeo/spec';
-import { loadDeck } from './deck-loader.js';
+import { deckSupport, loadDeck } from './deck-loader.js';
 import { attributionHtml } from './layer-attribution.js';
 
 /**
@@ -42,6 +42,9 @@ import { attributionHtml } from './layer-attribution.js';
  * @typedef {Object} LayerRenderer
  * @property {(state: LayerState) => Promise<void>} add
  * @property {() => void} remove
+ * @property {() => void} [cancel]   Stop an `add()` still in flight (abort its fetch). Called by
+ *   `remove()` and `destroy()` INSTEAD of `remove()` while the layer is loading, because a loading
+ *   layer has put nothing on the map to remove. Optional; `add()` may still resolve afterwards.
  * @property {(visible: boolean) => void} setVisible
  * @property {(opacity: number) => void} setOpacity
  * @property {() => string[]} [styleLayerIds]   Bottom-first ids of the MapLibre layers it added.
@@ -145,9 +148,16 @@ export class LayerManager {
     if (at === -1) return;
     const [entry] = this._entries.splice(at, 1);
     entry.removed = true;
+    // An add parked on the style (see `_addToMap`) has no other way to wake:
+    // only `style.load` and `destroy()` resolve those waiters, so a layer
+    // removed before either would leave its `add()` -- and `settled()` --
+    // pending for ever.
+    this._releaseStyleWaiter(entry);
     // A layer still loading has put nothing on the map yet; its own add()
-    // cleans up when it finishes and finds itself removed.
+    // cleans up when it finishes and finds itself removed. It may still have
+    // a request in flight, though, which `cancel()` is for.
     if (entry.status !== 'loading') this._safeRemove(entry);
+    else this._safeCancel(entry);
     this._applyOrder();
     this._emit('change', { type: 'remove', id });
   }
@@ -179,7 +189,12 @@ export class LayerManager {
   move(id, toIndex) {
     const from = this._entries.findIndex((e) => e.id === id);
     if (from === -1) return;
-    const to = Math.min(this._entries.length - 1, Math.max(0, Math.trunc(toIndex)));
+    // A non-finite index -- `undefined`, `'top'`, NaN -- used to reach
+    // `splice(NaN, 0, entry)`, which means index 0: a silent move to the
+    // bottom of the stack. Ignore it instead, with no event.
+    const index = Math.trunc(Number(toIndex));
+    if (!Number.isFinite(index)) return;
+    const to = Math.min(this._entries.length - 1, Math.max(0, index));
     if (to === from) return;
     const [entry] = this._entries.splice(from, 1);
     this._entries.splice(to, 0, entry);
@@ -248,6 +263,7 @@ export class LayerManager {
     for (const entry of this._entries.splice(0)) {
       entry.removed = true;
       if (entry.status !== 'loading') this._safeRemove(entry);
+      else this._safeCancel(entry);
     }
     if (this._overlay) {
       this._map.removeControl(this._overlay);
@@ -370,7 +386,13 @@ export class LayerManager {
         return state;
       } catch (err) {
         if (attempt > 0 || !/style is not done loading/i.test(String(err?.message ?? err))) throw err;
-        await new Promise((resolve) => this._styleWaiters.add(resolve));
+        // The resolver is kept on the entry as well, so `remove()` can wake
+        // this one add without waiting for a style that may never load.
+        await new Promise((resolve) => {
+          entry.styleWaiter = resolve;
+          this._styleWaiters.add(resolve);
+        });
+        entry.styleWaiter = undefined;
         if (entry.removed || this._destroyed) return undefined;
       }
     }
@@ -405,14 +427,36 @@ export class LayerManager {
   }
 
   /**
-   * Clean up after an entry that was removed while it was loading. If a NEW
-   * layer has since taken the same map ids (remove then re-add of one id),
-   * those ids are no longer this entry's to remove.
+   * Clean up after an entry that was removed while it was loading. Its own
+   * resources are released -- a `remove()` tears down more than map ids (a
+   * timeline's `remove()` destroys its session: a `moveend` listener, a live
+   * chunk set, timers), and skipping it leaked all of that on the
+   * remove-then-re-add that is the documented way to retry a layer.
+   *
+   * The one thing not to tear down is map ids a live same-slug heir has
+   * ADOPTED (remove then re-add of one id): a renderer that skips what is
+   * already on the map takes them over, and removing them would strip a
+   * layer that is in the list and ready. So the skip is kept exactly when
+   * the heir claims every map id this entry claims -- not merely when some
+   * entry shares the slug, which also skipped the teardown of an heir that
+   * owns no map ids at all, or different ones.
    */
   _discard(entry) {
+    const mine = entry.renderer?.styleLayerIds?.() ?? [];
     const heir = this._entries.find((e) => e !== entry && e.slug === entry.slug);
-    if (!heir) this._safeRemove(entry);
+    const theirs = heir?.renderer?.styleLayerIds?.() ?? [];
+    const adopted = mine.length > 0 && mine.every((id) => theirs.includes(id));
+    if (!adopted) this._safeRemove(entry);
     if (!this._destroyed) this._syncDeck();
+  }
+
+  /** Wake one add parked on the style (see `_addToMap`), and forget its resolver. */
+  _releaseStyleWaiter(entry) {
+    const resolve = entry.styleWaiter;
+    if (!resolve) return;
+    entry.styleWaiter = undefined;
+    this._styleWaiters.delete(resolve);
+    resolve();
   }
 
   _context(entry) {
@@ -449,6 +493,17 @@ export class LayerManager {
   }
 
   async _deck() {
+    // Without WebGL2 deck.gl draws nothing at all, and a `cog` or timeline
+    // layer used to sit in the list as `ready` over an empty map. Only a
+    // definite "no" from a real browser refuses: `deckSupport()` also reports
+    // `webgl2: false` where there is no `document` (Node, a unit test), which
+    // says nothing about what the page can draw.
+    if (typeof document !== 'undefined' && deckSupport().webgl2 === false) {
+      throw new CngError('This browser has no WebGL2, which deck.gl needs to draw images and timelines on the map.', 'LAYER_UNSUPPORTED', {
+        retryable: false,
+        context: { reason: 'no-webgl2' },
+      });
+    }
     const mods = await this._loadDeck();
     if (!this._overlay && !this._destroyed) {
       this._overlay = new mods.MapLibreOverlay({ interleaved: true, layers: [] });
@@ -510,8 +565,12 @@ export class LayerManager {
   setTopLayers(ids, owner = 'default') {
     this._topLayers ??= new Map();
     const list = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string') : [];
-    if (list.length) this._topLayers.set(owner, list);
-    else this._topLayers.delete(owner);
+    // An owner that lets go keeps its PLACE: deleting it and re-inserting it
+    // on the next declaration would move it to the end of the Map, which is
+    // the order `_applyOrder` walks -- so one control letting go and
+    // declaring again would silently reorder another's guest layers, against
+    // "stacked in the order they first declared" above.
+    this._topLayers.set(owner, list);
     if (!this._destroyed) this._applyOrder();
   }
 
@@ -545,7 +604,12 @@ export class LayerManager {
     const layers = [];
     for (const entry of this._entries) {
       if (entry.status !== 'ready' || !entry.renderer.deckLayers) continue;
-      layers.push(...entry.renderer.deckLayers({ visible: entry.visible, opacity: entry.opacity }, entry.beforeId));
+      // `entry.beforeId` was read off the style when the order was last
+      // applied. A redraw driven by a renderer's own timer can land after
+      // `map.setStyle()` dropped that layer and before `_rebuild()` finishes,
+      // and deck.gl refuses a `beforeId` the style does not have.
+      const beforeId = entry.beforeId !== undefined && this._map.getLayer?.(entry.beforeId) ? entry.beforeId : undefined;
+      layers.push(...entry.renderer.deckLayers({ visible: entry.visible, opacity: entry.opacity }, beforeId));
     }
     this._deckLayers = layers;
     this._overlay.setProps({ layers });
@@ -585,6 +649,14 @@ export class LayerManager {
       entry.renderer?.remove();
     } catch {
       /* the map may already have dropped it (a style change, a destroyed map) */
+    }
+  }
+
+  _safeCancel(entry) {
+    try {
+      entry.renderer?.cancel?.();
+    } catch {
+      /* a renderer that cannot be cancelled is left to finish and discard itself */
     }
   }
 

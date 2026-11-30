@@ -4,7 +4,16 @@
 // properties, no dark mode (Gate B, requirement 6). This stylesheet restyles
 // its surfaces from the same `--cng-*` tokens the geocoder control uses, with
 // the same light and dark defaults, so a page that themes one themes both.
-// A host overrides any token by redeclaring it on an ancestor.
+//
+// How a host overrides one: by declaring it on the PANEL'S OWN element --
+// `.layer-control-panel { --cng-focus: #c92a2a }`, and the same for
+// `.cng-imagery-search`, `.cng-catalog-search`, `.cng-timeline` -- not on an
+// ancestor. Every panel declares the whole set on its own root element, and a
+// custom property set on an element always beats one it would inherit, so an
+// ancestor's declaration never reaches it. (This comment used to say the
+// opposite.) The defaults' selectors are wrapped in `:where(...)`, which
+// gives them zero specificity, so a host's rule wins whatever the order the
+// stylesheets happen to load in.
 //
 // It is injected AFTER the control's own stylesheet and repeats the control's
 // class names, so it tracks version 0.18.3's markup. Several upstream rules
@@ -25,12 +34,13 @@ export const TOKENS_DARK = `
 const SCOPE = '.layer-control-panel, .layer-control-context-menu, .maplibregl-ctrl-layer-control, .cng-layer-control';
 
 export const LAYER_CONTROL_THEME_CSS = `
-${SCOPE} {${TOKENS_LIGHT}
-  color-scheme: light dark;
-}
+:where(${SCOPE}) {${TOKENS_LIGHT} }
 @media (prefers-color-scheme: dark) {
-  ${SCOPE} {${TOKENS_DARK}
+  :where(${SCOPE}) {${TOKENS_DARK}
   }
+}
+${SCOPE} {
+  color-scheme: light dark;
 }
 
 /* Surfaces */

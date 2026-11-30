@@ -213,3 +213,41 @@ test('defaultGeojsonLayers: fill, line and circle over one source', () => {
   assert.deepEqual(layers.map((l) => [l.id, l.type]), [['cng-layer-x--fill', 'fill'], ['cng-layer-x--line', 'line'], ['cng-layer-x--circle', 'circle']]);
   assert.ok(layers.every((l) => l.source === 'cng-layer-x--data' && !('source-layer' in l)));
 });
+
+// A published style's `sprite` and `glyphs` are the style DOCUMENT's; dropping
+// its layers into someone else's map leaves them behind, and its symbol layers
+// then draw without icons or without text at all. Nothing can be done about
+// it here, but it is said rather than silent.
+test('a style with sprite or glyphs and a symbol layer says its labels may not draw', () => {
+  const base = {
+    version: 8,
+    sprite: 'https://example.org/sprites/basic',
+    glyphs: 'https://example.org/fonts/{fontstack}/{range}.pbf',
+    sources: { data: { type: 'vector', url: 'pmtiles://../x.pmtiles' } },
+    layers: [
+      { id: 'area', type: 'fill', source: 'data' },
+      { id: 'names', type: 'symbol', source: 'data', layout: { 'text-field': ['get', 'name'] } },
+    ],
+  };
+  const plan = planStyle({ slug: 's', styleJson: base, styleUrl: 'https://example.org/styles/default.json' });
+  assert.match(plan.note, /sprite and glyphs/);
+  assert.match(plan.note, /labels and icons may not draw/);
+
+  // No symbol layer: nothing is missing, so nothing is said.
+  const noSymbols = planStyle({ slug: 's', styleJson: { ...base, layers: [base.layers[0]] }, styleUrl: 'https://example.org/styles/default.json' });
+  assert.equal(noSymbols.note, undefined);
+
+  // A dropped background layer is still reported, and both notes ride the
+  // one `note` channel.
+  const both = planStyle({
+    slug: 's',
+    styleJson: { ...base, layers: [{ id: 'bg', type: 'background' }, ...base.layers] },
+    styleUrl: 'https://example.org/styles/default.json',
+  });
+  assert.match(both.note, /Style layers left out: bg/);
+  assert.match(both.note, /sprite and glyphs/);
+
+  // Only one of the two present is named as the one that is.
+  const spriteOnly = planStyle({ slug: 's', styleJson: { ...base, glyphs: undefined }, styleUrl: 'https://example.org/styles/default.json' });
+  assert.match(spriteOnly.note, /style's sprite cannot/);
+});

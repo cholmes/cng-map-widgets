@@ -4,7 +4,7 @@
 
 import { CancelledError } from '@cngeo/spec';
 import { planRequest, schemaColumns } from './estimate.js';
-import { readRows, isFileChanged } from './parquet-io.js';
+import { readRows, isFileChanged, isSchemaError } from './parquet-io.js';
 import { rowMatchesArea } from './spatial.js';
 import { evaluateWhere } from './predicate.js';
 import { coveringPaths, timeRowPredicate, timeSpanPredicate } from './prune.js';
@@ -313,9 +313,11 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
    * scene already found. A row-group read is idempotent, so it is made
    * again (`ctx.readRetries` times, default once) before the run gives up.
    *
-   * Not retried: a cancellation, and a file that changed under a kept
-   * footer (parquet-io.js) -- reading that again cannot help; it has to be
-   * re-planned.
+   * Not retried: a cancellation; a file that changed under a kept footer
+   * (parquet-io.js) -- reading that again cannot help; it has to be
+   * re-planned; and a column the file does not have (`isSchemaError`), which
+   * is deterministic and was costing every such failure a second attempt and
+   * its backoff.
    */
   const readRetries = Math.max(0, Math.trunc(ctx.readRetries ?? DEFAULT_READ_RETRIES));
   async function readRowGroup(handle, range) {
@@ -323,7 +325,7 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
       try {
         return await readRows(handle, range);
       } catch (err) {
-        if (attempt >= readRetries || signal?.aborted || stopReads || err?.code === 'CANCELLED' || isFileChanged(err)) throw err;
+        if (attempt >= readRetries || signal?.aborted || stopReads || err?.code === 'CANCELLED' || isFileChanged(err) || isSchemaError(err)) throw err;
         // Not at once: a host that just failed a request (seen live: HTTP
         // 520, then 520 again on the immediate retry) needs a moment.
         // 250 ms, then 750 ms, then 2.25 s ... and the wait ends the instant

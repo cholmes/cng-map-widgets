@@ -2963,7 +2963,7 @@ export interface PruneStage {
 
 export type EstimateWarning =
   | { code: 'no-covering'; message: string }
-  | { code: 'no-statistics'; message: string }
+  | { code: 'no-statistics'; message: string; columns?: readonly string[] }
   | { code: 'single-row-group'; message: string; files: number }
   | { code: 'degraded-to-bbox'; message: string }
   | { code: 'antimeridian-split'; boxes: number }
@@ -3880,8 +3880,8 @@ zero-build consumption:
 >   no import-map line the import throws — when the first timeline layer is
 >   added, as a failed layer whose message is the browser's own and names the
 >   specifier. A bundled host
->   injects the module instead (`setTimelineModules`). This is the one such
->   import; third-party code is still never imported by bare specifier.
+>   injects the module instead (`setTimelineModules`). Third-party code is
+>   still never imported by bare specifier.
 > - **Rule 4.** `deck-loader.js` resolves the deck.gl bundle with
 >   `new URL('../vendor/deck-stack.js', import.meta.url)`. The rule
 >   anticipated the cost exactly — "the path becomes part of the public
@@ -3889,6 +3889,21 @@ zero-build consumption:
 >   packed, published and served beside `src/`, and must stay there. It is
 >   that or a consumer-side import-map entry for something a consumer never
 >   names, which rule 2 exists to prevent.
+
+> **Amendment (2026-11-30, release review): the 2026-11-25 amendment's
+> claim that `@cngeo/maplibre`'s `import('@cngeo/timeline')` is "the one
+> such import" was false.** The format packages already do the same thing
+> on an error path, to reach `CngError` without a static import:
+> `@cngeo/extract-core`'s `registry.js`, `@cngeo/format-extras`'s
+> `esrijson.js` (twice), `@cngeo/format-gpkg`'s `gpkg-writer.js`,
+> `@cngeo/format-flatgeobuf`'s `flatgeobuf-writer.js`, and
+> `@cngeo/format-shapefile`'s `shapefile-writer.js` (twice) each do
+> `await import('@cngeo/spec')` — seven call sites across five files, all
+> for the same reason: naming `@cngeo/spec` statically in a format plugin
+> would require it on every page that uses that plugin, for an error path
+> most pages never hit. Together with `timeline-loader.js`, that is eight
+> dynamic bare-specifier imports of `@cngeo/*` packages in this repo, not
+> one.
 
 ### 4.5 Bundle-weight budget
 

@@ -12,7 +12,7 @@ export { loadTimeline, setTimelineModules, clearTimelineModules, TIMELINE_REQUIR
 export { pmtilesChunkFormat, describePmtilesChunk } from './timeline/pmtiles-chunk-format.js';
 export { timelineFromMetadata } from './timeline/pmtiles-meta.js';
 export { planStyle, defaultVectorStyle, opacityPaint } from './renderers/style-plan.js';
-export { attributionHtml } from './layer-attribution.js';
+export { attributionHtml, sanitizeAttributionHtml } from './layer-attribution.js';
 export { LayerControl } from './layer-control.js';
 export { createControlAdapter, applyPanelOrder } from './layer-control-adapter.js';
 export { urlAddProvider, specsFromUrl, addFromUrl } from './add-providers.js';

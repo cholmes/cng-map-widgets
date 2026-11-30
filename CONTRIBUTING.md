@@ -27,7 +27,8 @@ python3 serve.py     # then open http://localhost:8000/examples/
 npm test                              # 1,400+ unit tests; offline but for two integration tests that read source.coop
 npm run check:deck                    # the committed deck.gl bundle equals a fresh build (CI runs this)
 node docs/verify-snippets.mjs         # every snippet in every doc, live data
-node docs/verify-snippets.mjs agents  # just AGENTS.md's recipes
+node docs/verify-snippets.mjs agents  # just AGENTS.md's recipes 1-5
+node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
 
 python3 serve.py 8000 &
 node examples/quickstart/verify.mjs 8000

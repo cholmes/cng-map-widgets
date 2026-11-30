@@ -23,7 +23,7 @@ export { decodeWkbGeometry, bboxOfAnyGeometry } from './wkb-geometry.js';
 export { boundedExact, boundedRange, addBounded, sumBounded, scaleBounded, capBounded, isEstimateWide } from './bounded.js';
 export { enumeratePartitions, partitionPruneCascade, resolveMirrorPartUrl } from './partitions.js';
 export { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, predicateExcludesRowGroup, avgColumnBytesPerRow, STATS_PRUNABLE_OPS } from './prune.js';
-export { createPlanCache } from './plan-cache.js';
+export { createPlanCache, partListingKey, PLAN_CACHE_MAX_ENTRIES } from './plan-cache.js';
 // `cng-pqidx/1.0` (spec-draft/parquet-sidecar.md). Exported because the
 // format is meant to have other implementations: a publisher generating one
 // (`indexFromMetadata`), a CI job validating one (`parseParquetIndex`,

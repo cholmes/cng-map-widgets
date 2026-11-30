@@ -204,7 +204,7 @@ test('add() of a result with nothing drawable adds nothing and says why', async 
   await model.add('census');
   assert.deepEqual(manager.added, []);
   assert.equal(model.state.added.size, 0);
-  assert.deepEqual(model.state.addNote, { id: 'census', tone: 'info', text: 'Nothing to add. A table with no geometry: there is nothing to draw on a map.' });
+  assert.deepEqual(model.state.addNote, { id: 'census', title: 'Title of census', tone: 'info', text: 'Nothing to add. A table with no geometry: there is nothing to draw on a map.' });
 });
 
 test('add() of a partly drawable result adds what it can and names the rest', async () => {
@@ -230,7 +230,7 @@ test('a failed resolve is reported on the result, and can be tried again', async
   });
   await model.add('a');
   assert.equal(model.state.added.size, 0);
-  assert.deepEqual(model.state.addNote, { id: 'a', tone: 'error', text: 'Couldn\'t read "Title of a": its collection document returned HTTP 404.' });
+  assert.deepEqual(model.state.addNote, { id: 'a', title: 'Title of a', tone: 'error', text: 'Couldn\'t read "Title of a": its collection document returned HTTP 404.' });
   fail = false;
   await model.add('a');
   assert.deepEqual(manager.added, ['a-tiles']);
@@ -343,6 +343,89 @@ test('a result with two layers stays added until both are removed', async () => 
   assert.deepEqual([...model.state.added], ['a']);
   manager.remove('a-2');
   assert.equal(model.state.added.size, 0);
+});
+
+// --- Review (release 0.4), C1 and C2 ------------------------------------------------------
+//
+// C1. `LayerManager.add()` emits `change {type:'add'}` synchronously, so the
+// row is in the layer panel while the layer is still loading, and removing it
+// there is supported (the in-flight `add()` then resolves normally). The model
+// recorded the layer id only AFTER the await, so that `remove` event arrived
+// while nothing was tracked and was ignored: the card said "Added", greyed
+// out, with nothing on the map.
+test('a layer removed from the panel while it is still loading is not called added, and can be added again', async () => {
+  const { manager, model } = await searched([result('a')]);
+  const plain = manager.add;
+  manager.add = async (spec) => {
+    manager.entries.set(spec.id, { id: spec.id, spec, status: 'loading' });
+    manager.emit({ type: 'add', id: spec.id });
+    await new Promise((r) => setTimeout(r, 5));
+    if (!manager.entries.has(spec.id)) return null; // removed while loading: not a failure
+    manager.entries.set(spec.id, { id: spec.id, spec, status: 'ready' });
+    manager.added.push(spec.id);
+    return manager.entries.get(spec.id);
+  };
+  const adding = model.add('a');
+  await new Promise((r) => setTimeout(r, 0));
+  // Registered so the `remove` event can find it, but not yet "added": the
+  // card still reads "Adding…", and a view that waits on `added` is not told
+  // the layer is there before it is.
+  assert.equal(model.state.adding.has('a'), true);
+  assert.equal(model.state.added.has('a'), false);
+  manager.remove('a-tiles'); // from the layer panel, while it loads
+  await adding;
+  assert.equal(model.state.added.has('a'), false, 'nothing is on the map, so nothing is "added"');
+  assert.equal(model.state.adding.size, 0);
+  assert.equal(model.state.addNote, null, 'a removal the person asked for is not an error');
+  manager.add = plain;
+  await model.add('a');
+  assert.deepEqual([...model.state.added], ['a'], 'a second click adds it for real');
+});
+
+// C2. The note is one slot keyed by result key, painted by a loop over the
+// cards on screen. A result that is no longer a card (another keystroke, or a
+// `moveend` re-ran the search while the collection JSON was being fetched)
+// needs its title on the note to be named anywhere at all.
+test('an add note for a result that is no longer on screen keeps its title', async () => {
+  let hold;
+  const index = stubIndex({
+    async resolve() {
+      await new Promise((r) => (hold = r));
+      throw new Error('the collection could not be fetched');
+    },
+  });
+  const model = createCatalogSearchModel({ index, manager: stubManager() });
+  const first = model.run();
+  await new Promise((r) => setTimeout(r, 0));
+  index.calls.at(-1).finish([result('a')]);
+  await first;
+  const adding = model.add('a');
+  const second = model.run(); // the map moved; the next search finds another result
+  await new Promise((r) => setTimeout(r, 0));
+  index.calls.at(-1).finish([result('b')]);
+  hold();
+  await Promise.all([adding, second]);
+  assert.deepEqual(model.state.results.map((r) => r.key), ['b']);
+  assert.equal(model.state.addNote.id, 'a');
+  assert.equal(model.state.addNote.title, 'Title of a');
+});
+
+// The other half of C2: a note about the list that is being replaced goes
+// with it, so the panel's status line does not carry it long after it was
+// news. Only one that arrives while a search is in flight is kept.
+test('a note from the previous list is cleared by the next search', async () => {
+  const { index, model } = await searched([result('census')], {
+    async resolve() {
+      return { layers: [], source: 'render', drawable: [], undrawable: [{ id: 'c', title: 'Census tables', kind: 'table', reason: 'A table with no geometry.' }] };
+    },
+  });
+  await model.add('census');
+  assert.equal(model.state.addNote?.id, 'census');
+  const again = model.run();
+  assert.equal(model.state.addNote, null);
+  index.calls.at(-1).finish([result('other')]);
+  await again;
+  assert.equal(model.state.addNote, null);
 });
 
 test('changes are announced; destroy() stops them and lets go of the manager', async () => {

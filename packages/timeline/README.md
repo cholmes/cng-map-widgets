@@ -89,8 +89,26 @@ of it. A six-year view is not a wider daily view; it is what a monthly
 overview chunk is for. Less than a bucket more is only the unfinished part of
 the overview's last month — it runs to the 30th where the daily data ends
 today — and is no reason to give up days. With no coarser chunk, the `cap` chunks nearest the middle load
-and the rest reads as not loaded. A chunk wholly inside another's span (the
-rolling week) is an overlay and does not count against the cap.
+and the rest reads as not loaded.
+
+A chunk wholly inside another's span (the rolling week) is an **overlay**, and
+the cap counts overlays apart from the big ones they sit on: at most `cap` of
+them load, the ones nearest the middle of the window. Apart, not exempt — one
+wide chunk makes every narrower chunk of its unit an overlay, so a day-unit
+overview over a year of daily files would otherwise load all 367 of them.
+**`forView` therefore never returns more than `2 × cap` chunks.** A bucket
+whose overlay did not load is drawn from the chunk that contains it:
+`ownerOf`, `gapsIn` and the orchestrator all read what is *loaded*, and the
+container has the data — so it is neither a gap nor a blank. (A chunk the
+*selection* draws from is loaded regardless, up to the orchestrator's
+`selectionCap`.)
+
+A chunk's reach is measured in its own **buckets**, not in the days it
+declares: a month-unit chunk that ends on the 17th still owns the whole of
+that month, and a view of the 18th–30th loads it. `axisFor`, `covers`,
+`ownerOf`, `forView` and `forSelection` all agree about that. The
+coarser-unit rule above is the one place that counts declared days, on
+purpose.
 
 ## The orchestrator
 
@@ -168,6 +186,13 @@ for `'restart'`. With `reducedMotion` it never runs faster than once a second.
 
 ## The canvas
 
+**Give the canvas an explicit CSS size** — `width: 100%; height: 64px`, or
+whatever the layout wants. `resize()` sets `canvas.width/height` from the
+element's measured box times `devicePixelRatio`, and the `ResizeObserver`
+watches the canvas itself: with no CSS size the element sizes itself from the
+attributes that were just written, so on a high-density display each pass
+makes it bigger than the last.
+
 ```js
 import { TimelineCanvas } from '@cngeo/timeline';
 
@@ -189,12 +214,24 @@ under the same dates. `shift(n)`, `toStart()`, `setViewDays()`,
 `setSelectionDays()`, `setSpan()`, `zoomBy()`, `fitToSelection()`,
 `setTheme()` (`TIMELINE_THEME_DARK`, `TIMELINE_THEME_LIGHT`).
 
+Panning and zooming never move the selection, and nor does dragging it: it is
+held inside the **axis**, not inside the view, so a selection wider than what
+is on screen keeps its width. `overflowDays` is carried by the one event that
+follows the zoom that was refused, and is `0` on every other. After
+`destroy()` the component is silent: its methods still run rather than throw,
+but nothing is painted and `onChange` is never called again.
+
 ## Keys
 
 A bucket key is a calendar day or month as digits — `20261125`, `202611`.
 `Date` is avoided for the arithmetic: a key names a day, not an instant, and
 a local-time `Date` shifts a whole axis by a bucket west of Greenwich.
-`dayKeyOfDate()` reads a date as its **UTC** day.
+`dayKeyOfDate()` reads a date as its **UTC** day, from a day key, a `Date`, or
+an ISO 8601 string (one with no zone is read as UTC). Any other string is
+**refused** with `TIMELINE_INVALID` rather than handed to `Date.parse`, whose
+fallback would read `'2024/01/01'` as 20231231 in Auckland and 20240101 in
+London — from the same descriptor. `null` and a well-formed string that names
+no real day (`'2024-13-45'`) are still `null`.
 
 ## Errors
 

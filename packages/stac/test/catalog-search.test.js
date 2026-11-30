@@ -101,6 +101,19 @@ test('an area across the antimeridian matches on both sides, and so does a colle
   assert.deepEqual(ids(await index.search({ area: box(-179.5, -18, -178.5, -17), catalog: 'pacific' })), ['fiji']);
 });
 
+// Review (S11b): `query.area` was read only through `bboxes`; an `Area`-shaped
+// value given as a single, signed `bbox` (no `bboxes`) was silently ignored
+// and every collection came back, instead of being filtered.
+test('an area given only as a single signed bbox (no bboxes) still filters, and unwraps across the antimeridian', async () => {
+  const index = await loaded();
+  assert.deepEqual(ids(await index.search({ area: { bbox: [36.6, -1.5, 37.2, -1.1] } })).sort(), ['buildings', 'census', 'imagery', 'landcover', 'nairobi', 'roads']);
+  // Signed, west > east: wraps the antimeridian, same as `fitOf`'s own unwrap.
+  assert.deepEqual(ids(await index.search({ area: { bbox: [178, -18, -178.5, -17] }, catalog: 'pacific' })), ['fiji']);
+  // An area with neither `bboxes` nor a usable `bbox` is left unfiltered
+  // (no new validation error is introduced for this).
+  assert.equal((await index.search({ area: { nonsense: true } })).total, 8);
+});
+
 // --- time ----------------------------------------------------------------------------------------
 
 test('time keeps what overlaps; an open-ended collection matches a later window; one with no dates matches none', async () => {

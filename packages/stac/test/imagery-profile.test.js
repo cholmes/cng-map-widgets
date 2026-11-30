@@ -204,3 +204,51 @@ test('imageryProfile carries indexes/indexNaming onto the dataset source, and ad
   assert.ok(!('indexes' in plain.dataset.source));
   assert.ok(!('indexNaming' in plain.dataset.source));
 });
+
+// --- a struct `assets` type with no space after the colon --------------------
+
+/** A minimal imagery collection whose `assets` column is the given struct type string, with no `item_assets`. */
+function structCollection(assetsType) {
+  return {
+    type: 'Collection',
+    stac_version: '1.0.0',
+    id: 'c',
+    description: 'd',
+    license: 'CC-BY-4.0',
+    extent: { spatial: { bbox: [[-1, -1, 1, 1]] }, temporal: { interval: [['2020-01-01T00:00:00Z', null]] } },
+    links: [],
+    'table:columns': [
+      { name: 'id', type: 'string' },
+      { name: 'datetime', type: 'timestamp' },
+      { name: 'geometry', type: 'geometry' },
+      { name: 'stac_version', type: 'string' },
+      { name: 'assets', type: assetsType },
+    ],
+    assets: { items: { href: 'items.parquet', type: 'application/vnd.apache.parquet', roles: ['data'] } },
+  };
+}
+const BASE = 'https://example.org/c/collection.json';
+
+test('a struct assets type with no space after the colon still finds the field name (not "visual:string")', () => {
+  const p = imageryProfile(structCollection('struct<visual:string, thumbnail:string>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a struct assets type WITH a space after the colon still works (the already-working case)', () => {
+  const p = imageryProfile(structCollection('struct<visual: string, thumbnail: string>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a DuckDB-style struct type ("name TYPE", space-separated) still works', () => {
+  const p = imageryProfile(structCollection('STRUCT(visual VARCHAR, thumbnail VARCHAR)'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a nested struct type (NAIP-shaped: field names containing colons one level down) still finds the top-level field', () => {
+  const p = imageryProfile(structCollection('struct<image: struct<file:checksum: string, href: string>>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'image');
+});

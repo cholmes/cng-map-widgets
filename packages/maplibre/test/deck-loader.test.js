@@ -188,3 +188,20 @@ test('the committed bundle loads through the default importer and matches the pi
   assert.equal(mods.VERSIONS.luma, pkg.devDependencies['@luma.gl/core']);
   assert.equal(mods.VERSIONS.raster, pkg.devDependencies['@developmentseed/deck.gl-raster']);
 });
+
+// Injecting a DIFFERENT set over one already handed out is the same hazard as
+// injecting after a load: two class identities on one page.
+test('a second setDeckModules with another set is refused; the same set again is a no-op', async () => {
+  const mine = full();
+  setDeckModules(mine);
+  assert.throws(
+    () => setDeckModules(full()),
+    (e) => e.code === 'DECK_MODULES_INVALID' && e.retryable === false && e.context.reason === 'already-injected',
+  );
+  setDeckModules(mine); // the same object: a host that initialises twice
+  assert.equal(await loadDeck(), mine);
+  clearDeckModules();
+  const other = full();
+  setDeckModules(other); // clearDeckModules() still resets
+  assert.equal(await loadDeck(), other);
+});

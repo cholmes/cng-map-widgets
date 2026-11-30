@@ -18,6 +18,7 @@
 // examples/layers-demo/verify.mjs are what notice if they change.
 
 const ROW = '.layer-control-item[data-layer-id]';
+const PANEL = '.layer-control-panel';
 const MENU = '.layer-control-context-menu';
 const ITEM = '.context-menu-item';
 
@@ -41,6 +42,13 @@ export function attachPanelA11y({ root, move, closeMenu }) {
   // sometimes more than once, and a rebuilt row is a new element: focus is
   // lost to <body>. `keepFocus(id)` asks for focus to stay on that layer's row
   // through any rebuild in the next moment; the observer below honours it.
+  //
+  // It is disarmed as soon as it has done its job -- once focus is back on the
+  // row, by the first pointerdown anywhere, or by the person moving focus
+  // somewhere else themselves. The clock is only a backstop. While it was the
+  // ONLY way out, a click into another control's text box within 800 ms had
+  // focus pulled back to the row mid-word, which on the timeline page (a
+  // status line rewritten on every playback step) was every click.
   let wantFocus = null;
   const keepFocus = (id) => {
     wantFocus = { id, until: performance.now() + 800 };
@@ -58,9 +66,24 @@ export function attachPanelA11y({ root, move, closeMenu }) {
     // not count.
     const menu = active?.closest?.(MENU);
     if (menu && menu.style.display !== 'none') return;
+    // Already where it should be. Still armed, in case the panel rebuilds the
+    // row again in a moment -- but a pointerdown or a focus move of the
+    // person's own now disarms it, so nothing is stolen later.
     if (active?.closest?.(ROW)?.dataset.layerId === wantFocus.id) return;
-    checkboxFor(wantFocus.id)?.focus();
+    const checkbox = checkboxFor(wantFocus.id);
+    if (!checkbox) return; // the row is mid-rebuild; the next mutation tries again
+    checkbox.focus();
+    wantFocus = null;
   }
+
+  /** The person moved focus themselves, to something that is not the row we want. */
+  const onFocusIn = (event) => {
+    if (!wantFocus) return;
+    const target = event.target;
+    if (target?.closest?.(MENU)) return; // the menu's own roving focus
+    if (target?.closest?.(ROW)?.dataset.layerId === wantFocus.id) return;
+    wantFocus = null;
+  };
 
   function nameRows() {
     for (const row of root.querySelectorAll(ROW)) {
@@ -150,6 +173,7 @@ export function attachPanelA11y({ root, move, closeMenu }) {
 
   const onPointerDown = () => {
     menuOpener = null; // a mouse interaction: do not steal focus for the next menu
+    wantFocus = null; // ...nor for a keyboard move the person has moved on from
   };
 
   const observer = new MutationObserver(() => {
@@ -157,10 +181,19 @@ export function attachPanelA11y({ root, move, closeMenu }) {
     dressMenu();
     restoreFocus();
   });
-  observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'data-layer-id'] });
+  // The PANEL and its menu, not the whole map container. Every other control
+  // on the map rewrites its own status line in there -- four to sixteen times
+  // a second while a timeline plays -- and none of that is news here.
+  // (0.18.3 appends both to the map container, as siblings, so the menu is
+  // its own target: it is not inside the panel.)
+  const watched = [root.querySelector(PANEL), root.querySelector(MENU)].filter(Boolean);
+  for (const el of watched.length ? watched : [root]) {
+    observer.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'data-layer-id'] });
+  }
   root.addEventListener('keydown', onMenuKeydown, true);
   root.addEventListener('keydown', onRowKeydown);
   root.addEventListener('pointerdown', onPointerDown, true);
+  doc.addEventListener('focusin', onFocusIn, true);
   nameRows();
   dressMenu();
 
@@ -169,5 +202,6 @@ export function attachPanelA11y({ root, move, closeMenu }) {
     root.removeEventListener('keydown', onMenuKeydown, true);
     root.removeEventListener('keydown', onRowKeydown);
     root.removeEventListener('pointerdown', onPointerDown, true);
+    doc.removeEventListener('focusin', onFocusIn, true);
   };
 }
