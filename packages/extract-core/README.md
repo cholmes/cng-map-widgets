@@ -1060,6 +1060,7 @@ be reworded.**
 | `FORMAT_UNAVAILABLE` | no | No plugin registered for that format id. "GeoPackage output needs the @cngeo/format-gpkg plugin." |
 | `FORMAT_LOAD_FAILED` | no | A lazy format's `load()` threw -- usually its CDN fetch. Carries `context.approxBytes`; the id stays re-attemptable. |
 | `FORMAT_CAPABILITY` | no | e.g. zstd, or nested columns into GeoPackage. Offer GeoParquet. |
+| `FORMAT_QUOTA_EXCEEDED` | no | Raised by a format that needs scratch storage of its own: today only `@cngeo/format-gpkg`'s OPFS path, when the browser's storage quota runs out mid-write (the half-written database is deleted first). No `Ceiling` can predict it -- a streaming format's "unbounded" is about this package's memory, not the browser's disk. Offer `geojson` or `parquet-raw`. |
 | `SINK_PERMISSION_DENIED` | yes | The user dismissed the save picker. Not worth a dialog. |
 | `SINK_QUOTA_EXCEEDED` | no | "Too large to buffer in memory; use a browser that supports direct-to-disk saving." |
 | `SINK_UNSUPPORTED` | no | Internal fallback from FS to Blob; surfaced only if both fail. |

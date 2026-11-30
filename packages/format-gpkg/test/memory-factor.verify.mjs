@@ -14,6 +14,15 @@
 //     plugin actually serves);
 //   - 2,000 rows x {100, 5,000, 20,000} vertices/row.
 //
+// This measures the FALLBACK (sql.js) writer, which is what runs where
+// OPFS is unavailable. Its OPFS-path counterpart is
+// `test/browser/opfs-writer.verify.mjs --measure`, which measures the same
+// quantity (peak resident memory against output size) the same way
+// (sampled RSS, synthetic WKB at 20,000 vertices a row, one fresh
+// process/page per case) -- the two cannot be one script because this one
+// needs a process and that one needs a tab. Read them together; the README
+// table does.
+//
 // NOT wired into `npm test` (slow, deliberately spawns subprocesses) --
 // run by hand:
 //
