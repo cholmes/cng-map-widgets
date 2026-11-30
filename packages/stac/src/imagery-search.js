@@ -214,6 +214,9 @@ export class ImagerySearch {
    *   maxAgeMs?: number,    Lifetime of the cache this makes (default 10 minutes).
    *   timeoutMs?: number,   How long any one request may take: preparing, a footer, a row read (default 60 s; 0 = no limit).
    *   scanLimit?: number,   Most matching rows one search reads (default 5000).
+   *   coalesce?: object|false,  Range-read coalescing for every row-group read (`@cngeo/extract-core`'s
+   *                        `COALESCE_DEFAULTS` by default; `false` for a low-latency host, where
+   *                        reading unwanted bytes to save a request is the wrong trade).
    * }} [options]
    */
   constructor(profile, options = {}) {
@@ -231,6 +234,10 @@ export class ImagerySearch {
       options.cache ??
       createPlanCache({ loadTimeoutMs: this._timeoutMs, ...(options.maxAgeMs === undefined ? {} : { maxAgeMs: options.maxAgeMs }) });
     this._scanLimit = options.scanLimit ?? DEFAULT_SCAN_LIMIT;
+    // Forwarded to every row-group read. A search against object storage is
+    // latency-bound, so the default (merge nearby column chunks) is right
+    // here; a host that pays per byte, or one on a fast link, passes false.
+    this._coalesce = options.coalesce;
     this._generation = 0;
     /** @type {AbortController|null} */
     this._controller = null;
@@ -429,6 +436,7 @@ export class ImagerySearch {
         // documented there and acceptable for a soft scan ceiling almost
         // never actually reached by a real search.
         deliveryOrder: 'completion',
+        coalesce: this._coalesce,
         onPlan: (plan) => {
           if (!stale()) query.onPlan?.(plan);
         },

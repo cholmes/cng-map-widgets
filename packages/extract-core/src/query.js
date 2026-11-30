@@ -23,9 +23,10 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  * @property {{ total: number, selected: number }} files
  * @property {{ total: number, selected: number }} rowGroups
  * @property {{ stage: string, before: number, after: number, basis: string }[]} prune  What narrowed the read, in order.
- * @property {number} requests   `estimate()`'s model: one request per row group read, plus planning requests
- *   not already paid for through a plan cache. The reader issues one request per column CHUNK, so the real
- *   count is higher (about 4x on Sentinel-2's item table, E14).
+ * @property {number} requests   The range requests this query will issue: one per RUN of nearby column
+ *   chunks in each row group it reads -- hyparquet's own plan with this query's coalescing policy applied
+ *   (coalesce.js) -- plus planning requests not already paid for through a plan cache. Reading a part's
+ *   footer still counts as the one request the model has always called it, though it is three.
  * @property {'footer'|'index'|'mixed'} metadataSource  Whether this plan was built from the files' own
  *   footers, from published `cng-pqidx/1.0` indexes, or from some of each.
  * @property {object[]} warnings `estimate()`'s warnings (`no-covering`, `share-alike`, ...), flat.
@@ -76,6 +77,7 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  *   requestTimeoutMs?: number,
  *   collectionDocument?: object,
  *   deliveryOrder?: 'file'|'completion',
+ *   coalesce?: object|false,
  * }} [options]  `requestTimeoutMs` abandons a row read that has not finished in that time (it is then made
  *   again, see `readRetries`). Off by default; set it when the reads are known to be small.
  *   `collectionDocument`: an already-fetched collection JSON for a `portolan-collection` dataset -- see
@@ -83,6 +85,9 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  *   enumeration, to list its parts. `deliveryOrder` ('file', the default): `'completion'` hands each row
  *   group's batch to `onRows`/`onProgress` as soon as it is read rather than holding it for file order --
  *   see `engine-hyparquet.js`'s module doc comment for what that trades away.
+ *   `coalesce`: the range-read coalescing policy for every row-group read (coalesce.js's
+ *   `COALESCE_DEFAULTS` by default; `false` issues one request per run of adjacent column chunks,
+ *   as before it existed).
  * @returns {Promise<{ rows: object[], truncated: boolean, plan: QueryPlan }>}
  */
 export async function queryRows(dataset, area, filter, options = {}) {
@@ -111,6 +116,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       requestTimeoutMs: options.requestTimeoutMs,
       collectionDocument: options.collectionDocument,
       deliveryOrder: options.deliveryOrder,
+      coalesce: options.coalesce,
     });
     plannedUrls = enginePlan.plan.perPart.map((p) => p.handle.url);
     const { outputColumns, geometryColumn } = enginePlan.plan;

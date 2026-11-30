@@ -15,7 +15,11 @@ import './helpers/hyparquet-setup.js';
 import { parquetWriteBuffer } from 'hyparquet-writer';
 import { coalesceRanges, coalescingBuffer, resolveCoalescePolicy, COALESCE_DEFAULTS, plannedRequestCount } from '../src/coalesce.js';
 import { openParquetFile, readRows } from '../src/parquet-io.js';
+import { estimate, queryRows } from '../src/index.js';
 import { rangeFetch } from './helpers/fake-parquet-host.js';
+import { buildScenes, scenesDataset, scenesHost } from './helpers/scenes-fixture.js';
+
+const ALL_ROWS = { spec: 'cng-filter/1.0', spatial: { mode: 'intersects' } };
 
 const r = (startByte, endByte) => ({ startByte, endByte });
 const policy = (over = {}) => resolveCoalescePolicy({ ...over });
@@ -248,6 +252,41 @@ test('plannedRequestCount predicts the range count a row-group read really issue
       assert.equal(predicted, run.rowRequests, `gap ${gap}, coalesce ${JSON.stringify(coalesce)}`);
     }
   }
+});
+
+// --- 4. the estimate tells the truth about the count ---------------------
+
+test('est.requests is the range count a query really issues, with and without coalescing', async () => {
+  for (const coalesce of [undefined, false]) {
+    const host = scenesHost(buildScenes());
+    const est = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch, coalesce });
+    host.reset();
+    const query = await queryRows(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch, coalesce });
+    assert.equal(query.rows.length, 12);
+    // Reading a part's footer has always counted as the ONE request the
+    // model calls it (it is three: a length probe, a tail, the rest of the
+    // footer) -- what this asserts is the other half of the sum, the row
+    // reads, which is the half that used to be out by about 4x.
+    // A row read is anything that is neither the one-byte length probe nor a
+    // read that runs to the end of the file (the footer).
+    const rowReads = host.log.filter((e) => e.end !== null && e.end < host.bytes.byteLength && !(e.start === 0 && e.end === 1)).length;
+    assert.equal(est.requests, 1 + rowReads, `coalesce ${String(coalesce)}`);
+    assert.equal(query.plan.requests, est.requests);
+  }
+});
+
+test('est.coalesce discloses the policy, the bytes it wastes and what it saves', async () => {
+  const host = scenesHost(buildScenes());
+  const est = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch });
+  assert.equal(est.coalesce.gapBytes, COALESCE_DEFAULTS.gapBytes);
+  assert.ok(est.coalesce.requestsWithout >= est.requests);
+  assert.ok(est.coalesce.wasteBytes >= 0);
+  // `readBytes` keeps its meaning: the column-chunk bytes, exact. The waste
+  // is reported beside it, never folded into it.
+  assert.equal(est.readBytes.exact, true);
+  const off = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch, coalesce: false });
+  assert.equal(off.coalesce, null);
+  assert.deepEqual(off.readBytes, est.readBytes);
 });
 
 test('cancelling a read aborts the merged request in flight', async () => {

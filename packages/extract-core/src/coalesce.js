@@ -263,3 +263,18 @@ export function plannedRanges(rg, readColumns, policy) {
 export function plannedRequestCount(rg, readColumns, policy) {
   return Math.max(1, plannedRanges(rg, readColumns, policy).length);
 }
+
+/**
+ * The unwanted bytes `policy` will read for this row group to save those
+ * requests: the merged spans, less the spans the same read would have asked
+ * for with no coalescing. Zero when nothing merges.
+ *
+ * @param {import('./parquet-io.js').RowGroupInfo} rg
+ * @param {string[]|null|undefined} readColumns
+ * @param {import('./coalesce.js').CoalescePolicy|null} policy
+ */
+export function plannedWasteBytes(rg, readColumns, policy) {
+  if (!policy) return 0;
+  const span = (ranges) => ranges.reduce((n, range) => n + (range.endByte - range.startByte), 0);
+  return Math.max(0, span(plannedRanges(rg, readColumns, policy)) - span(plannedRanges(rg, readColumns, null)));
+}

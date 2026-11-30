@@ -6,6 +6,7 @@ import { CngError } from '@cngeo/spec';
 import { resolveDataset } from './dataset-resolve.js';
 import { enumeratePartitions, partitionPruneCascade, indexUrlForPart } from './partitions.js';
 import { openParquetFile } from './parquet-io.js';
+import { plannedRequestCount, plannedWasteBytes, resolveCoalescePolicy } from './coalesce.js';
 import { raceAbort, partListingKey } from './plan-cache.js';
 import { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, readBytesForRowGroups, coveringPaths, avgColumnBytesPerRow } from './prune.js';
 import { resolveOutputColumns, resolveReadColumns, geometryNeededForFilter } from './columns.js';
@@ -340,6 +341,10 @@ export async function planRequest(dataset, area, filter, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
   let requests = 0;
+  // How this plan's row-group reads will be coalesced (coalesce.js). It is
+  // what the handles get, and what `requests` below is counted against, so
+  // the estimate and the read cannot disagree about the number.
+  const coalescePolicy = resolveCoalescePolicy(options.coalesce);
 
   // `resolveOptions` is a fresh object (not `options` itself): `resolveDataset`
   // writes the collection document it fetched (if any) back onto it, so the
@@ -401,6 +406,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
       signal,
       cache: options.cache,
       requestTimeoutMs: options.requestTimeoutMs,
+      coalesce: options.coalesce,
       ...(index ? { index, indexColumns } : {}),
     });
     if (handle.indexNote) indexNotes.push(handle.indexNote);
@@ -528,7 +534,26 @@ export async function planRequest(dataset, area, filter, options = {}) {
         : perPart.every((p) => p.handle.fromIndex)
           ? 'index'
           : 'mixed',
-    requests: requests + selectedRowGroups.length, // + one coalesced range read per surviving row group
+    // The REAL range-request count: planning requests this call paid for,
+    // plus what each surviving row group's own read will issue. That is one
+    // request per run of nearby column chunks, not one per row group -- the
+    // number this field used to report, and which was measured as about 4x
+    // too low on Sentinel-2's item table (E14). `coalesce.js`'s
+    // `plannedRequestCount` reproduces hyparquet's planner and then applies
+    // this plan's coalescing policy, and a unit test holds it to what a real
+    // read issues.
+    requests: requests + selectedRowGroups.reduce((n, rg) => n + plannedRequestCount(rg, readColumns, coalescePolicy), 0),
+    // Additive disclosure (`readBytes` keeps its meaning -- the column-chunk
+    // bytes, exact, which is what the ceiling gates on). `wasteBytes` is the
+    // unwanted bytes coalescing reads to save those requests, and
+    // `requestsWithout` what the same plan would cost with `coalesce: false`.
+    coalesce: coalescePolicy
+      ? {
+          ...coalescePolicy,
+          wasteBytes: selectedRowGroups.reduce((n, rg) => n + plannedWasteBytes(rg, readColumns, coalescePolicy), 0),
+          requestsWithout: requests + selectedRowGroups.reduce((n, rg) => n + plannedRequestCount(rg, readColumns, null), 0),
+        }
+      : null,
   };
 }
 
@@ -791,6 +816,7 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
     files: { total: plan.parts.length, selected: plan.selectedParts.length },
     rowGroups: { total: plan.allRowGroupsTotal, selected: plan.selectedRowGroupsTotal },
     requests: plan.requests,
+    coalesce: plan.coalesce ?? null,
     metadataSource: plan.metadataSource ?? 'footer',
     prune: [...plan.partStages, plan.rowGroupBboxStage, plan.rowGroupStatsStage, plan.rowGroupWhereStage],
     columns: plan.outputColumns,

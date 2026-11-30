@@ -38,6 +38,7 @@ export { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, in
 export { queryRows, describeDataset } from './query.js';
 export { warmParts } from './estimate.js';
 export { remoteByteLength } from './parquet-io.js';
+export { COALESCE_DEFAULTS, resolveCoalescePolicy, coalesceRanges, plannedRequestCount, plannedWasteBytes } from './coalesce.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from '@cngeo/spec';
 export { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate } from './raw.js';
 
