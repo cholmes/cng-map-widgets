@@ -141,6 +141,31 @@ export async function remoteByteLength(url, fetchImpl, opts = {}) {
   throw failed(first.status, `HTTP ${first.status}`);
 }
 
+/** `true` for a URL with a scheme (`https://...`), never for a bare path. Mirrors partitions.js's `isAbsoluteUri`. */
+function isAbsoluteHref(href) {
+  return typeof href === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(href);
+}
+
+/**
+ * Whether an index's declared `file.href` (design doc §6.2) disagrees with
+ * the part it was actually fetched for -- finding 5. Only when `file.href`
+ * is ABSOLUTE: a relative one is relative to the index DOCUMENT's own URL
+ * (§6.2), not the part's, and resolving it correctly needs more context
+ * than this one comparison has, so it is left unchecked rather than
+ * compared against the wrong base. `false` (no mismatch, i.e. "usable")
+ * whenever either side fails to parse as a URL at all -- this check exists
+ * to catch a WRONG binding, not to invent a new way to refuse a good one.
+ * @param {string} fileHref @param {string} partUrl
+ */
+function indexHrefMismatch(fileHref, partUrl) {
+  if (!isAbsoluteHref(fileHref)) return false;
+  try {
+    return new URL(fileHref).href !== new URL(partUrl).href;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A published index of this file's footer (`cng-pqidx/1.0`,
  * spec-draft/parquet-sidecar.md), fetched, parsed and rebuilt into the same
@@ -156,9 +181,11 @@ export async function remoteByteLength(url, fetchImpl, opts = {}) {
  * @param {string} indexUrl
  * @param {typeof fetch} fetchImpl the PLAIN fetch: the index is one small document, so
  *   `withRequestTimeout`'s whole-body read buys nothing here and `opts.signal` already bounds it.
- * @param {{ signal?: AbortSignal, indexColumns?: string[] }} opts
+ * @param {{ signal?: AbortSignal, indexColumns?: string[], partUrl?: string }} opts
  *   `indexColumns`: the top-level columns this plan needs -- the synchronous coverage
  *   check of design doc §9.2. Absent means "nothing in particular", which any index covers.
+ *   `partUrl`: the part this index is being considered FOR, checked against its own
+ *   declared `file.href` (finding 5) before anything else about it is trusted.
  * @returns {Promise<{ plan?: object, note?: object }>}
  */
 async function loadIndexPlan(indexUrl, fetchImpl, opts) {
@@ -166,6 +193,13 @@ async function loadIndexPlan(indexUrl, fetchImpl, opts) {
     const res = await fetchImpl(indexUrl, { cache: 'no-store', signal: opts.signal });
     if (!res.ok) return { note: { code: 'index-unusable', indexUrl, reason: 'fetch-failed' } };
     const index = parseParquetIndex(await res.text(), { url: indexUrl });
+    if (opts.partUrl && indexHrefMismatch(index.file.href, opts.partUrl)) {
+      // This index describes a DIFFERENT file than the one it is bound to
+      // for this part: its offsets would decode garbage, or plausibly
+      // wrong rows, if used. Caught here -- before a byte of the part is
+      // read -- exactly like any other malformed index.
+      return { note: { code: 'index-unusable', indexUrl, reason: 'invalid' } };
+    }
     const covered = indexCovers(index, opts.indexColumns ?? []);
     if (!covered.ok) return { note: { code: 'index-partial', indexUrl, missing: covered.missing } };
     const metadata = metadataFromIndex(index);
@@ -218,7 +252,7 @@ export async function openParquetFile(url, fetchImpl, opts = {}) {
   /** @type {object|null} */
   let indexNote = null;
   if (opts.index) {
-    const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: opts.signal, indexColumns: opts.indexColumns });
+    const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: opts.signal, indexColumns: opts.indexColumns, partUrl: url });
     indexNote = attempt.note ?? null;
     if (attempt.plan) return indexedHandle(hyparquet, url, attempt.plan, timed, opts, undefined);
   }
@@ -360,7 +394,7 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
   const shared = opts.cache.footer(url, async (loadSignal) => {
     loadedHere = true;
     if (opts.index && trusted) {
-      const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: loadSignal, indexColumns: opts.indexColumns });
+      const attempt = await loadIndexPlan(opts.index, fetchImpl, { signal: loadSignal, indexColumns: opts.indexColumns, partUrl: url });
       loadNote = attempt.note ?? null;
       if (attempt.plan) return attempt.plan;
     }
