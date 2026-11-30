@@ -401,7 +401,14 @@ export async function planRequest(dataset, area, filter, options = {}) {
   /** @type {object[]} */
   const indexNotes = [];
   for (const part of selectedParts) {
-    const index = indexColumns ? indexUrlForPart(part, resolved.source) : null;
+    // `options.noIndex` (finding 4): set by `queryRows`'s retry after a
+    // read proved a published index stale, with no plan cache to remember
+    // that across the two calls -- without it, the retry's fresh plan
+    // would simply re-fetch the SAME index document and re-derive the
+    // SAME wrong offsets, failing the identical way. With a cache, the
+    // cache's own `distrustIndex`/`indexTrusted` already covers this; this
+    // flag is the no-cache complement, scoped to one retry attempt.
+    const index = indexColumns && !options.noIndex ? indexUrlForPart(part, resolved.source) : null;
     const handle = await openParquetFile(part.url, fetchImpl, {
       signal,
       cache: options.cache,

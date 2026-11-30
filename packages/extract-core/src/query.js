@@ -16,7 +16,7 @@ import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema, proje
 import { indexUrlForPart } from './partitions.js';
 import { resolveDataset } from './dataset-resolve.js';
 import { decodeWkbGeometry } from './wkb-geometry.js';
-import { isFileChanged, openParquetFile } from './parquet-io.js';
+import { isFileChanged, isIndexStale, openParquetFile } from './parquet-io.js';
 
 /**
  * @typedef {Object} QueryPlan
@@ -108,7 +108,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
 
   /** The files the attempt in progress was planned over, for the catch below. */
   let plannedUrls = [];
-  async function attempt() {
+  async function attempt(attemptOptions = {}) {
     plannedUrls = [];
     const enginePlan = await engine.plan(dataset, area, effective, {
       fetch: options.fetch,
@@ -118,6 +118,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       collectionDocument: options.collectionDocument,
       deliveryOrder: options.deliveryOrder,
       coalesce: options.coalesce,
+      noIndex: attemptOptions.noIndex,
     });
     plannedUrls = enginePlan.plan.perPart.map((p) => p.handle.url);
     const { outputColumns, geometryColumn } = enginePlan.plan;
@@ -176,7 +177,13 @@ export async function queryRows(dataset, area, filter, options = {}) {
       throw err;
     }
     try {
-      plan = await attempt();
+      // When the first attempt tripped specifically on a STALE PUBLISHED
+      // INDEX, the retry must not use any index at all -- see the comment
+      // on `options.noIndex` in estimate.js's `planRequest`. A plain
+      // file-changed (kept-footer) failure needs no such flag: dropping
+      // the footer from the cache (where one exists) is already enough to
+      // make the retry read the real file.
+      plan = await attempt({ noIndex: isIndexStale(err) });
     } catch (again) {
       forgetFooters(again);
       throw again;
