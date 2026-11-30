@@ -8,6 +8,7 @@ import { CngError, CancelledError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { raceAbort } from './plan-cache.js';
 import { parseParquetIndex, metadataFromIndex, indexCovers, coverageMisses, ParquetIndexError } from './parquet-index.js';
+import { coalescingBuffer, resolveCoalescePolicy } from './coalesce.js';
 
 /**
  * Map a thrown error to `CancelledError` when the operation's own signal is
@@ -48,7 +49,7 @@ function cancellationOf(cause, signal, what) {
  *   rowStart: number,
  *   rowEnd: number,
  *   numRows: number,
- *   columns: Map<string, { statistics?: { min_value?: unknown, max_value?: unknown }, geoStats?: { xmin: number, ymin: number, xmax: number, ymax: number }, totalCompressedSize: number, totalUncompressedSize: number }>,
+ *   columns: Map<string, { startByte: number, endByte: number, statistics?: { min_value?: unknown, max_value?: unknown }, geoStats?: { xmin: number, ymin: number, xmax: number, ymax: number }, totalCompressedSize: number, totalUncompressedSize: number }>,
  * }} RowGroupInfo
  */
 
@@ -204,7 +205,11 @@ async function loadIndexPlan(indexUrl, fetchImpl, opts) {
  *
  * @param {string} url
  * @param {typeof fetch} fetchImpl
- * @param {{ initialFetchSize?: number, signal?: AbortSignal, index?: string|null, indexColumns?: string[] }} [opts]
+ * `opts.coalesce` is the range-read coalescing policy for this handle's
+ * reads (coalesce.js; `false` disables it, the default is
+ * `COALESCE_DEFAULTS`).
+ *
+ * @param {{ initialFetchSize?: number, signal?: AbortSignal, index?: string|null, indexColumns?: string[], coalesce?: object|false }} [opts]
  */
 export async function openParquetFile(url, fetchImpl, opts = {}) {
   if (opts.cache) return openCachedParquetFile(url, fetchImpl, opts);
@@ -269,7 +274,7 @@ export async function openParquetFile(url, fetchImpl, opts = {}) {
   // `signal` is carried on the handle so `readRows` -- which takes no
   // `fetch`/`signal` of its own, because the AsyncBuffer on `file` already
   // has both bound in -- can still tell a cancelled read from a failed one.
-  return { url, file, metadata, rowGroups, byteLength: file.byteLength, signal: opts.signal, fromIndex: false, coverage: null, indexUrl: null, indexNote };
+  return { url, file, metadata, rowGroups, byteLength: file.byteLength, signal: opts.signal, coalesce: resolveCoalescePolicy(opts.coalesce), fromIndex: false, coverage: null, indexUrl: null, indexNote };
 }
 
 /**
@@ -304,6 +309,7 @@ function indexedHandle(hyparquet, url, plan, timed, opts, cache) {
       rowGroups: plan.rowGroups,
       byteLength: plan.byteLength,
       signal: opts.signal,
+      coalesce: resolveCoalescePolicy(opts.coalesce),
       fromIndex: true,
       coverage: plan.coverage,
       indexUrl: plan.indexUrl,
@@ -415,6 +421,7 @@ async function openCachedParquetFile(url, fetchImpl, opts) {
     rowGroups: footer.rowGroups,
     byteLength: footer.byteLength,
     signal: opts.signal,
+    coalesce: resolveCoalescePolicy(opts.coalesce),
     fromCache: !loadedHere,
     fromIndex: false,
     coverage: null,
@@ -589,7 +596,16 @@ function decodeRowGroups(metadata) {
       const split = Array.isArray(splitRaw)
         ? splitRaw.filter((b) => Array.isArray(b) && b.length === 4 && b.every((v) => typeof v === 'number' && Number.isFinite(v)))
         : [];
+      // The chunk's byte range, as hyparquet's planner computes it
+      // (`dictionary_page_offset || data_page_offset`, plus the compressed
+      // size). Kept so a read's real request count can be planned -- and
+      // predicted by an estimate -- without re-reading the footer; see
+      // coalesce.js `plannedRanges`.
+      const chunkOffset = Number(meta.dictionary_page_offset || meta.data_page_offset || 0);
+      const compressed = Number(meta.total_compressed_size ?? 0);
       columns.set(path, {
+        startByte: chunkOffset,
+        endByte: chunkOffset + compressed,
         statistics: meta.statistics,
         geoStats: geo && [geo.xmin, geo.ymin, geo.xmax, geo.ymax].every((v) => typeof v === 'number' && Number.isFinite(v))
           ? { xmin: geo.xmin, ymin: geo.ymin, xmax: geo.xmax, ymax: geo.ymax, ...(split.length ? { split } : {}) }
@@ -619,14 +635,25 @@ export function rowGroupBytesForColumns(rg, columnNames) {
  * [rowStart, rowEnd) range), optionally projected to `columns`. The AsyncBuffer
  * on `handle.file` already carries its own fetch/signal (bound at
  * `openParquetFile` time), so no `fetch` argument is needed here.
- * @param {{ file: any, metadata: any, signal?: AbortSignal }} handle
+ * The buffer is wrapped, per call, by `coalescingBuffer` (coalesce.js): the
+ * column-chunk ranges hyparquet plans for THIS read -- it issues them all in
+ * one tick -- are merged where they sit close enough together, so a
+ * projection scattered across a row group costs fewer requests. Per call,
+ * deliberately: merging across concurrent row-group reads would make two row
+ * groups arrive in one response, which is exactly what
+ * `deliveryOrder: 'completion'` exists to avoid, and would untie
+ * `coalesce.js`'s `plannedRequestCount` from what a read really does. The
+ * wrapper is above the AsyncBuffer, so `sizeCheckedFetch`, `cache:
+ * 'no-store'` and the abort signal all still see every response.
+ *
+ * @param {{ file: any, metadata: any, signal?: AbortSignal, coalesce?: object|null }} handle
  * @param {{ rowStart: number, rowEnd: number, columns?: string[] }} range
  */
 export async function readRows(handle, range) {
   const { hyparquet, compressors } = await loadHyparquet();
   try {
     return await hyparquet.parquetReadObjects({
-      file: handle.file,
+      file: coalescingBuffer(handle.file, handle.coalesce ?? null),
       metadata: handle.metadata,
       rowStart: range.rowStart,
       rowEnd: range.rowEnd,
