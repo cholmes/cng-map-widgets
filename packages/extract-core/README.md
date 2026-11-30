@@ -266,7 +266,7 @@ statistics. **It never reads a data page.**
 | `prune` | `PruneStage[]` | `{ stage, before, after, basis }` per stage, in order. This is the narration a UI should show. |
 | `columns` | `string[]` | The output projection. |
 | `warnings` | `EstimateWarning[]` | |
-| `metadataSource` | `'footer' \| 'index' \| 'mixed'` | Whether the plan was built from the files' own footers or from published `cng-pqidx/1.0` indexes (below). Additive; ignoring it is correct. |
+| `metadataSource` | `'footer' \| 'index' \| 'mixed'` | Whether the plan was built from the files' own footers or from published `cng-pqidx/1.0` indexes (below). Additive; ignoring it is correct. **Absent** on a raw-passthrough estimate (`output.format: 'parquet-raw'`): that path opens neither a footer nor an index, so there is no "which kind" to report. |
 | `ceiling` | `{ exceeded, limits, breaches }` | |
 | `elapsedMs` | `number` | |
 

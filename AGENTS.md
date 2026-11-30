@@ -623,6 +623,13 @@ est.warnings;    // see below
 est.metadataSource;  // 'footer' | 'index' | 'mixed' -- see recipe 7's note on published indexes
 ```
 
+**Exception: `est.metadataSource` is absent on a raw-passthrough estimate**
+(`output.format: 'parquet-raw'`, recipe 3e). That path never opens a
+part's footer OR a published index at all -- its plan comes from part
+metadata (a declared `bbox`/`interval`/`rowCount`, or a probed size), so
+there is no "which kind of metadata" to report. Read it as absent, not as
+`'footer'` by default.
+
 Warning codes and what they mean for you: `no-covering` (no bbox column →
 full scan), `single-row-group` (a file that cannot be pruned at all),
 `no-statistics`, `degraded-to-bbox` (the `Area` has no usable
