@@ -789,8 +789,16 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   // A published index that was found and not used (design doc §9.4). Both
   // are informational -- a UI should not show them to an end user -- and
   // both are FLAT, like every other warning code, so a consumer can switch
-  // on `w.code` without special-casing them. One per index, deduplicated:
-  // a plan over twelve parts should not report the same thing twelve times.
+  // on `w.code` without special-casing them.
+  //
+  // Deduplicated PER INDEX (keyed on `code` + the index's own URL), not
+  // collapsed across the whole plan: a dataset of twelve parts, each with
+  // its OWN index, still raises twelve distinct warnings here, one per
+  // part's index URL -- which is useful, since each names a different
+  // file a UI (or a publisher fixing their catalog) would want to find.
+  // What this guards against is the SAME index URL raising the SAME code
+  // more than once within one plan (e.g. two parts that happen to share
+  // one index document), not "many parts, so summarize".
   const notesSeen = new Set();
   for (const note of plan.indexNotes ?? []) {
     // Deduplicated per URL -- `note.indexUrl` for an index note, `note.url`

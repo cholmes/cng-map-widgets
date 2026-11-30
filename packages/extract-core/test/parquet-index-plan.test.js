@@ -142,6 +142,17 @@ test('index-unusable: an index that 404s reads the footer and says why', async (
   assert.equal(est.metadataSource, 'footer');
 });
 
+// Reviewer finding 14: the dedupe key is `code + indexUrl`, so it collapses
+// a REPEATED note from the SAME index URL, never two DIFFERENT parts' own
+// (different) indexes into one warning. Both years' indexes 404 here, each
+// with its own URL -- the estimate must say so twice, not summarize it as one.
+test('index-unusable is reported ONCE PER INDEX, not collapsed across a plan\'s several parts', async () => {
+  const h = await host({ indexStatus: 404 });
+  const est = await estimate(h.dataset(), null, FILTER, { fetch: h.fetch });
+  const unusable = est.warnings.filter((w) => w.code === 'index-unusable');
+  assert.deepEqual(unusable.map((w) => w.indexUrl).sort(), [IDX(2024), IDX(2025)].sort(), 'one warning per part\'s own index URL');
+});
+
 test("metadataSource is 'mixed' when some parts have an index and some do not", async () => {
   const h = await host();
   const dataset = h.dataset();
