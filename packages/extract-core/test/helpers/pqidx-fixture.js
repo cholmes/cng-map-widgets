@@ -34,7 +34,7 @@ export async function footerOf(bytes) {
 /**
  * A `cng-pqidx/1.0` document for `bytes`, generated from its own footer.
  * @param {Uint8Array} bytes
- * @param {{ columns?: string[], stats?: string[], href?: string, lastModified?: string, byteLength?: number }} [options]
+ * @param {{ columns?: string[], stats?: string[], href?: string, lastModified?: string, byteLength?: number, uncompressed?: boolean }} [options]
  */
 export async function indexDocFor(bytes, options = {}) {
   const metadata = await footerOf(bytes);
@@ -46,6 +46,7 @@ export async function indexDocFor(bytes, options = {}) {
     },
     ...(options.columns ? { columns: options.columns } : {}),
     ...(options.stats ? { stats: options.stats } : {}),
+    ...(options.uncompressed !== undefined ? { uncompressed: options.uncompressed } : {}),
     generator: 'pqidx-fixture',
   });
   // Through real JSON: what would actually travel over HTTP.

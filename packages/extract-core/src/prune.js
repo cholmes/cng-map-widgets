@@ -602,20 +602,30 @@ export function avgColumnBytesPerRow(rowGroups, columnName) {
   let bytes = 0;
   let rows = 0;
   let seen = false;
+  // Whether ANY chunk of this column, in any row group, actually declared
+  // an uncompressed size. A published index built without one (finding 3:
+  // `--no-uncompressed`, or statistics a publisher chose to omit) carries
+  // `totalUncompressedSize: null` for every chunk, and reading that as `0`
+  // used to silently model the column as zero bytes -- a real, different,
+  // wrong answer, not "unknown". `null` here propagates that same honesty.
+  let sawUncompressed = false;
   for (const rg of rowGroups) {
     let rgBytes = 0;
     let found = false;
     for (const [path, col] of rg.columns ?? []) {
       if (path.split('.')[0] !== columnName) continue;
       found = true;
-      rgBytes += col.totalUncompressedSize || 0;
+      if (col.totalUncompressedSize !== null) {
+        sawUncompressed = true;
+        rgBytes += col.totalUncompressedSize || 0;
+      }
     }
     if (!found) continue;
     seen = true;
     bytes += rgBytes;
     rows += rg.numRows;
   }
-  if (!seen || rows === 0) return null;
+  if (!seen || rows === 0 || !sawUncompressed) return null;
   return bytes / rows;
 }
 

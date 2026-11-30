@@ -144,9 +144,26 @@ test('metadataFromIndex revives BigInt fields (pitfall 5) for row counts, offset
   for (const col of rg0.columns) {
     assert.equal(typeof col.meta_data.num_values, 'bigint');
     assert.equal(typeof col.meta_data.total_compressed_size, 'bigint');
-    assert.equal(typeof col.meta_data.total_uncompressed_size, 'bigint');
     assert.equal(typeof col.meta_data.data_page_offset, 'bigint');
   }
+});
+
+// Reviewer finding 3: `validDoc()`'s `id` column carries no `uncompressed`
+// field at all -- an index whose publisher ran `--no-uncompressed`, or
+// never asked for it. A missing `uncompressed` must not become a LIE
+// (`total_uncompressed_size: 0n`, indistinguishable from "this column is
+// zero bytes uncompressed"); it must be absent from the rebuilt metadata,
+// exactly as it would be absent from hyparquet's own parse of a footer
+// that never recorded one -- there is no such footer in practice, but the
+// shape this rebuilds must still agree with "I don't know", which is
+// `undefined`, not `0n`.
+test('metadataFromIndex omits total_uncompressed_size (not 0n) when the index never carried one for that column', () => {
+  const metadata = metadataFromIndex(parseParquetIndex(validDoc()));
+  const idCol = metadata.row_groups[0].columns.find((c) => c.meta_data.path_in_schema.join('.') === 'id').meta_data;
+  const nCol = metadata.row_groups[0].columns.find((c) => c.meta_data.path_in_schema.join('.') === 'n').meta_data;
+  assert.equal(idCol.total_uncompressed_size, undefined, '"id" never had an uncompressed figure: omitted, not zeroed');
+  assert.equal(typeof nCol.total_uncompressed_size, 'bigint', '"n" declared one: still a real BigInt');
+  assert.equal(nCol.total_uncompressed_size, 80n);
 });
 
 test('metadataFromIndex: dict[g] === 1 sets dictionary_page_offset to the same start as data_page_offset; 0 (or absent) leaves it unset', () => {

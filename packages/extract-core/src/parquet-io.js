@@ -49,7 +49,7 @@ function cancellationOf(cause, signal, what) {
  *   rowStart: number,
  *   rowEnd: number,
  *   numRows: number,
- *   columns: Map<string, { startByte: number, endByte: number, statistics?: { min_value?: unknown, max_value?: unknown }, geoStats?: { xmin: number, ymin: number, xmax: number, ymax: number }, totalCompressedSize: number, totalUncompressedSize: number }>,
+ *   columns: Map<string, { startByte: number, endByte: number, statistics?: { min_value?: unknown, max_value?: unknown }, geoStats?: { xmin: number, ymin: number, xmax: number, ymax: number }, totalCompressedSize: number, totalUncompressedSize: number|null }>,
  * }} RowGroupInfo
  */
 
@@ -611,7 +611,10 @@ function decodeRowGroups(metadata) {
           ? { xmin: geo.xmin, ymin: geo.ymin, xmax: geo.xmax, ymax: geo.ymax, ...(split.length ? { split } : {}) }
           : undefined,
         totalCompressedSize: Number(meta.total_compressed_size ?? 0),
-        totalUncompressedSize: Number(meta.total_uncompressed_size ?? 0),
+        // `null`, not `0`, when the chunk declares none at all (a real
+        // footer always does; an index built without it, finding 3, does
+        // not) -- `avgColumnBytesPerRow` (prune.js) reads this distinction.
+        totalUncompressedSize: meta.total_uncompressed_size !== undefined ? Number(meta.total_uncompressed_size) : null,
       });
     }
     out.push({ index, rowStart, rowEnd: rowStart + numRows, numRows, columns });

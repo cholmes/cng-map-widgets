@@ -351,9 +351,15 @@ export function metadataFromIndex(index) {
         path_in_schema: col.path.split('.'),
         codec: col.codec,
         num_values: BigInt(numValues),
-        total_uncompressed_size: BigInt(uncompressed ?? 0),
         total_compressed_size: BigInt(length),
         data_page_offset: BigInt(offset),
+        // Omitted, not zeroed, when the index never carried one for this
+        // column (finding 3): `0n` is a real, different answer ("this
+        // chunk decodes to zero uncompressed bytes") from "unknown", and a
+        // reader that reads a MISSING figure as the former silently models
+        // an empty column. `avgColumnBytesPerRow` (prune.js) is what turns
+        // that correctly back into `null` rather than a wrong average.
+        ...(uncompressed !== undefined ? { total_uncompressed_size: BigInt(uncompressed) } : {}),
         ...(hasDict ? { dictionary_page_offset: BigInt(offset) } : {}),
       };
       const min = col.min !== undefined ? reviveStat(at(col.min, g)) : undefined;

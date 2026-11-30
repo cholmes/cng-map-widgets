@@ -875,9 +875,19 @@ fact, which is exactly what a verification script needs.
   either way (**measured: 35** for the query in §10, as 13 listing + 1
   metadata + 21 row groups). The index's win is bytes and latency, not
   request depth, and the estimate must not pretend otherwise.
-- `est.readBytes` stays `exact: true` when the index carries `uncompressed`,
-  and becomes `exact: false` when it does not. It has never included the
-  footer/index read itself, and should not start.
+- `est.readBytes` stays `exact: true` **either way** — it sums
+  `total_compressed_size`, which every index carries regardless of
+  `uncompressed`. It has never included the footer/index read itself, and
+  should not start. What `uncompressed`'s absence degrades is
+  `est.outputBytes`'s *model*: with no per-row uncompressed-geometry figure,
+  a format's `estimateBytes` falls back to its generic per-row constant,
+  the same fallback a geometry column with no chunks at all gets — not,
+  as an earlier implementation of this format did, a figure of zero.
+  (Implementation note, 2026-11-30: this was found reading `0` for a
+  missing `total_uncompressed_size` instead of omitting the field;
+  `avgColumnBytesPerRow` now returns `null` — "unknown" — when no chunk of
+  a column declared one, which is what makes the fallback apply instead of
+  a silently zeroed geometry term.)
 - `est.prune` stages are **identical**, by construction: the same
   `rowGroupBBoxFromStats()` runs over the same numbers.
   `row-group-bbox`'s `basis` stays `'native geometry statistics'` when the
@@ -1027,7 +1037,9 @@ node tools/make-parquet-index.mjs <parquet file or https URL>... [options]
   --geometry <col>       The column whose per-row-group bbox to carry.
                          Default: the one column that has GeospatialStatistics, else the
                          declared GeoParquet covering, else none (and a warning).
-  --no-uncompressed      Omit total_uncompressed_size (smaller; est.readBytes stops being exact).
+  --no-uncompressed      Omit total_uncompressed_size (smaller; est.readBytes stays exact
+                         either way -- est.outputBytes's MODEL degrades to a format's
+                         generic per-row constant instead of the real geometry figure).
   --out <path>           Default: <stem>.pqidx.json beside the input, or in $PWD for a URL.
   --indent               Pretty-print (for a worked example; never for publication).
   --check <path>         Validate an existing index instead of writing one. Exit 1 on failure.

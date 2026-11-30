@@ -706,8 +706,15 @@ What it costs you to know:
 - **An index may be served from another host than the file** — its offsets
   are absolute — which is what makes it testable before a publisher
   republishes anything.
-- **`est.readBytes` stays `exact: true`** when the index carries
-  `uncompressed`, and becomes `exact: false` when it does not.
+- **`est.readBytes` stays `exact: true` either way.** It is the summed
+  `total_compressed_size` (column-chunk byte ranges), which every index
+  carries regardless of `coverage.statistics` or the `uncompressed` field.
+  What an index built without `uncompressed` (`--no-uncompressed`) degrades
+  is `est.outputBytes`'s MODEL: with no per-row uncompressed-geometry figure
+  to go on, a format's `estimateBytes` falls back to its generic per-row
+  constant — the same fallback used when a dataset's geometry column has no
+  chunks at all — rather than (as a past bug here did) reading the missing
+  figure as zero and modelling an empty geometry.
 - **`est.requests` is unchanged**: one metadata request per part either way.
   The win is bytes and latency, not request depth.
 - **An index is bound to the file it describes** by the byte length and

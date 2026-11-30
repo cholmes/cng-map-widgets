@@ -17,7 +17,10 @@
 //                            Default: the one column with native
 //                            GeospatialStatistics, else none (with a warning).
 //     --no-uncompressed      Omit total_uncompressed_size (smaller; a client's
-//                            est.readBytes stops being exact).
+//                            est.readBytes stays exact either way -- what
+//                            degrades is est.outputBytes's model, which falls
+//                            back to a format's generic per-row constant
+//                            instead of the real per-row geometry figure).
 //     --out <path>           Default: <stem>.pqidx.json beside the input, or
 //                            in $PWD for a URL. Requires exactly one input.
 //     --indent               Pretty-print (for inspection; never for publication).
