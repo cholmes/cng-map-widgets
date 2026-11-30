@@ -177,7 +177,11 @@ test('gpkg declares the measured memoryFactor: 2.9 on both its lazy descriptor a
   // Both declaration sites (extract-core's ceiling.js's module doc:
   // "the registry reads whichever is used") must agree, so both are
   // checked here rather than just one. 2.9 is the post-task-9 value
-  // (down from 3.5) -- see test/memory-factor.verify.mjs.
+  // (down from 3.5) -- see test/memory-factor.verify.mjs. It is also
+  // what the UNPROBED lazy descriptor reports, which is the point: the
+  // OPFS path (GitHub issue #3 step 2) declares 0 instead, but only
+  // after `probeGpkgPath()` has found OPFS -- see
+  // test/gpkg-path-choice.test.js.
   assert.equal(memoryFactorOf(gpkgFormatDescriptor), 2.9);
   const SQL = await initializedSqlJs;
   assert.equal(memoryFactorOf(createGpkgFormat(SQL)), 2.9);

@@ -1,0 +1,136 @@
+// Test-only: a `Worker` stand-in that speaks the protocol documented in
+// src/opfs-worker-source.js, without OPFS, without sqlite-wasm and
+// without a browser. It is what lets `node --test` cover the half of the
+// OPFS path that is pure plumbing -- request/reply sequencing, one batch
+// in flight, chunk backpressure, the error and cleanup paths -- while
+// leaving only the genuinely browser-bound half (the real VFS, the real
+// chunked read of a real pool file) to
+// test/browser/opfs-writer.verify.mjs.
+//
+// It emulates `postMessage`'s *transfer* semantics faithfully, with
+// `structuredClone(msg, { transfer })`: a buffer this worker is handed is
+// really detached, so a host that transfers bytes it still needs fails
+// here rather than in a browser.
+
+const noop = () => {};
+
+export class FakeOpfsWorker {
+  /**
+   * @param {{
+   *   probeOk?: boolean, probeReason?: string|null,
+   *   failOn?: 'open'|'rows'|'finish'|null, failMessage?: string, failCode?: string|null,
+   *   via?: 'slice'|'export',
+   *   chunkCount?: number, chunkFill?: number,
+   *   swept?: string[],
+   *   dropFinishReply?: boolean,
+   * }} [opts]
+   */
+  constructor(opts = {}) {
+    this.opts = opts;
+    this.onmessage = noop;
+    this.onerror = noop;
+    this.onmessageerror = noop;
+    this.terminated = false;
+    /** Every message the host sent, in order. */
+    this.received = [];
+    /** Flat row values, as the worker would bind them. */
+    this.rows = [];
+    /** Resolves after each chunk's ack, so a test can assert ordering. */
+    this.chunkAcks = [];
+    this.openMessage = null;
+    this.cleanupCount = 0;
+    this.listeners = new Map();
+  }
+
+  addEventListener(type, fn) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+  }
+
+  removeEventListener(type, fn) {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((f) => f !== fn));
+  }
+
+  terminate() {
+    this.terminated = true;
+  }
+
+  #emit(msg, transfer = []) {
+    if (this.terminated) return;
+    const copy = structuredClone(msg, { transfer });
+    queueMicrotask(() => {
+      if (this.terminated) return;
+      this.onmessage?.({ data: copy });
+      for (const fn of this.listeners.get('message') ?? []) fn({ data: copy });
+    });
+  }
+
+  postMessage(msg, transfer = []) {
+    const copy = structuredClone(msg, { transfer });
+    this.received.push(copy);
+    queueMicrotask(() => this.#handle(copy));
+  }
+
+  #fail(forWhat, message) {
+    this.cleanupCount++;
+    this.#emit({ t: 'error', for: forWhat, seq: null, message, code: this.opts.failCode ?? null });
+  }
+
+  async #handle(m) {
+    const o = this.opts;
+    if (m.t === 'probe') {
+      this.#emit({ t: 'probe', ok: o.probeOk !== false, reason: o.probeReason ?? null });
+      return;
+    }
+    if (m.t === 'open') {
+      this.openMessage = m;
+      if (o.failOn === 'open') return this.#fail('open', o.failMessage ?? 'open failed');
+      this.#emit({ t: 'open', ok: true, swept: o.swept ?? [], sqliteVersion: '3.54.1' });
+      return;
+    }
+    if (m.t === 'rows') {
+      if (o.failOn === 'rows') return this.#fail('rows', o.failMessage ?? 'insert failed');
+      for (const v of m.values) this.rows.push(v);
+      this.#emit({ t: 'rows', seq: m.seq });
+      return;
+    }
+    if (m.t === 'finish') {
+      if (o.failOn === 'finish') return this.#fail('finish', o.failMessage ?? 'finish failed');
+      this.finishMessage = m;
+      const count = o.chunkCount ?? 2;
+      let total = 0;
+      for (let i = 0; i < count; i++) {
+        const bytes = new Uint8Array(16).fill((o.chunkFill ?? 1) + i);
+        total += bytes.byteLength;
+        // The real worker sends ONE chunk and waits for its ack before
+        // reading the next; this does the same, so a host that forgets to
+        // ack hangs here exactly as it would in a browser.
+        await new Promise((resolve) => {
+          this.pendingChunkAck = { seq: i + 1, resolve };
+          this.#emit({ t: 'chunk', seq: i + 1, bytes }, [bytes.buffer]);
+        });
+      }
+      if (o.dropFinishReply) return;
+      this.#emit({ t: 'finish', bytes: total, via: o.via ?? 'slice' });
+      return;
+    }
+    if (m.t === 'chunk-ack') {
+      this.chunkAcks.push(m.seq);
+      const pending = this.pendingChunkAck;
+      this.pendingChunkAck = null;
+      pending?.resolve();
+      return;
+    }
+    if (m.t === 'abort') {
+      this.cleanupCount++;
+      this.#emit({ t: 'abort', ok: true });
+      return;
+    }
+  }
+}
+
+/** A `spawnWorker` factory that hands the same instance back, so a test
+ *  can inspect it after the writer is done with it. */
+export function fakeWorkerFactory(opts) {
+  const worker = new FakeOpfsWorker(opts);
+  return { worker, spawnWorker: () => worker };
+}
