@@ -41,9 +41,13 @@ export const HYPARQUET_COLUMN_GAP = 1 << 13; // 8 KiB
 export const HYPARQUET_RUN_LIMIT = 1 << 21; // 2 MiB
 
 /**
- * The default policy. `gapBytes` is 64 KiB because that is where the measured
- * request count on the Sentinel-2 item table halves (84 -> 42) for about
- * +2.1 MB, and where it stops improving: 256 KiB and 4 MiB buy nothing more
+ * The policy a caller gets by asking for one (`coalesce: true`, or an object
+ * naming only what it wants to change). **It is not applied unless asked
+ * for** -- see `resolveCoalescePolicy` for the measurement behind that.
+ *
+ * `gapBytes` is 64 KiB because that is where the measured request count on
+ * the Sentinel-2 item table halves (84 -> 44) for about +2.1 MB, and where it
+ * stops improving: 256 KiB and 4 MiB buy nothing more
  * (spec-draft/parquet-sidecar.md §10). The waste bounds are what keep that
  * "+2.1 MB" from becoming "+2 GB" on a file laid out differently.
  */
@@ -61,15 +65,31 @@ export const COALESCE_DEFAULTS = Object.freeze({
 /**
  * Normalize an option into a policy, or `null` for "do not coalesce".
  *
- * `false`, `null` or `{ gapBytes: 0 }` all mean off -- i.e. exactly the
- * behaviour before this module existed, which is what a host on a
- * low-latency link (or one that pays per byte) should pass.
+ * `undefined` (nothing asked for), `false`, `null` and `{ gapBytes: 0 }` all
+ * mean off. `true`, or an object, means the defaults with that object's
+ * overrides.
  *
- * @param {CoalescePolicy|Partial<CoalescePolicy>|false|null|undefined} option
+ * **Off is the default, on measurement, not timidity.** Live against
+ * data.source.coop (2026-11-30, Nairobi/June-2025 Sentinel-2 search, paired
+ * runs interleaved so the hour cannot bias one side) the default policy does
+ * exactly what it was designed to do -- 87 range requests become 47 on the
+ * footer path, 84 become 44 on the index path -- and that buys **no
+ * wall-clock time at the engine's default 12 concurrent reads**: the index
+ * path was 5.7-6.6 s without and 6.2-7.4 s with it, slower in 5 paired runs
+ * out of 5, because +26% bytes (8.30 -> 10.43 MB) costs more at that
+ * parallelism than the 40 requests save. At 4 concurrent reads the same
+ * query is marginally faster with it (7.7-8.5 s against 7.7-9.8 s). So the
+ * knob belongs to whoever knows their own connection and concurrency -- a
+ * browser capped at 6 connections per host, a mobile link, a host charged
+ * per request -- and the package does not presume. The full table is in
+ * spec-draft/parquet-sidecar.md §18.
+ *
+ * @param {CoalescePolicy|Partial<CoalescePolicy>|boolean|null|undefined} option
  * @returns {CoalescePolicy|null}
  */
 export function resolveCoalescePolicy(option) {
-  if (option === false || option === null) return null;
+  if (option === false || option === null || option === undefined) return null;
+  if (option === true) return { ...COALESCE_DEFAULTS };
   const merged = { ...COALESCE_DEFAULTS, ...(option ?? {}) };
   const num = (v, fallback) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback);
   const policy = {

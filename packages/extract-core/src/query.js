@@ -24,8 +24,8 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  * @property {{ total: number, selected: number }} rowGroups
  * @property {{ stage: string, before: number, after: number, basis: string }[]} prune  What narrowed the read, in order.
  * @property {number} requests   The range requests this query will issue: one per RUN of nearby column
- *   chunks in each row group it reads -- hyparquet's own plan with this query's coalescing policy applied
- *   (coalesce.js) -- plus planning requests not already paid for through a plan cache. Reading a part's
+ *   chunks in each row group it reads -- hyparquet's own plan, with this query's coalescing policy applied
+ *   when it has one (coalesce.js) -- plus planning requests not already paid for through a plan cache. Reading a part's
  *   footer still counts as the one request the model has always called it, though it is three.
  * @property {'footer'|'index'|'mixed'} metadataSource  Whether this plan was built from the files' own
  *   footers, from published `cng-pqidx/1.0` indexes, or from some of each.
@@ -85,9 +85,10 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  *   enumeration, to list its parts. `deliveryOrder` ('file', the default): `'completion'` hands each row
  *   group's batch to `onRows`/`onProgress` as soon as it is read rather than holding it for file order --
  *   see `engine-hyparquet.js`'s module doc comment for what that trades away.
- *   `coalesce`: the range-read coalescing policy for every row-group read (coalesce.js's
- *   `COALESCE_DEFAULTS` by default; `false` issues one request per run of adjacent column chunks,
- *   as before it existed).
+ *   `coalesce`: merge the column-chunk ranges of each row-group read that sit close enough together,
+ *   trading bytes for requests (coalesce.js). OFF unless asked for -- `true` for `COALESCE_DEFAULTS`,
+ *   an object to override part of them -- because the measured request win does not pay for its bytes
+ *   at `maxConcurrentRequests: 12`; see `resolveCoalescePolicy`.
  * @returns {Promise<{ rows: object[], truncated: boolean, plan: QueryPlan }>}
  */
 export async function queryRows(dataset, area, filter, options = {}) {

@@ -80,7 +80,10 @@ test('a run accumulates waste: three small gaps can exhaust the budget the first
 test('a disabled policy is null, and coalesceRanges/coalescingBuffer are then no-ops', () => {
   assert.equal(resolveCoalescePolicy(false), null);
   assert.equal(resolveCoalescePolicy({ gapBytes: 0 }), null);
-  assert.equal(resolveCoalescePolicy(undefined)?.gapBytes, COALESCE_DEFAULTS.gapBytes);
+  // Nothing asked for is OFF: the measured request win does not pay for its
+  // bytes at the engine's default concurrency (resolveCoalescePolicy's note).
+  assert.equal(resolveCoalescePolicy(undefined), null);
+  assert.equal(resolveCoalescePolicy(true)?.gapBytes, COALESCE_DEFAULTS.gapBytes);
   const file = { byteLength: 10, slice: () => new ArrayBuffer(0) };
   assert.equal(coalescingBuffer(file, null), file);
 });
@@ -236,7 +239,7 @@ test('a projection whose chunks sit a small gap apart reads fewer ranges, and th
 test('a projection whose chunks sit a large gap apart is not merged -- bounded waste', async () => {
   const bytes = buildPaddedParquet({ gap: 400_000 });
   const plain = await readAll(bytes, { coalesce: false });
-  const merged = await readAll(bytes, {}); // the default policy
+  const merged = await readAll(bytes, { coalesce: true }); // the default policy, asked for
   assert.deepEqual(merged.rows, plain.rows);
   assert.equal(merged.rowRequests, plain.rowRequests);
   const bytesOf = (log) => log.reduce((n, e) => n + (e.end - e.start), 0);
@@ -257,7 +260,7 @@ test('plannedRequestCount predicts the range count a row-group read really issue
 // --- 4. the estimate tells the truth about the count ---------------------
 
 test('est.requests is the range count a query really issues, with and without coalescing', async () => {
-  for (const coalesce of [undefined, false]) {
+  for (const coalesce of [true, false]) {
     const host = scenesHost(buildScenes());
     const est = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch, coalesce });
     host.reset();
@@ -277,7 +280,7 @@ test('est.requests is the range count a query really issues, with and without co
 
 test('est.coalesce discloses the policy, the bytes it wastes and what it saves', async () => {
   const host = scenesHost(buildScenes());
-  const est = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch });
+  const est = await estimate(scenesDataset(), null, ALL_ROWS, { fetch: host.fetch, coalesce: true });
   assert.equal(est.coalesce.gapBytes, COALESCE_DEFAULTS.gapBytes);
   assert.ok(est.coalesce.requestsWithout >= est.requests);
   assert.ok(est.coalesce.wasteBytes >= 0);

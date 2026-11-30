@@ -206,8 +206,8 @@ async function loadIndexPlan(indexUrl, fetchImpl, opts) {
  * @param {string} url
  * @param {typeof fetch} fetchImpl
  * `opts.coalesce` is the range-read coalescing policy for this handle's
- * reads (coalesce.js; `false` disables it, the default is
- * `COALESCE_DEFAULTS`).
+ * reads (coalesce.js). It is OFF unless asked for: `true` for
+ * `COALESCE_DEFAULTS`, an object to override part of them.
  *
  * @param {{ initialFetchSize?: number, signal?: AbortSignal, index?: string|null, indexColumns?: string[], coalesce?: object|false }} [opts]
  */
