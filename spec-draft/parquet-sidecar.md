@@ -1688,6 +1688,76 @@ every request is slower and noisier, the search times overlap and only the
 bytes and the warm are clearly better. §10's refusal to quote a wall-clock
 saving was the right instinct.
 
+### Review fixes (2026-11-30)
+
+An independent code review of this feature found 14 reproducible findings,
+all fixed test-first, one commit per finding, on `imagery-first-load`.
+What changed, briefly (see each commit for the full account):
+
+1. **Partition enumeration.** `partsFromStacItem` now dedupes two asset keys
+   that resolve to the identical part URL, so that file is never read
+   twice.
+2. **Skipped data assets are disclosed.** A `data`-role, plainly-parquet
+   asset passed over because another asset already qualified as the slice
+   (FIRMS' `aggregate-r5`/`aggregate-r8` beside `data`) now raises a new,
+   informational `data-asset-skipped` estimate warning instead of vanishing
+   silently; `partFromMirrorRow` shares the same selection logic instead of
+   hardcoding the key `'data'`. An explicit asset binding (§15 D9) is
+   recorded as a still-open decision, not implemented.
+3. **A missing `uncompressed` is "unknown", not zero.** `metadataFromIndex`
+   omits `total_uncompressed_size` rather than defaulting it to `0n`, and
+   `avgColumnBytesPerRow` returns `null` when no chunk declared one —
+   `est.outputBytes`'s model now degrades to the same generic fallback a
+   dataset with no geometry statistics at all gets, instead of silently
+   modelling an empty geometry column. `est.readBytes` was never affected.
+4. **A stale index retries without a plan cache.** `queryRows`'s one
+   re-plan now explicitly skips the index (an internal `noIndex` plan
+   option) when the first failure was `isIndexStale`, so a cache-less
+   caller recovers instead of rebuilding the identical wrong plan.
+5. **`file.href` is checked against the part being read.** An index whose
+   declared (absolute) `file.href` names a different file than the part it
+   was fetched for is refused (`index-unusable`, `reason: 'invalid'`)
+   before any row is read, instead of being trusted. A relative `href` is
+   left unchecked, per §6.2.
+6. **`make-parquet-index.mjs --check` now verifies statistics**, not just
+   byte ranges: every leaf's `min`/`max`/`null_count` (Date-vs-ISO-string
+   compared by epoch ms) and `geometry.bbox` against the real footer's
+   `GeospatialStatistics`, per row group.
+7. **`columns[]` order is enforced.** §6.4/§6.6 always required
+   schema-leaf order; `parseParquetIndex` now rejects a document that
+   violates it (which also catches a stray entry outside any covered
+   subtree).
+8. **The "index never changes an answer" claim is narrowed.** Rows are
+   always identical; `prune`/`rows`/`rowGroups`/`readBytes` are identical
+   only when the index carries the same statistics as the footer for the
+   columns a filter uses — reworded everywhere this was stated as
+   unconditional (spec hard rule 4, AGENTS.md, both package READMEs), and
+   `ImagerySearch.search()`'s JSDoc corrected from "file order" to the
+   `deliveryOrder: 'completion'` it has actually used.
+9. **Any `cng-pqidx/1.x` minor is accepted**, not just `1.0`, per §6.8 rule
+   1; only a major bump refuses.
+10. **A `bbox_split` box outside its row group's enclosing `bbox` is
+    dropped** (the whole split entry, falling back to the enclosing box) —
+    documented as a hard requirement in §6.7.
+11. **Comment-only:** `describeDataset({ columns })`'s index path needs a
+    declared `table.columns`, which no single-file `@cngeo/stac` imagery
+    profile dataset has; the comments implying otherwise are corrected.
+12. **Every offset/length/count is validated** as a non-negative safe
+    integer, documented in §6.6 — `metadataFromIndex` hands each straight
+    to `BigInt(...)`, which would otherwise accept a negative or
+    out-of-range value silently.
+13. **`est.metadataSource` is documented as absent**, not implemented, on a
+    raw-passthrough estimate: that path opens neither a footer nor an
+    index.
+14. **Comment-only:** the `indexNotes` dedupe key (`code` + the index's own
+    URL) already reported one warning per index, not one per plan; the
+    comment implying a plan-wide collapse is corrected, with a regression
+    test locking the per-index behaviour in.
+
+`download()` was checked for the same no-cache stale-index hole finding 4
+describes and does not have it: it has no analogous retry at all for a
+file-changed/index-stale read failure (documented, unchanged behaviour),
+so there was nothing to fix the same way.
 
 ---
 
