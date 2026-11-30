@@ -14,6 +14,8 @@
 // risk. This is recorded here, once, as the single source of truth other
 // packages must match -- the "declared once in the repo root" rule from
 // §4.2, scoped to this package until a real release train exists.
+import { CngError } from '@cngeo/spec';
+
 export const CDN = {
   hyparquet: 'https://cdn.jsdelivr.net/npm/hyparquet@1.33.0/src/index.js',
   // hyparquet-compressors' src/index.js has bare imports (fzstd, hysnappy)
@@ -60,15 +62,33 @@ let hyparquetPromise = null;
  * Lazily resolve hyparquet + its compressors map: the host-injected modules
  * when a host supplied them, otherwise the pinned CDN URLs (design doc
  * §4.2: a dynamic `import()` of an absolute URL, never a bare specifier).
+ *
+ * A FAILED load is not remembered. It used to be: the rejected promise stayed
+ * in `hyparquetPromise`, so one CDN hiccup at the moment of the first
+ * `Geocoder.load()` made every later load fail the same way until the page was
+ * reloaded. The rejection is also a `CngError` with the retryable `NETWORK`
+ * code now, not whatever a dynamic `import()` happens to throw.
+ *
+ * @param {{ importer?: (url: string) => Promise<any> }} [options] `importer` is a test seam
+ *   for the CDN path, which plain Node ESM cannot exercise.
  * @returns {Promise<{ hyparquet: any, compressors: any }>}
  */
-export async function loadHyparquet() {
+export async function loadHyparquet(options = {}) {
   if (injected) return injected;
   if (!hyparquetPromise) {
-    hyparquetPromise = Promise.all([
-      import(/* @vite-ignore */ CDN.hyparquet),
-      import(/* @vite-ignore */ CDN.hyparquetCompressors),
-    ]).then(([hyparquet, compressorsMod]) => ({ hyparquet, compressors: compressorsMod.compressors }));
+    const importer = options.importer ?? ((url) => import(/* @vite-ignore */ url));
+    const attempt = Promise.all([importer(CDN.hyparquet), importer(CDN.hyparquetCompressors)]).then(
+      ([hyparquet, compressorsMod]) => ({ hyparquet, compressors: compressorsMod.compressors }),
+      (cause) => {
+        throw cause instanceof CngError
+          ? cause
+          : new CngError(`Couldn't load the parquet reader from ${CDN.hyparquet}.`, 'NETWORK', { cause, context: { urls: [CDN.hyparquet, CDN.hyparquetCompressors] } });
+      },
+    );
+    hyparquetPromise = attempt;
+    attempt.catch(() => {
+      if (hyparquetPromise === attempt) hyparquetPromise = null;
+    });
   }
   return hyparquetPromise;
 }
