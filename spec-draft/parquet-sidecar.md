@@ -50,6 +50,7 @@ Prose context: [AGENTS.md](../AGENTS.md) recipes 3c and 7, pitfalls 1, 8, 9,
 15. [Open decisions](#15-open-decisions)
 16. [Implementation plan](#16-implementation-plan)
 17. [Implementation notes](#17-implementation-notes)
+18. [Adaptive coalescing: what it does, and why it is off by default](#18-adaptive-coalescing-what-it-does-and-why-it-is-off-by-default)
 
 ---
 
@@ -985,6 +986,12 @@ of the twelve chunks are contiguous (`thumbnail_url` → `datetime`, offsets
 | 256 KiB … 4 MiB | 42 | 10.03 MB |
 | whole group | 21 | 152.58 MB |
 
+*(Implemented and measured live in §18. The computed table is right to
+within two requests — 44, not 42, because the waste bounds the
+implementation adds decline one merge per row group — and the predicted
++2.1 MB is exact. What the table cannot say, and §18 measures, is that
+those 40 saved requests buy no time at 12 concurrent reads.)*
+
 **64 KiB halves the request count for +2.1 MB.** That is a good trade on a
 high-latency link and a bad one on a fast one, which is exactly why it should
 be a knob and not a default. hyparquet's own `prefetchAsyncBuffer` is not
@@ -1322,6 +1329,10 @@ work?**
 independent of the format, it halves request count for +27% bytes, and whether
 that is a win depends entirely on the connection. Bundling it would make the
 index's own effect unmeasurable.
+*Decided, and the instinct was right twice over:* done separately
+(2026-11-30), and the measurement that separation made possible is what shows
+the halved request count buys no time at the engine's default concurrency.
+§18.
 
 **D8. `geometry.bbox_split` — specify now, or wait?**
 *Recommend:* specify now as OPTIONAL, implement the client side (it is three
@@ -1412,6 +1423,8 @@ its existing `naip` argument pattern), and the generated index under
 `parquet-io.js` behind `options.mergeGapBytes` (default 0 = today's
 behaviour), measured against §10's table before it gets a default.
 *Deliberately last, and droppable.*
+**Done, 2026-11-30, as `options.coalesce` — and it keeps the default-0
+behaviour, because the measurement did not support a default. §18.**
 
 **10. The documentation that is the API.** `AGENTS.md` (recipe 3c and 7 gain
 `indexUrl`; a new pitfall on coverage-vs-`file_columns`; the two warning
@@ -1599,3 +1612,86 @@ first row read). In Chromium, where the footer read overlaps page setup and
 every request is slower and noisier, the search times overlap and only the
 bytes and the warm are clearly better. §10's refusal to quote a wall-clock
 saving was the right instinct.
+
+
+---
+
+## 18. Adaptive coalescing: what it does, and why it is off by default
+
+Step 9, implemented 2026-11-30 as `@cngeo/extract-core`'s `options.coalesce`
+(`packages/extract-core/src/coalesce.js`). Four bounds, every one of them
+necessary to make the knob safe on a file this was not tuned against:
+
+| bound | default | what it stops |
+|---|---|---|
+| `gapBytes` | 64 KiB | bridging the 6.9 MB gap to `geometry` |
+| `maxWasteBytes` | 1 MiB | one run accumulating many legal gaps |
+| `wasteRatio` | 0.5 | merging at all on a sparse projection — the *adaptive* bound, and the one that leaves FIRMS alone with no per-file tuning |
+| `maxSpanBytes` | 8 MiB | peak memory drifting past "one row group per concurrent read" |
+
+The seam is a wrapper around the `AsyncBuffer`, applied **per `readRows`
+call**: hyparquet issues a plan's whole fetch list in one tick, so one batch
+is one row group's plan. Per call deliberately — merging across concurrent
+reads would land two row groups in one response, which is exactly what
+`deliveryOrder: 'completion'` exists to avoid, and would untie the estimate's
+predicted request count from what a read really does. Every response still
+passes through `sizeCheckedFetch` (so the `Content-Range` total, the 416 and
+the `Last-Modified` checks, and `index-stale`, all still see it), `cache:
+'no-store'`, and the same abort signal: those live below the wrapper.
+
+### Measured, live, 2026-11-30
+
+Nairobi box, June 2025, `limit: 200`, Node, no `warm()`, a fresh cache per
+run, every pair interleaved off-then-on inside one round so a slow hour at
+data.source.coop cannot bias one side. 18 scenes, 21 of 825 row groups, every
+run, both ways.
+
+| path | | parquet requests | parquet bytes | time to first scene | cold search |
+|---|---|---|---|---|---|
+| footer | off | 87 | 16.21 MB | 6.0–6.4 s | 7.9–8.5 s |
+| footer | **on** | **47** | 18.35 MB | 4.8–5.2 s | 6.5–6.8 s |
+| index | off | 84 | 8.30 MB | 2.6–4.5 s | 5.7–6.6 s |
+| index | **on** | **44** | 10.43 MB | 2.6–3.9 s | 6.2–7.4 s |
+
+(The footer rows are one fast window of 2 paired rounds; a second, slower
+window of 3 rounds ran 10.9–17.6 s off against 13.6–18.9 s on, ranges that
+overlap and settle nothing. The index rows are 5 paired rounds in one window
+— the cleanest comparison available, since no 7.9 MB footer read is in the
+way.)
+
+So the request count halves, reliably and exactly as §10 computed, for the
++2.1 MB §10 computed. **And it is not faster.** On the index path, where the
+requests are the only cost left, the run with coalescing was slower in 5
+paired rounds of 5 (median ≈ 6.8 s against 6.4 s): at
+`maxConcurrentRequests: 12` the +26% bytes cost more than the 40 requests
+saved. At 4 concurrent reads the same query, through `queryRows`, is
+marginally faster with it (7.7–8.5 s against 7.7–9.8 s), which is the
+expected shape — request count binds when little is in flight, throughput
+binds when much is.
+
+FIRMS detections (`portolan-mirrors/firms-catalog`, a one-week window, 2 of
+582 row groups) confirms the bounds do no harm on a file laid out
+differently: **10 parquet requests → 7, for +0.05 MB**, same 3 rows, times
+overlapping.
+
+### What that means for the default
+
+Off. `coalesce: undefined` is `coalesce: false`. The mechanism ships, with
+its measurement, for the cases where request count is what binds and this
+measurement does not reach: a browser limited to 6 connections per host, a
+metered or high-RTT link, a host charged per request, a deliberately low
+`maxConcurrentRequests`. Those want measuring on their own before anyone
+turns it on and calls it an improvement.
+
+### The honest-estimate half, which was NOT optional
+
+`est.requests` reported one request per selected row group. The reader issues
+one per run of nearby column chunks — **87, not 22**, on this very query. The
+same two-step plan (hyparquet's `columnGapLimit`/`runLimit`, then this
+policy) now computes it from the chunk offsets a footer or an index already
+carries, and a unit test over a counting fake host holds the prediction to
+what a real read issues, for both policies and both layouts. `readBytes` was
+left alone — it is the column-chunk bytes, exact, and `effectiveCeiling`
+gates on it; the bytes coalescing adds are disclosed beside it as
+`est.coalesce.wasteBytes`, with `requestsWithout` for a UI that wants to show
+the trade.

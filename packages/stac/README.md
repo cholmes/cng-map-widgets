@@ -185,8 +185,13 @@ footers are kept (a plan cache, 10 minutes by default; `options.maxAgeMs`, or
 pass your own `options.cache` to share one). A repeated search pays for row
 reads only. `onPlan(plan)` fires before any row with what will be read
 (`plan.files`, `plan.rowGroups`) and the pruning narration (`plan.prune`).
-`plan.requests` models one request per row group; the reader makes one per
-column chunk, so expect about four times as many on a wide table.
+`plan.requests` is the real range count: one per RUN of nearby column chunks
+in each row group read, which on a wide table is about four per row group
+(measured: 87 for 21 selected row groups of Sentinel-2's item table). Pass
+`coalesce: true` to `new ImagerySearch(...)` to merge those runs further --
+87 requests become 47 for +26% bytes, measured, which at the engine's 12
+concurrent reads was *not* faster; see `@cngeo/extract-core`'s README for
+when that trade pays.
 
 For a *partitioned* collection (hive, `stac-items` enumeration — Sentinel-2),
 resolving the dataset and listing its parts both start from the same

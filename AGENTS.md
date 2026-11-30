@@ -405,7 +405,10 @@ est.files;        // { total: 17, selected: 1 } <- one part per `data`-role ASSE
                   //    hold different scenes. The count therefore moves over time.
 est.rowGroups;    // { total: 825, selected: 27 } -- pruned by the geometry's
                   //    native GeospatialStatistics (see pitfall 10)
-est.requests;     // 28  <- was 838 before native statistics were read
+est.requests;     // 86  <- the REAL range count: about 4 per selected row group,
+                  //    because the projected column chunks are not adjacent. (It
+                  //    said 28 -- one per row group -- until the model was fixed;
+                  //    see pitfall 9. Before native statistics it was ~3,300.)
 est.columns;      // ['id', 'datetime', 'eo:cloud_cover', 'geometry']
 est.warnings;     // includes 'share-alike' (no longer 'no-covering')
 ```
@@ -606,7 +609,10 @@ Reading the estimate:
 ```js
 est.rows;        // { min, max, estimate, exact } -- exact:false means it is a MODEL
 est.readBytes;   // exact:true -- summed column-chunk sizes from the footers
-est.requests;    // request DEPTH is the latency on this path, not bytes
+est.requests;    // request DEPTH is the latency on this path, not bytes -- and it is
+                 //   now the REAL range count (pitfall 9), not one per row group
+est.coalesce;    // null unless you passed `coalesce`; then the policy plus
+                 //   { wasteBytes, requestsWithout } -- what the trade costs and saves
 est.prune;       // the narration: [{ stage, before, after, basis }, …]
 est.columns;     // the output projection
 est.warnings;    // see below
@@ -1216,11 +1222,38 @@ you write your own reader, pass it.
 parallel, and `onBatch` still delivers them in row-group order, so output
 order is unchanged. Request *depth* is still the latency on this path, so
 `est.requests` is still the number to show a user and to budget against.
-That number also got far smaller: the s2 footprints query planned **838
-requests** before native geometry statistics were read and plans **28**
-after (measured, live, 2026-11-17). Lower the option for a
-file with very large row groups: peak memory is one decoded row group per
-concurrent read.
+Lower the option for a file with very large row groups: peak memory is one
+decoded row group per concurrent read.
+
+**`est.requests` used to be one per selected row group, and that was about
+4x too low.** A projected read is several column chunks and they are not
+adjacent: hyparquet merges gaps up to 8 KiB, which leaves about four range
+requests per row group on the s2 item table (measured live: **87 requests**
+for 21 selected row groups, where the old model said 22). It now counts the
+runs, from the chunk offsets the footer or the published index already
+carries, and a unit test holds the number to what a real read issues.
+
+**You can trade bytes for requests, and by default nothing does.**
+`coalesce: true` (on `estimate`, `download`, `queryRows` and
+`new ImagerySearch`) merges a read's column-chunk ranges that sit within
+64 KiB of each other, inside four bounds — an absolute gap cap, an absolute
+waste cap, an adaptive waste *ratio* against the bytes the run wants, and a
+span cap that keeps peak memory near one row group per concurrent read. On
+that same s2 search it does what it says: **87 range requests become 47**
+(84 → 44 on the index path) for **+2.1 MB, +26% of the row bytes**, with
+the same 18 scenes. What it does *not* buy is time, at 12 concurrent reads:
+5 paired runs of 5 were **slower** with it (index path 5.7–6.6 s off,
+6.2–7.4 s on), because at that parallelism the extra bytes cost more than
+the saved requests. At 4 concurrent reads the same query is marginally
+faster with it. So it is off unless asked for; turn it on where the request
+count is what binds (a browser capped at 6 connections per host, a host
+charged per request, a low-concurrency read), and measure. `coalesce:
+false` and `{ gapBytes: 0 }` are the same as not asking.
+`est.coalesce.wasteBytes` is what it will read and throw away;
+`est.readBytes` deliberately does **not** move (it is the column-chunk
+bytes, exact, and the ceiling gates on it). FIRMS detections, measured the
+same way, goes from 10 requests to 7 for +0.05 MB — the bounds leave a
+wide-gap file alone.
 
 "Still delivers in row-group order" is the *default*, not the only mode.
 `queryRows`'s (and so `ImagerySearch.search()`'s) internal engine call can

@@ -135,7 +135,8 @@ handle.state;       // 'planning'  -- the handle exists before any await
 const result = await handle.result;
 result.rows;        // 769
 result.bytes;       // 938135
-result.requests;    // 1   -- one coalesced range read for the surviving row group
+result.requests;    // 1   -- the one range read the surviving row group needs
+                    //       (its three projected chunks are adjacent)
 result.readBytes;   // 204945
 result.truncated;   // false
 result.attribution[0].license;   // 'CC-BY-4.0'
@@ -260,7 +261,8 @@ statistics. **It never reads a data page.**
 | `outputBytes` | `Bounded` | A bytes-per-row model, **never exact**. Standalone `estimate()` uses a generic, format-agnostic one (it has no `OutputRequest`, so it cannot know the format — treat it as order-of-magnitude only); `download()` recomputes it from the real format's `estimateBytes`, including the geometry term below, and *that* is the number its ceiling checks. |
 | `files` | `{ total, selected }` | |
 | `rowGroups` | `{ total, selected } \| null` | |
-| `requests` | `number` | HTTP requests the download will issue. Surfaced because on this path request *depth* is the latency, not bytes. |
+| `requests` | `number` | Range requests the download will issue: one per RUN of nearby column chunks in each selected row group, plus planning requests not already cached (a part's footer counts as the one request the model has always called it, though it is three). Surfaced because on this path request *depth* is the latency, not bytes. Through 0.4.0 this was one per row group, which measured about **4x too low** on Sentinel-2's item table — the projected chunks are not adjacent. |
+| `coalesce` | `object \| null` | `null` unless `options.coalesce` asked for coalescing; then the policy in force plus `wasteBytes` (the bytes it will read and discard) and `requestsWithout` (what the same plan costs without it). Additive: `readBytes` keeps its exact, column-chunk meaning, and the ceiling still gates on that. |
 | `prune` | `PruneStage[]` | `{ stage, before, after, basis }` per stage, in order. This is the narration a UI should show. |
 | `columns` | `string[]` | The output projection. |
 | `warnings` | `EstimateWarning[]` | |
@@ -366,6 +368,7 @@ be cancelled during planning, which is exactly when a user changes their mind.
 | `fetch` | `globalThis.fetch` | |
 | `signal` | — | Aborts reads; see the cancel gotcha below. |
 | `maxConcurrentRequests` | `12` | Parallel row-group reads, with ordered delivery. Lower it for a file with very large row groups (up to this many decoded groups are live at once); `1` is the old sequential behaviour. |
+| `coalesce` | off | Merge the column-chunk ranges of each row-group read that sit close together, trading bytes for requests. `true` for the defaults (gap 64 KiB, waste ≤ 1 MiB **and** ≤ 50% of the bytes the run wants, merged span ≤ 8 MiB), or an object overriding any of those; `false`/`{ gapBytes: 0 }` is off. **Measured** live on the Sentinel-2 item table: 87 range requests → 47 for +2.1 MB (+26% of the row bytes), identical rows — and *no* faster at `maxConcurrentRequests: 12` (slower in 5 paired runs of 5), marginally faster at 4. Off by default for exactly that reason; turn it on where the request count binds, such as a browser capped at 6 connections per host, and measure. |
 | `readRetries` | `1` | How many times a row-group read that **fails** is made again before the run fails. A run is many range requests and one dropped connection used to fail all of it; a read is idempotent, so it is tried again — after a short wait (250 ms, then three times as long each time), because a host that just failed a request tends to fail the next one too. Never retried: a cancellation, or a file that changed since it was planned. `0` is the behaviour before 0.4.0. |
 
 `DownloadHandle`:
@@ -571,9 +574,10 @@ plan.rowGroups;     // { total: 825, selected: 27 }
 - `filter.limit` is honoured and `truncated` reports it. There is **no
   ceiling** here — there is no output file to size — so bound a query with
   `limit`, and read `plan.rowGroups.selected` before deciding it is worth
-  the wait. (`plan.requests` is the same model `estimate()` reports: one
-  request per row group. The reader issues one per column chunk, measured at
-  about four per row group on Sentinel-2's item table.)
+  the wait. (`plan.requests` is what `estimate()`
+  reports, and it is now the real range count -- one per run of nearby column
+  chunks, about four per row group on Sentinel-2's item table -- not one per
+  row group.)
 - Cancelling rejects with `CANCELLED`.
 - **With no area, a row with no geometry is returned like any other.** There
   is no spatial filter then, and an index of mixed things — a catalog index
