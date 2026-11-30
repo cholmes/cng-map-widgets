@@ -91,6 +91,23 @@ test('layersFromRender returns [] for no render, and throws LAYER_INVALID for on
   assert.throws(() => layersFromRender({ key: 'k', href: 'https://example.org/c.json', title: 'C', render: [{ kind: 'cog', id: 'c', url: 's3://bucket/a.tif' }] }), (e) => e.code === 'LAYER_INVALID');
 });
 
+// Review (S8): `renderFromLayers` stores an empty `source.layers` (an archive
+// whose layer names were never declared) as `layers: null` -- a compacter
+// index. `layersFromRender` must turn that back into `[]`, not omit the
+// field: the LayerSpec validator REQUIRES `source.layers` to be an array,
+// even an empty one, so omitting it used to throw LAYER_INVALID and (inside
+// CatalogIndex.resolve) discard every layer of the row, not just this one.
+test('a pmtiles-vector layer with no declared layer names round-trips through the render column', () => {
+  const col = { type: 'Collection', id: 'c', description: 'd', license: 'CC-BY-4.0', links: [], assets: { tiles: { href: 'https://e.org/t.pmtiles', type: 'application/vnd.pmtiles' } } };
+  const layers = layersFromCollection(col, { baseUrl: 'https://e.org/collection.json' });
+  assert.deepEqual(layers[0].source.layers, []);
+  const render = renderFromLayers(layers, { title: 'c' });
+  assert.equal(render[0].layers, null, 'stored compactly as null, not []');
+  const back = layersFromRender({ render, href: 'https://e.org/collection.json', id: 'c', title: 'c', license: 'CC-BY-4.0' });
+  assert.deepEqual(back[0].source, layers[0].source);
+  assert.deepEqual(validateLayerSpec(back[0]), back[0]);
+});
+
 // --- resolve (Review Focus 3 and 5) ----------------------------------------------------------------
 
 function hosts(opts) {

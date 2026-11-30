@@ -77,8 +77,13 @@ function write(columns, rows) {
 const bboxOf = (i) => ({ xmin: LONS[i], ymin: 0, xmax: LONS[i] + SIZE, ymax: SIZE });
 const pick = (indexes) => indexes ?? LONS.map((_, i) => i);
 
-/** NAIP-like: `datetime` (a timestamp), struct bbox, struct assets keyed `image`, an INT64 year. */
-export function naipItems(indexes) {
+/**
+ * NAIP-like: `datetime` (a timestamp), struct bbox, struct assets keyed
+ * `image`, an INT64 year. `relativeHref: true` publishes the asset's href
+ * relative to the item table's own file (as some catalogs do), to test that
+ * it resolves against it, not against nothing.
+ */
+export function naipItems(indexes, { relativeHref = false } = {}) {
   const rows = pick(indexes).map((i) => ({
     id: `naip-${i}`,
     datetime: day(DAYS[i]),
@@ -86,7 +91,7 @@ export function naipItems(indexes) {
     gsd: GSD[i],
     'naip:state': STATE[i],
     'naip:year': 2025n,
-    assets: { image: { href: `https://imagery.invalid/naip/${i}.tif`, type: COG_TYPE, roles: ['data'] } },
+    assets: { image: { href: relativeHref ? `./${i}.tif` : `https://imagery.invalid/naip/${i}.tif`, type: COG_TYPE, roles: ['data'] } },
     geometry: squareWkb(LONS[i], 0),
   }));
   return write([str('id'), ts('datetime'), bboxStruct(), dbl('gsd'), str('naip:state'), i64('naip:year'), group('assets', [asset('image')]), bytes('geometry')], rows);
@@ -137,15 +142,18 @@ export function s2ItemJson(i) {
 /**
  * Sentinel-2-like: `assets` is a JSON STRING (never read by a search), bbox is
  * a LIST `[w, s, e, n]`, `datetime` is an ISO string, and each row carries
- * `links` with its own item URL and a `thumbnail_url`.
+ * `links` with its own item URL and a `thumbnail_url`. `relative: true`
+ * publishes the `self` link and the thumbnail relative to the item table's
+ * base (there is no single item-table FILE here, so that is the collection's
+ * own URL), to test that they resolve against it, not against nothing.
  */
-export function s2Items(indexes) {
+export function s2Items(indexes, { relative = false } = {}) {
   const rows = pick(indexes).map((i) => ({
-    thumbnail_url: `https://imagery.invalid/s2/${i}/thumb.jpg`,
+    thumbnail_url: relative ? `./${i}/thumb.jpg` : `https://imagery.invalid/s2/${i}/thumb.jpg`,
     id: `s2-${i}`,
     bbox: [LONS[i], 0, LONS[i] + SIZE, SIZE],
     links: [
-      { rel: 'self', href: S2_ITEM_URL(i) },
+      { rel: 'self', href: relative ? `./items/s2-${i}.json` : S2_ITEM_URL(i) },
       { rel: 'collection', href: 'https://items.invalid/s2/collection.json' },
     ],
     datetime: iso(DAYS[i]),

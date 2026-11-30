@@ -7,7 +7,7 @@ import { buildArea, validateLayerSpec } from '@cngeo/spec';
 import { readFileSync } from 'node:fs';
 import { ImagerySearch, sortScenes } from '../src/imagery-search.js';
 import { imageryProfile } from '../src/imagery-profile.js';
-import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL } from './helpers/fake-items.js';
+import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, s2Items, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL } from './helpers/fake-items.js';
 
 const ids = (scenes) => scenes.map((s) => s.id);
 const byId = (scenes, id) => scenes.find((s) => s.id === id);
@@ -71,6 +71,26 @@ test('Sentinel-2-like: a list bbox, a thumbnail column, its own item link -- and
   assert.equal(scenes.length, 8);
 });
 
+// Review (S6): a relative href in the row -- a struct asset, a `self` link,
+// a thumbnail column -- is relative to the item TABLE's own address (the
+// single file it is read from, when there is one), not to nothing. Only the
+// STAC-item path (`resolveAssets` fetching `scene.self`) resolved against a
+// base; the row-level path did not.
+test('a relative struct-asset href resolves against the item table\'s own file', async () => {
+  const host = itemsHost({ [NAIP_URL]: naipItems([0], { relativeHref: true }) });
+  const { scenes } = await new ImagerySearch(naipProfile(), { fetch: host.fetch }).search();
+  assert.equal(scenes[0].assets.image.href, 'https://data.invalid/naip/0.tif');
+});
+
+test('a relative `self` link and a relative thumbnail resolve against the collection URL, when the item table has no single file', async () => {
+  const url0 = 'https://data.invalid/s2/a.parquet';
+  const host = itemsHost({ [url0]: s2Items([0], { relative: true }) });
+  const profile = { ...s2Profile(), dataset: { ...s2Profile().dataset, source: { kind: 'parquet-set', urls: [url0] } } };
+  const { scenes } = await new ImagerySearch(profile, { fetch: host.fetch }).search();
+  assert.equal(scenes[0].self, 'https://data.invalid/s2/items/s2-0.json');
+  assert.equal(scenes[0].thumbnail, 'https://data.invalid/s2/0/thumb.jpg');
+});
+
 // --- narrowing -----------------------------------------------------------------------
 
 test('area, time and where narrow the result; sort and limit apply', async () => {
@@ -108,6 +128,18 @@ test('an area crossing the antimeridian searches both boxes; no area searches ev
   assert.equal(fiji.crossesAntimeridian, true);
   assert.deepEqual(ids((await search.search({ area: fiji })).scenes).sort(), ['s2-6', 's2-7']);
   assert.equal((await search.search({})).scenes.length, 8);
+});
+
+// Review (S11a): a non-positive or non-finite `limit` means "use the
+// default", not "one scene" -- the same rule `CatalogIndex.search` already
+// applies to ITS `limit`.
+test('a non-positive or non-finite limit falls back to the default, not to one scene', async () => {
+  const host = allHost();
+  for (const limit of [0, -5, NaN, Infinity]) {
+    const search = new ImagerySearch(naipProfile(), { fetch: host.fetch });
+    const { scenes } = await search.search({ limit });
+    assert.equal(scenes.length, 8, `limit ${limit}`);
+  }
 });
 
 test('the read stops at scanLimit, and says the result is partial', async () => {
@@ -321,6 +353,23 @@ test('with JSON assets, the item link column is read so a scene can be resolved 
   await search.warm();
   assert.ok(search.profile.searchColumns.includes('links'));
   assert.equal(search.profile.searchColumns.includes('assets'), false);
+});
+
+// Review (S10): `item_assets` can name a `thumbnail` asset while the real
+// item table encodes `assets` as JSON (never read by a search, E14) rather
+// than a struct -- so no scene a search returns can ever carry that asset.
+// Settling the profile against the real, single-file schema must drop that
+// promise, not keep it.
+test('a `thumbnail: { asset }` profile is dropped once the file settles to JSON-encoded assets, not struct', async () => {
+  const url = 'https://data.invalid/s2single/items.parquet';
+  const host = itemsHost({ [url]: s2Items([0, 1]) });
+  const base = s2Profile();
+  const profile = { ...base, dataset: { ...base.dataset, source: { kind: 'parquet', url } }, thumbnail: { asset: 'thumbnail' } };
+  const search = new ImagerySearch(profile, { fetch: host.fetch });
+  assert.deepEqual(search.profile.thumbnail, { asset: 'thumbnail' }, 'as given, before settling');
+  await search.warm();
+  assert.equal(search.profile.assets, 'json');
+  assert.equal(search.profile.thumbnail, undefined);
 });
 
 // --- a scene's files (Review Focus 3) ----------------------------------------------------------

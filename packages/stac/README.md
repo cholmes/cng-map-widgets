@@ -61,7 +61,7 @@ scenes and its national overview COG):
 |---|---|---|
 | 1 | `pmtiles-vector` | a `rel:"pmtiles"` link, else a PMTiles asset. Style: the asset with roles `style` and `default`, else the only `style` asset |
 | 2 | `scenes` | an imagery item table: a `collection-mirror` asset, or STAC item columns over hive partitions or a `data` parquet asset |
-| 3 | `cog` | each collection-level Cloud-Optimized GeoTIFF |
+| 3 | `cog` | each collection-level GeoTIFF, whether or not it declares `profile=cloud-optimized` — many catalogs omit it; the same `cog` layer a scene's `layerSpecFor` accepts |
 | 4 | `table` | parquet with no geometry column — described, not drawable |
 | 5 | `unsupported` | anything else; `source.reason` says why and `source.assetTypes` what was found |
 
@@ -78,7 +78,10 @@ relative hrefs and a layer must be self-contained.
 
 Only assets a browser can fetch count. A collection whose tiles or imagery
 are published at `s3://…` is `unsupported`, and its reason names the URL. An
-attribution link or thumbnail that is not `http(s)` is dropped.
+attribution link or thumbnail that is not `http(s)` is dropped. A PMTiles
+link or asset published as `pmtiles://https://host/x.pmtiles` (some catalogs
+wrap the address this way) has that wrapper stripped before this check, so
+it resolves normally rather than being treated as unreachable.
 
 The first layer takes the collection's `id` and `title`; any further layer
 is `<id>:<asset key>`. `bbox` is left off when the collection's extent
@@ -176,10 +179,16 @@ every change of a date slider.
 strings whether it stores timestamps or text; `start` / `end` are set for a
 scene that covers a span (and `datetime` may then be null); `properties` is
 every other column the search read. `assets` is present only when the search
-read them — see below.
+read them — see below. A relative href anywhere in a row (a struct asset, a
+`self` link, a thumbnail column) resolves against the item table's own file
+when it is one, else the collection's own URL.
+
+A zone-less `time.start`/`time.end` (`'2025-06-06T00:00:00'`, what
+`<input type="datetime-local">` produces) is read as UTC, not the reader's own
+zone — stored row times are UTC too.
 
 **What a search costs.** The dataset is resolved once and its part listing and
-footers are kept (a plan cache, 10 minutes by default; `options.maxAgeMs`, or
+footers are kept (a plan cache, 10 minutes and 64 entries by default; `options.maxAgeMs`, or
 pass your own `options.cache` to share one). A repeated search pays for row
 reads only. `onPlan(plan)` fires before any row with what will be read
 (`plan.files`, `plan.rowGroups`) and the pruning narration (`plan.prune`).
@@ -192,7 +201,10 @@ cannot be had without reading every match. A search therefore reads up to
 `limit`. `truncated` says there were more matches than `scenes` returned;
 `partial: true` says the read itself stopped at `scanLimit`, so the order is
 over that subset only — narrow the area or the dates. `matched` is how many
-rows were read. `onScenes` batches are unsorted and uncut.
+rows were read. `onScenes` batches are unsorted and uncut. A non-positive or
+non-finite `limit` (`0`, a negative number, `NaN`) is not refused: it falls
+back to the default (200), the same rule `CatalogIndex.search`'s `limit`
+already followed.
 
 **A scene's files are resolved when you ask for them**, not for every row.
 `resolveAssets(scene)` returns the first of:
@@ -219,7 +231,11 @@ profile you passed. After `warm()` — for a single-file item table — it has
 been settled against the file's real schema: columns the file lacks are
 dropped, `assets` is known to be a struct or not, and the row's `links` and
 `title` are read when they exist. For a partitioned collection no footer is
-read up front and the collection's declared columns are trusted.
+read up front and the collection's declared columns are trusted. A
+`thumbnail: { asset }` is dropped at the same time if `assets` settles to
+anything other than `'struct'`: a JSON-encoded `assets` column is never read
+by a search, so no scene could ever carry that asset — keeping the promise
+would tell a UI there is a thumbnail no scene can show.
 
 **Nothing waits forever.** `options.timeoutMs` (60 s; `0` for none) bounds
 every request a search waits on: resolving the dataset, listing its files, a
@@ -279,9 +295,16 @@ memory.
   word (`Bäume`, trees; `Räume`, rooms). Only when nothing matches at all is
   a looser spelling tried. A title match counts for more.
 - `area`: keeps collections whose extent intersects it, on either side of the
-  antimeridian. A collection with no extent is in no area.
+  antimeridian. A collection with no extent is in no area. Reads `area.bboxes`
+  when it has them, else falls back to a single, signed `area.bbox` (`west >
+  east` wraps the antimeridian, unwrapped the same way); an area with neither
+  is not filtered on at all.
 - `time`: keeps collections whose own span overlaps the window. A start with
-  no end means ongoing. A collection with no dates is in no window.
+  no end means ongoing. A collection with no dates is in no window. A
+  zone-less `start`/`end` (`'2025-06-06T00:00:00'`, what
+  `<input type="datetime-local">` produces) is read as UTC, not the reader's
+  own zone — the same rule `ImagerySearch.search`'s `time` and
+  `chunksFromStac`'s item dates follow.
 - `license`, `catalog`, `kinds`: a value or a list.
 - **Order**: by how well the text matches and, when an area is given, by how
   much of the collection lies inside it (`fit`, 0..1). A city's own buildings
@@ -387,11 +410,18 @@ chunks[0];   // { id: '2000', start: '20001101', end: '20001231', unit: 'day', f
 - An item's span is its `start_datetime`..`end_datetime` (or its `datetime`),
   as UTC days. A date-time that names no zone is read as UTC, not in the
   reader's own zone; an interval that ends at exactly midnight ends the day
-  before (`…/2024-01-01T00:00:00Z` is all of 2023).
+  before (`…/2024-01-01T00:00:00Z` is all of 2023) — this applies whether the
+  item has `start_datetime` or only `datetime`.
 - Its tiles are the asset of `assetType` (default `application/vnd.pmtiles`)
-  with role `tiles`, else `visual`, else the first.
+  with role `tiles`, else `visual`, else the first. The asset's media type is
+  compared ignoring a `;` parameter (`application/vnd.pmtiles; version=3`
+  still matches), and — when `assetType` is the PMTiles type — a `.pmtiles`
+  extension is accepted for an asset with no declared type at all, the same
+  fallback `layersFromCollection`'s `isPmtiles` has.
 - An item that cannot be fetched (60 s limit), has no dates, or has no such
-  asset is left out and listed in `skipped`, each with a reason. One bad item
+  asset is left out and listed in `skipped`, each with a reason that
+  distinguishes "it has no `…` asset" from "its asset's address is not
+  http(s)" (an `s3://` href, say) — they are different problems. One bad item
   does not cost the rest.
 - One request per item, eight at a time. Plain objects come back: this
   package does not import `@cngeo/timeline`.

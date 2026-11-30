@@ -18,6 +18,9 @@
 
 import { CngError, validateLayerSpec } from '@cngeo/spec';
 import { queryRows, describeDataset, createPlanCache } from '@cngeo/extract-core';
+import { httpUrl } from './url.js';
+import { asUtc } from './time.js';
+import { isTiffType } from './media-type.js';
 
 /**
  * @typedef {Object} Scene
@@ -38,17 +41,6 @@ const DEFAULT_LIMIT = 200;
 const DEFAULT_SCAN_LIMIT = 5000;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-
-/** `value` as an absolute http(s) URL (resolved against `base` when given), or null. */
-function httpUrl(value, base) {
-  if (typeof value !== 'string' || !value) return null;
-  try {
-    const url = base ? new URL(value, base) : new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
-  } catch {
-    return null;
-  }
-}
 
 /** A stored time as ISO 8601: a `Date` (a parquet timestamp), an ISO string, or epoch milliseconds. */
 function isoTime(value) {
@@ -173,6 +165,10 @@ function settleProfile(profile, described) {
       settled.displayAsset = fields.find((f) => f === 'visual') ?? fields.find((f) => f === 'image') ?? fields[0];
     }
     if (settled.thumbnail?.column && !has(settled.thumbnail.column)) delete settled.thumbnail;
+    // `{ asset: … }` names an ASSETS-struct field; a `json`-encoded assets
+    // column is never read by a search (E14), so no scene can ever have that
+    // asset -- promising one would be a thumbnail no scene can show.
+    if (settled.thumbnail?.asset && settled.assets !== 'struct') delete settled.thumbnail;
     settled.filters = settled.filters.filter((f) => has(f.column));
   }
 
@@ -321,12 +317,19 @@ export class ImagerySearch {
       ]);
       if (stale()) return superseded();
       const profile = this.profile;
-      const limit = Math.max(1, Math.trunc(query.limit ?? DEFAULT_LIMIT));
+      // A non-positive or non-finite limit means "use the default", not "one scene".
+      const limit = Number.isFinite(query.limit) && query.limit > 0 ? Math.trunc(query.limit) : DEFAULT_LIMIT;
       const scanLimit = Math.max(limit, Math.trunc(query.scanLimit ?? this._scanLimit));
+      // A zone-less date-time ('2025-06-06T00:00:00', what <input type="datetime-local">
+      // produces) is UTC, not the reader's own zone: stored row times are UTC too.
+      const time =
+        query.time && (query.time.start || query.time.end)
+          ? { ...query.time, ...(query.time.start ? { start: asUtc(query.time.start) } : {}), ...(query.time.end ? { end: asUtc(query.time.end) } : {}) }
+          : null;
       const filter = {
         spec: 'cng-filter/1.0',
         spatial: { mode: 'intersects' },
-        ...(query.time && (query.time.start || query.time.end) ? { time: query.time } : {}),
+        ...(time ? { time } : {}),
         ...(Array.isArray(query.where) && query.where.length ? { where: query.where } : {}),
         // `includeBbox`: without it extract-core drops a covering column from the output.
         columns: { include: profile.searchColumns, includeBbox: true },
@@ -455,7 +458,7 @@ export class ImagerySearch {
     }
     const url = httpUrl(asset.href);
     const type = typeof asset.type === 'string' ? asset.type : '';
-    const isTiff = /tiff/i.test(type) || (!type && /\.tiff?$/i.test(url ? new URL(url).pathname : ''));
+    const isTiff = isTiffType(type) || (!type && /\.tiff?$/i.test(url ? new URL(url).pathname : ''));
     if (!url || !isTiff) {
       throw new CngError(
         `Asset "${key}" of scene "${scene.id}" cannot be drawn: ${url ? `it is ${type || 'not a GeoTIFF'}` : 'its address is not http(s)'}.`,
@@ -514,13 +517,19 @@ export class ImagerySearch {
 /** One read row -> one Scene. */
 function sceneFromRow(row, profile) {
   const { idColumn, geometryColumn, timeColumn, timeInterval } = profile.table;
+  // A relative href in the row (a struct asset, a `self` link, a thumbnail
+  // column) is relative to the item TABLE's own address, not the scene's
+  // row: use the one file a single-file item table is read from when there
+  // is one (`profile.dataset.source.url`), else the collection's own URL --
+  // the fallback a partitioned item table (no single file) needs.
+  const base = profile.dataset?.source?.url ?? profile.collectionUrl;
   const geometry = row[geometryColumn] ?? null;
-  const assets = 'assets' in row ? normalizeAssets(row.assets) : undefined;
+  const assets = 'assets' in row ? normalizeAssets(row.assets, base) : undefined;
   const thumbnailColumn = profile.thumbnail?.column;
   const reserved = new Set([idColumn, geometryColumn, 'bbox', 'assets', 'links', timeColumn, timeInterval?.start, timeInterval?.end, thumbnailColumn]);
   const properties = {};
   for (const [key, value] of Object.entries(row)) if (!reserved.has(key)) properties[key] = value;
-  const self = Array.isArray(row.links) ? row.links.find((l) => isObject(l) && l.rel === 'self' && httpUrl(l.href)) : null;
+  const self = Array.isArray(row.links) ? row.links.find((l) => isObject(l) && l.rel === 'self' && httpUrl(l.href, base)) : null;
   /** @type {Scene} */
   const scene = {
     id: String(row[idColumn]),
@@ -530,8 +539,8 @@ function sceneFromRow(row, profile) {
     bbox: bboxOf(row.bbox, geometry),
     geometry,
     properties,
-    thumbnail: httpUrl(thumbnailColumn ? row[thumbnailColumn] : assets?.[profile.thumbnail?.asset]?.href),
-    self: self ? httpUrl(self.href) : null,
+    thumbnail: httpUrl(thumbnailColumn ? row[thumbnailColumn] : assets?.[profile.thumbnail?.asset]?.href, base) ?? null,
+    self: self ? httpUrl(self.href, base) : null,
   };
   if (assets) scene.assets = assets;
   return scene;

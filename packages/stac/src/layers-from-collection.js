@@ -21,6 +21,8 @@
 
 import { CngError, LAYER_SPEC, validateLayerSpec } from '@cngeo/spec';
 import { attributionFromCollection } from '@cngeo/extract-core';
+import { httpUrl } from './url.js';
+import { baseMediaType, isTiffType } from './media-type.js';
 
 const PMTILES_TYPE = 'application/vnd.pmtiles';
 const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -29,25 +31,17 @@ const text = (v) => (typeof v === 'string' ? v : '');
 
 // Classification reads the href AS PUBLISHED (`raw`), so an asset that is not
 // reachable over http(s) is still recognised for what it is.
-const isPmtiles = (a) => a.type === PMTILES_TYPE || /\.pmtiles$/i.test(a.raw);
+const isPmtiles = (a) => baseMediaType(a.type) === PMTILES_TYPE || /\.pmtiles$/i.test(a.raw);
 const isParquet = (a) => /parquet/i.test(text(a.type)) || /\.(parquet|pq)$/i.test(a.raw);
-const isCog = (a) => /profile=cloud-optimized/i.test(text(a?.type));
+// Many catalogs publish a Cloud-Optimized GeoTIFF with no `profile=cloud-optimized`
+// parameter at all; `ImagerySearch.layerSpecFor` already accepts any TIFF for the
+// same reason -- this is that same predicate, so the two paths agree.
+const isCog = (a) => isTiffType(a?.type);
 // `roles` must be an array: 'metadata'.includes('data') is true.
 const hasRole = (a, role) => Array.isArray(a?.roles) && a.roles.includes(role);
 
 function invalid(message, field) {
   return new CngError(message, 'LAYER_INVALID', { retryable: false, context: { field } });
-}
-
-/** An absolute http(s) URL, or `undefined` for anything a browser cannot fetch (`s3://`, `gs://`, junk). */
-function httpUrl(href, baseUrl) {
-  if (typeof href !== 'string' || !href) return undefined;
-  try {
-    const url = new URL(href, baseUrl);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /** `[w, s, e, n]` from the collection's first spatial extent, when it is a usable box. */

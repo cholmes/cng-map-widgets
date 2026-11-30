@@ -12,9 +12,11 @@
 // with an item mirror; none of the ones this was written for has more than
 // a few dozen.
 
+import { asUtc } from './time.js';
+import { baseMediaType } from './media-type.js';
+
 const pad = (n, width) => String(n).padStart(width, '0');
 
-const ZONELESS = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 const MS_PER_DAY = 86_400_000;
 
 /**
@@ -24,7 +26,7 @@ const MS_PER_DAY = 86_400_000;
  */
 function instant(value) {
   if (typeof value !== 'string' || !value) return NaN;
-  return Date.parse(ZONELESS.test(value) ? `${value.replace(' ', 'T')}Z` : value);
+  return Date.parse(asUtc(value));
 }
 
 const keyOf = (ms) => {
@@ -86,9 +88,21 @@ async function fetchJsonWithin(fetchImpl, url, ms) {
   }
 }
 
-/** The asset of `type` to use: role `tiles`, then `visual`, then the first. */
+const PMTILES_TYPE = 'application/vnd.pmtiles';
+
+/**
+ * The asset of `type` to use: role `tiles`, then `visual`, then the first.
+ * Compares the BASE media type (before any `;` parameter), so
+ * `application/vnd.pmtiles; version=3` still matches `application/vnd.pmtiles`
+ * -- and, when `type` is the PMTiles type, falls back to a `.pmtiles`
+ * extension the way `layersFromCollection`'s `isPmtiles` does, for an asset
+ * published with no `type` at all.
+ */
 function tilesAsset(item, type) {
-  const assets = Object.values(item?.assets ?? {}).filter((a) => a && typeof a === 'object' && a.type === type && typeof a.href === 'string');
+  const wanted = baseMediaType(type);
+  const assets = Object.values(item?.assets ?? {}).filter(
+    (a) => a && typeof a === 'object' && typeof a.href === 'string' && (baseMediaType(a.type) === wanted || (wanted === PMTILES_TYPE && /\.pmtiles$/i.test(a.href))),
+  );
   const withRole = (role) => assets.find((a) => Array.isArray(a.roles) && a.roles.includes(role));
   return withRole('tiles') ?? withRole('visual') ?? assets[0] ?? null;
 }
@@ -135,15 +149,21 @@ export async function chunksFromStac(collection, options = {}) {
         const item = await fetchJsonWithin(fetchImpl, slot.href, timeoutMs);
         const props = item?.properties ?? {};
         const start = dayKey(props.start_datetime) ?? dayKey(props.datetime);
-        const end = lastDayKey(props.end_datetime, props.start_datetime) ?? dayKey(props.datetime);
+        // The midnight-exclusion guard needs SOME start to compare against;
+        // an item with `datetime` instead of `start_datetime` still has one.
+        const end = lastDayKey(props.end_datetime, props.start_datetime ?? props.datetime) ?? dayKey(props.datetime);
         if (!start || !end) {
           slot.reason = 'it has no dates (start_datetime and end_datetime, or datetime)';
           continue;
         }
         const asset = tilesAsset(item, assetType);
-        const url = asset ? absolute(asset.href, slot.href) : null;
-        if (!url) {
+        if (!asset) {
           slot.reason = `it has no ${assetType} asset`;
+          continue;
+        }
+        const url = absolute(asset.href, slot.href);
+        if (!url) {
+          slot.reason = `its ${assetType} asset's address is not http(s): ${asset.href}`;
           continue;
         }
         slot.chunk = { id: typeof item.id === 'string' && item.id ? item.id : slot.href, start: start <= end ? start : end, end: start <= end ? end : start, unit, format, url, priority: 0 };

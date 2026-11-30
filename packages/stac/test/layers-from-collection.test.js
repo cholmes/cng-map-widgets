@@ -50,12 +50,52 @@ test('styled PMTiles (UNOSAT): one pmtiles-vector layer with its default style',
   assert.match(spec.thumbnail, /tc20180209ton-damage-sites\.thumb\.jpg$/);
 });
 
-test('a single COG (WorldPop): one cog layer; the non-COG source TIFF is ignored', () => {
+test('a single COG (WorldPop): the pipeline-converted COG, and its upstream TIFF with no COG profile, are BOTH cog layers', () => {
+  // The fixture's `source` asset is `image/tiff; application=geotiff` with
+  // no `profile=cloud-optimized` parameter -- the pre-conversion original,
+  // at a different host entirely. `layerSpecFor` accepts any TIFF ("many
+  // catalogs omit the profile"); this path now agrees, so the two no
+  // longer disagree about whether the same asset is drawable. A non-COG
+  // TIFF fails in the renderer with a real error, not a silent drop here.
   const out = layers(fixture('worldpop-jamaica-children-5-9'), URLS.worldpop);
-  assert.equal(out.length, 1);
+  assert.equal(out.length, 2);
   assert.equal(out[0].kind, 'cog');
   assert.equal(out[0].id, 'children-5-9');
   assert.equal(out[0].source.url, 'https://storage.googleapis.com/carto-open-catalogs/worldpop-jamaica/main/children-5-9/children-5-9.tif');
+  assert.equal(out[1].kind, 'cog');
+  assert.equal(out[1].id, 'children-5-9:source');
+  assert.equal(out[1].source.url, 'https://storage.googleapis.com/carto-open-catalogs/sources/worldpop-jamaica/children-5-9/children-5-9.tif');
+});
+
+test('a collection-level GeoTIFF typed plain image/tiff (no COG profile at all) is still a cog layer', () => {
+  const base = 'https://example.org/c/collection.json';
+  const col = { type: 'Collection', id: 'plain-tiff', assets: { scene: { href: './scene.tif', type: 'image/tiff', roles: ['data'] } } };
+  const out = layers(col, base);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].kind, 'cog');
+  assert.equal(out[0].source.url, 'https://example.org/c/scene.tif');
+});
+
+test('a `pmtiles://` scheme wrapped around an http(s) link or asset still resolves, not "unreachable"', () => {
+  const base = 'https://example.org/c/collection.json';
+  // As a link:
+  const withLink = { type: 'Collection', id: 'wrapped-link', assets: {}, links: [{ rel: 'pmtiles', href: 'pmtiles://https://example.org/c/tiles.pmtiles', 'pmtiles:layers': ['a'] }] };
+  const [link] = layers(withLink, base);
+  assert.equal(link.kind, 'pmtiles-vector');
+  assert.equal(link.source.url, 'https://example.org/c/tiles.pmtiles');
+  // As an asset:
+  const withAsset = { type: 'Collection', id: 'wrapped-asset', assets: { tiles: { href: 'pmtiles://https://example.org/c/t.pmtiles', type: 'application/vnd.pmtiles' } } };
+  const [asset] = layers(withAsset, base);
+  assert.equal(asset.kind, 'pmtiles-vector');
+  assert.equal(asset.source.url, 'https://example.org/c/t.pmtiles');
+});
+
+test('a PMTiles asset media type with a parameter is still recognised', () => {
+  const base = 'https://example.org/c/collection.json';
+  const col = { type: 'Collection', id: 'pm-param', assets: { tiles: { href: './t.pmtiles', type: 'application/vnd.pmtiles; version=3' } } };
+  const [out] = layers(col, base);
+  assert.equal(out.kind, 'pmtiles-vector');
+  assert.equal(out.source.url, 'https://example.org/c/t.pmtiles');
 });
 
 test('NAIP: the scenes table, then its national overview COG', () => {
