@@ -1239,7 +1239,8 @@ carries, and a unit test holds the number to what a real read issues.
 64 KiB of each other, inside four bounds — an absolute gap cap, an absolute
 waste cap, an adaptive waste *ratio* against the bytes the run wants, and a
 span cap that keeps peak memory near one row group per concurrent read. On
-that same s2 search it does what it says: **87 range requests become 47**
+recipe 7's s2 imagery search -- nine columns, whose chunks sit tens of KB
+apart -- it does what it says: **87 range requests become 47**
 (84 → 44 on the index path) for **+2.1 MB, +26% of the row bytes**, with
 the same 18 scenes. What it does *not* buy is time, at 12 concurrent reads:
 5 paired runs of 5 were **slower** with it (index path 5.7–6.6 s off,
@@ -1252,8 +1253,10 @@ false` and `{ gapBytes: 0 }` are the same as not asking.
 `est.coalesce.wasteBytes` is what it will read and throw away;
 `est.readBytes` deliberately does **not** move (it is the column-chunk
 bytes, exact, and the ceiling gates on it). FIRMS detections, measured the
-same way, goes from 10 requests to 7 for +0.05 MB — the bounds leave a
-wide-gap file alone.
+same way, goes from 10 requests to 7 for +0.05 MB, and recipe 3c's
+four-column footprint estimate does not change at all (86 requests either
+way, `wasteBytes: 0`) — on a narrow projection the waste ratio declines
+every candidate merge, which is the bound working, not a no-op.
 
 "Still delivers in row-group order" is the *default*, not the only mode.
 `queryRows`'s (and so `ImagerySearch.search()`'s) internal engine call can

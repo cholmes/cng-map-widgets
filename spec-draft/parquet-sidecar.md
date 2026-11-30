@@ -1672,7 +1672,12 @@ binds when much is.
 FIRMS detections (`portolan-mirrors/firms-catalog`, a one-week window, 2 of
 582 row groups) confirms the bounds do no harm on a file laid out
 differently: **10 parquet requests → 7, for +0.05 MB**, same 3 rows, times
-overlapping.
+overlapping. And on a NARROW projection of the same s2 table — AGENTS.md
+recipe 3c's four columns, verified live by `docs/verify-snippets.mjs` — the
+policy declines every candidate merge and the plan is byte-identical (86
+requests either way, `wasteBytes: 0`). The ratio bound is what makes that
+automatic: nine columns a few tens of KB apart merge, four columns megabytes
+apart do not, with no per-dataset tuning.
 
 ### What that means for the default
 
