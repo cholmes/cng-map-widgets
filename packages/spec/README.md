@@ -18,7 +18,7 @@ Three things live here:
 `geocoder-core` and `extract-core` from a CDN must get **one** `Area`
 implementation, not two. See [Why one copy matters](#why-one-copy-matters).
 
-- **Status:** experimental, pre-npm. See the [root README](../../README.md).
+- **Status:** experimental; on npm. See the [root README](../../README.md).
 - **Normative design:** [`docs/design/widgets-architecture.md`](../../docs/design/widgets-architecture.md) §1 (`Area`), §2 (descriptor/filter), §3.5 (errors).
 - **License:** MIT (code). This package carries no data and imposes no data license.
 
@@ -26,7 +26,7 @@ implementation, not two. See [Why one copy matters](#why-one-copy-matters).
 
 ## Install / import
 
-Nothing is published to npm yet. Today you point an import map at the source:
+In a page with no build step, point an import map at the source:
 
 ```html
 <script type="importmap">
@@ -43,8 +43,8 @@ In Node or a bundler, with this repo as a workspace:
 import { buildArea, normalizeName } from '@cngeo/spec';
 ```
 
-**Coming:** `npm i @cngeo/spec`, and a CDN form —
-`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.3.1/src/index.js'`.
+From npm: `npm i @cngeo/spec`, or the CDN form —
+`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js'`.
 The module code never changes between those; only the specifier does.
 
 ## Size
@@ -320,6 +320,53 @@ known follow-up.
 | `yieldToMain()` | `() => Promise<void>` | `scheduler.yield()` where available (Chrome 115+), else `setTimeout(0)`. |
 | `forEachChunked(items, fn, opts?)` | `(…) => Promise<void>` | Yields every `opts.chunkSize` (500) items; `opts.signal` aborts. |
 
+### Layers
+
+A `LayerSpec` (`cng-layer/1.0`) is plain JSON describing one thing a map can
+show. `@cngeo/stac` produces them; `@cngeo/maplibre`'s `LayerManager` draws them.
+
+| export | notes |
+|---|---|
+| `LAYER_SPEC` | `'cng-layer/1.0'`. |
+| `LAYER_KINDS` | `['pmtiles-vector','cog','scenes','geojson','timeline','table','unsupported']`, frozen. |
+| `RENDERABLE_KINDS` | The kinds a renderer *may* be registered for: all but `table` and `unsupported`. `@cngeo/maplibre` ships renderers for `pmtiles-vector`, `geojson`, `cog` and `timeline`, and none for `scenes`, so `add()` refuses a `scenes` spec there too, with `LAYER_UNSUPPORTED`. |
+| `validateLayerSpec(spec)` | Returns a normalised copy (`title` defaults to `id`, `attribution` to `[]`) or throws `LAYER_INVALID` with `context.field`. |
+| `layerSlug(id)` | The id reduced to `[A-Za-z0-9_-]`, for use inside MapLibre layer ids. |
+
+```js
+import { validateLayerSpec } from '@cngeo/spec';
+
+const layer = validateLayerSpec({
+  spec: 'cng-layer/1.0',
+  id: 'damage-sites',
+  kind: 'pmtiles-vector',
+  source: {
+    url: 'https://example.org/damage-sites.pmtiles',
+    layers: ['damage-sites'],                              // vector layer names in the archive
+    style: { url: 'https://example.org/styles/default.json' },   // optional MapLibre style
+  },
+  bbox: [-175.19, -21.39, -174.93, -21.12],
+});
+layer.title;        // 'damage-sites' -- defaulted from id
+layer.attribution;  // []
+```
+
+`source` by kind:
+
+| kind | `source` |
+|---|---|
+| `pmtiles-vector` | `{ url, layers: string[], style?: { url } }` |
+| `cog` | `{ url }` |
+| `geojson` | `{ data }` (a GeoJSON object) or `{ url }` |
+| `scenes` | `{ collectionUrl, items: { kind: 'parquet', url } \| { kind: 'partitioned' }, displayAsset? }` |
+| `table` | `{ url }` — parquet with no geometry; described, not drawn |
+| `unsupported` | `{ reason, assetTypes }` — recognised but not drawable; says why |
+| `timeline` | defined by `@cngeo/timeline` |
+
+Every URL must be absolute `http(s)`: the `source` URLs above, `thumbnail`,
+and each `attribution[].url` (they end up in an `<img src>` and an `href`).
+`bbox` is `[w, s, e, n]` with `w <= e`.
+
 ### Errors
 
 | export | notes |
@@ -331,8 +378,36 @@ known follow-up.
 
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` defaults to `true` for `INDEX_FETCH_FAILED`,
-`DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED` and `NETWORK`, and `false`
+`DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED` and `LAYER_LOAD_FAILED`, and `false`
 otherwise.
+
+Three codes belong to layers: `LAYER_INVALID` — a `LayerSpec` failed
+validation (`context.field`), or its id is already in the stack
+(`context.reason: 'duplicate'`); `LAYER_UNSUPPORTED` — nothing can draw this
+kind of layer here; `LAYER_LOAD_FAILED` — a layer's style, tiles or
+collection document could not be fetched; retry.
+
+One belongs to `@cngeo/stac`'s imagery search: `SCENE_ASSETS_UNAVAILABLE` —
+a found scene's files could not be worked out (its row carries no assets,
+and its own STAC item could not be read, or names no such asset).
+`context.scene` is the scene's id. Not retryable.
+
+One belongs to its catalog search: `CATALOG_INDEX_INVALID` — the URL is not
+a collections index: a catalog with no parquet link of `rel: "data"`, or a
+parquet file with no `id` or `href` column (`context.missing`). Not retryable.
+
+One belongs to `@cngeo/timeline`: `TIMELINE_INVALID` — a chunk list, a chunk
+descriptor, a bucket key or a data file's own timeline declaration that
+cannot be used (`context` names it). Not retryable. A chunk that is fine and
+will not *load* is `LAYER_LOAD_FAILED`.
+
+Two codes belong to `@cngeo/maplibre`'s deck.gl loader
+(`packages/maplibre/src/deck-loader.js`): `DECK_LOAD_FAILED` — the deck.gl
+bundle could not be fetched; retry — and `DECK_MODULES_INVALID` — the deck.gl
+modules are missing a required export (`context.missing`), or
+`setDeckModules()` was called after loading began
+(`context.reason: 'already-loading'`); not retryable.
 
 ```js
 import { CngError, isCngError } from '@cngeo/spec';
@@ -356,7 +431,7 @@ it is the package that can throw most of them.
 
 | export | notes |
 |---|---|
-| `VERSION` | `'0.3.1'`. |
+| `VERSION` | `'0.4.0'`. |
 
 ---
 

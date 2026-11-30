@@ -59,7 +59,12 @@ export function rowGroupBBoxFromStats(rg, paths) {
  *   fall back to this column's native GeospatialStatistics if the file has
  *   them. GeoParquet 2.0 writers emit these without any covering column, so a
  *   dataset that looks un-prunable from its metadata often is not.
- * @returns {{ selected: import('./parquet-io.js').RowGroupInfo[], stage: import('./types.js').PruneStage, rowGroupBBoxes: Map<number, BBox|null> }}
+ * @returns {{ selected: import('./parquet-io.js').RowGroupInfo[], stage: import('./types.js').PruneStage, rowGroupBBoxes: Map<number, BBox|null>, coveringUnusable: boolean }}
+ *   `coveringUnusable` is the declared covering's verdict against this file's
+ *   real footer: declared, readable from no row group, and with no native
+ *   statistics standing in for it. `planRequest` downgrades the plan's
+ *   covering on it -- the covering columns would otherwise be believed by the
+ *   row-level test too, where "no bbox" is not an answer but an absence.
  */
 export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryColumn) {
   const before = rowGroups.length;
@@ -81,11 +86,15 @@ export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryCo
   }
   const rowGroupBBoxes = new Map();
 
+  // Only "unusable" once the native fallback has had its chance above.
+  const unusable = coveringUnusable && !viaNative;
+
   if (!areaBBoxes || !paths) {
     for (const rg of rowGroups) rowGroupBBoxes.set(rg.index, paths ? rowGroupBBoxFromStats(rg, paths) : null);
     return {
       selected: rowGroups,
       rowGroupBBoxes,
+      coveringUnusable: unusable,
       stage: {
         stage: 'row-group-bbox',
         before,
@@ -108,8 +117,31 @@ export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryCo
   return {
     selected,
     rowGroupBBoxes,
-    stage: { stage: 'row-group-bbox', before, after: selected.length, basis: viaNative ? 'native geometry statistics' : 'covering bbox' },
+    coveringUnusable: unusable,
+    stage: {
+      stage: 'row-group-bbox',
+      before,
+      after: selected.length,
+      basis: viaNative ? 'native geometry statistics' : unusable ? 'no covering — full scan' : 'covering bbox',
+    },
   };
+}
+
+/**
+ * Is this window empty -- can no point in time be in it at all?
+ *
+ * `[t, t)`, `(t, t]` and `(t, t)` are empty; `[t, t]` is the single instant
+ * `t`. A start after its end is empty in every form. The single-column tests
+ * get this right by construction (`ms >= t && ms < t` is never true), but the
+ * SPAN tests compare a row's two ends against the window's two ends
+ * independently -- `hi >= startMs && lo < endMs` is satisfiable when
+ * `startMs === endMs` -- so an empty window used to match every interval row
+ * whose span contained that instant while matching no instant row at all.
+ * @param {number} startMs @param {number} endMs @param {string} closed
+ */
+function windowIsEmpty(startMs, endMs, closed) {
+  if (startMs > endMs) return true;
+  return startMs === endMs && closed !== '[]';
 }
 
 /**
@@ -143,14 +175,113 @@ export function timeRowPredicate(time) {
 }
 
 /**
+ * The per-row time test for INTERVAL data: rows that carry a start and an end
+ * (STAC's `start_datetime` / `end_datetime`), often with a null instant
+ * (`datetime`). `timeRowPredicate` rejects a null, so on such a table a time
+ * filter matched nothing at all -- OpenAerialMap's item table is exactly this.
+ *
+ * A row's span is `row[start] ?? row[instant]` … `row[end] ?? row[instant]`,
+ * each side falling back on its own. It matches when the span OVERLAPS the
+ * window (STAC API's datetime semantics), under the window's `closed`. A row
+ * with no time at all is rejected; a value that is present but unreadable as
+ * a time is kept ("cannot decide, so do not drop").
+ *
+ * With only `instant` given it agrees with `timeRowPredicate` exactly.
+ * @param {import('./types.js').TimeFilter|undefined} time
+ * @param {{ instant?: string|null, start?: string|null, end?: string|null }} columns
+ * @returns {((row: Record<string, unknown>) => boolean)|null} `null` when there is nothing to test.
+ */
+export function timeSpanPredicate(time, columns) {
+  if (!time || (!time.start && !time.end)) return null;
+  const { instant, start, end } = columns ?? {};
+  if (!instant && !start && !end) return null;
+  const startMs = time.start ? Date.parse(time.start) : -Infinity;
+  const endMs = time.end ? Date.parse(time.end) : Infinity;
+  const closed = time.closed ?? '[)';
+  const cell = (row, column) => (column ? row?.[column] : undefined) ?? null;
+  const empty = windowIsEmpty(startMs, endMs, closed);
+  return (row) => {
+    if (empty) return false;
+    const rawStart = cell(row, start) ?? cell(row, instant);
+    const rawEnd = cell(row, end) ?? cell(row, instant);
+    if (rawStart === null && rawEnd === null) return false;
+    const s = rawStart === null ? null : toEpochMs(rawStart);
+    const e = rawEnd === null ? null : toEpochMs(rawEnd);
+    if ((rawStart !== null && s === null) || (rawEnd !== null && e === null)) return true;
+    const lo = s ?? e;
+    const hi = e ?? s;
+    const startOk = closed[0] === '[' ? hi >= startMs : hi > startMs;
+    const endOk = closed[1] === ']' ? lo <= endMs : lo < endMs;
+    return startOk && endOk;
+  };
+}
+
+/**
+ * What a row group's statistics say about one time column:
+ *   `{ known: [min, max] }`  usable statistics;
+ *   `'empty'`                the column is entirely null in this group, so no
+ *                            row's span can come from it;
+ *   `'unknown'`              anything else -- no such column, no statistics,
+ *                            values that cannot be read as times.
+ */
+function timeStatsOf(rg, column) {
+  const stats = rg.columns.get(column)?.statistics;
+  if (!stats) return 'unknown';
+  if (stats.min_value === undefined || stats.max_value === undefined || stats.min_value === null || stats.max_value === null) {
+    return stats.null_count !== undefined && Number(stats.null_count) >= rg.numRows ? 'empty' : 'unknown';
+  }
+  const min = toEpochMs(stats.min_value);
+  const max = toEpochMs(stats.max_value);
+  return min === null || max === null ? 'unknown' : { known: [min, max] };
+}
+
+/** Row-group pruning for interval data. Sound for any mix of start/end/instant fallbacks. */
+function pruneRowGroupsByTimeSpan(rowGroups, timeColumn, time, interval) {
+  const before = rowGroups.length;
+  const startMs = time.start ? Date.parse(time.start) : -Infinity;
+  const endMs = time.end ? Date.parse(time.end) : Infinity;
+  const closed = time.closed ?? '[)';
+  const columns = [interval.start, interval.end, ...(timeColumn ? [timeColumn] : [])];
+  const empty = windowIsEmpty(startMs, endMs, closed);
+  const selected = empty ? [] : rowGroups.filter((rg) => {
+    const stats = columns.map((c) => timeStatsOf(rg, c));
+    // One column we cannot read is enough: a row's span may come from it.
+    if (stats.includes('unknown')) return true;
+    const known = stats.filter((s) => s !== 'empty').map((s) => s.known);
+    if (!known.length) return true;
+    // Every row's span lies within [smallest minimum, largest maximum] of the
+    // columns it can draw from, whichever fallback each side took.
+    const lo = Math.min(...known.map(([min]) => min));
+    const hi = Math.max(...known.map(([, max]) => max));
+    const startOk = closed[0] === '[' ? hi >= startMs : hi > startMs;
+    const endOk = closed[1] === ']' ? lo <= endMs : lo < endMs;
+    return startOk && endOk;
+  });
+  return {
+    selected,
+    stage: {
+      stage: 'row-group-stats',
+      before,
+      after: selected.length,
+      basis: `time span ${interval.start}…${interval.end}${timeColumn ? ` (or ${timeColumn})` : ''} overlaps [${time.start ?? '-∞'}, ${time.end ?? '+∞'})`,
+    },
+  };
+}
+
+/**
  * Prune row groups by a time column's min/max statistics against a
  * `TimeFilter` window. Stats that are missing or non-comparable leave the
  * row group selected (honest "can't prune" rather than a silent drop).
+ *
+ * With `interval` (a table whose rows carry start/end columns) a group is
+ * dropped only when no row's span can overlap the window.
  * @param {import('./parquet-io.js').RowGroupInfo[]} rowGroups @param {string|null} timeColumn
  * @param {import('./types.js').TimeFilter|undefined} time
+ * @param {{ start: string, end: string }|null} [interval]
  */
-export function pruneRowGroupsByTime(rowGroups, timeColumn, time) {
+export function pruneRowGroupsByTime(rowGroups, timeColumn, time, interval) {
   const before = rowGroups.length;
+  if (time && (time.start || time.end) && interval) return pruneRowGroupsByTimeSpan(rowGroups, timeColumn, time, interval);
   if (!time || !timeColumn) {
     return { selected: rowGroups, stage: { stage: 'row-group-stats', before, after: before, basis: 'no time filter' } };
   }

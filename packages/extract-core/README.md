@@ -23,7 +23,7 @@ Three things make this more than a parquet reader:
   (DuckDB-WASM would be 3–9 MB, 15–45× the whole widget). Formats and engines
   are *registered*, never lazily imported.
 
-- **Status:** experimental, pre-npm. See the [root README](../../README.md).
+- **Status:** experimental; on npm. See the [root README](../../README.md).
 - **Normative design:** [`docs/design/widgets-architecture.md`](../../docs/design/widgets-architecture.md) §2 (descriptor + filter + worked examples), §3.4 (API), §3.5 (errors).
 - **License:** MIT (code). **Downloaded data keeps its own license** — `estimate()` raises a `share-alike` warning and `DownloadResult.attribution` carries what you must pass on.
 
@@ -176,8 +176,25 @@ decoding geometry:
 | `{ kind: 'columns', xmin, ymin, xmax, ymax }` | Four top-level columns. |
 | `{ kind: 'none' }` | No covering. Pruning cannot narrow the read, and the estimate says so (`no-covering`). |
 
+**A covering the files cannot be read from is downgraded, not believed.** Once
+the first footer is in, a declared `struct`/`columns` covering that yields no
+bbox for any row group — a renamed field, or STAC-GeoParquet's `bbox`, which is
+a LIST of four doubles and not a struct at all — falls back to the geometry
+column's native statistics if the file has them, and otherwise becomes
+`{ kind: 'none' }`: the `row-group-bbox` stage says `no covering — full scan`,
+`no-covering` fires, and the row-level test reads the geometry instead. It has
+to: a row whose bbox is *unknowable* is not a row outside the area, and
+treating it as one returned zero rows for a `dropGeometry` or `mode: 'bbox'`
+request against such a file. The output projection is unchanged by the
+downgrade — the column is still a column of the file.
+
 Omit `table` entirely and it is inferred from the first file's parquet schema —
-`geometry` if present, a `bbox` struct if present, otherwise nothing.
+`geometry` if present, a plain `bbox` **struct** if present (a LIST named
+`bbox` is not one), and STAC's time columns by name **and type**: `datetime` becomes the `timeColumn`, and a
+`start_datetime` / `end_datetime` pair becomes `timeInterval` (below), when
+the column is a timestamp, a date or a string. A bare integer of that name is
+left alone — seconds, milliseconds or a year cannot be told apart, and a
+wrong guess returns nothing without saying why. Otherwise nothing.
 
 ### `FilterSpec` — which rows and columns
 
@@ -212,6 +229,31 @@ before 0.3.0 that was all that ran, so a download carried every row of any
 group that merely overlapped it. A row whose time is null is in no window.
 With no declared `timeColumn` there is nothing to test per row; the
 estimate says so with `no-statistics`.
+
+**A declared time column is checked against the file.** `timeColumn` and
+`timeInterval` are derived from a collection's `table:columns` by name, and
+that list can describe another file or an older one — read literally, every
+row-group read then failed with `parquet column not found: start_datetime`.
+Planning now reconciles both against the first file's real footer and drops
+what it cannot answer for: a column the file lacks, or whose type cannot hold
+a time (an INT64 of epoch *seconds* read as epoch milliseconds prunes against
+a window a thousand years off). `no-statistics` then says which columns, in
+`warning.columns`, and the time filter is simply not applied to them. An
+interval is dropped whole when either side fails, since both the span
+predicate and the span prune need both columns.
+
+An **empty** window matches nothing, per row and per row group: `[t, t)`,
+`(t, t]` and `(t, t)` are empty, while `[t, t]` is the single instant `t`.
+
+**Interval data.** A table whose rows cover a span declares
+`table.timeInterval: { start, end }` beside `timeColumn` (found by name, as
+above, or from a collection's `table:columns`). A row's span is then
+`start ?? timeColumn` … `end ?? timeColumn`, each side falling back on its
+own, and the row matches when that span **overlaps** the window — STAC
+API's `datetime` semantics. This is what makes a time filter work on
+OpenAerialMap, whose items have a start and an end and a null `datetime`:
+the single-column test rejects a null, so before 0.4.0 a time filter there
+matched nothing. Row groups are pruned only when no row's span can overlap.
 
 ### `OutputRequest` + `DownloadRequest`
 
@@ -343,6 +385,7 @@ be cancelled during planning, which is exactly when a user changes their mind.
 | `fetch` | `globalThis.fetch` | |
 | `signal` | — | Aborts reads; see the cancel gotcha below. |
 | `maxConcurrentRequests` | `12` | Parallel row-group reads, with ordered delivery. Lower it for a file with very large row groups (up to this many decoded groups are live at once); `1` is the old sequential behaviour. |
+| `readRetries` | `1` | How many times a row-group read that **fails** is made again before the run fails. A run is many range requests and one dropped connection used to fail all of it; a read is idempotent, so it is tried again — after a short wait (250 ms, then three times as long each time), because a host that just failed a request tends to fail the next one too. Never retried: a cancellation, or a file that changed since it was planned. `0` is the behaviour before 0.4.0. |
 
 `DownloadHandle`:
 
@@ -517,6 +560,124 @@ result.rows;        // 25
 result.truncated;   // true -- `limit` bound
 ```
 
+### `queryRows(dataset, area, filter, options?) => Promise<{ rows, truncated, plan }>`
+
+The same resolve → prune → read pipeline as `download()`, with the matched
+rows handed back as objects instead of written to a file. It is what a
+search calls.
+
+```js
+import { queryRows, createPlanCache } from '@cngeo/extract-core';
+
+const cache = createPlanCache();                 // keep it for the session
+const { rows, truncated, plan } = await queryRows(dataset, area, filter, {
+  cache,
+  geometry: 'geojson',                           // 'geojson' (default) | 'wkb' | 'none'
+  onPlan: (plan) => show(plan.rowGroups, plan.prune),
+  onRows: (rows) => append(rows),                // per row group, in file order; awaited
+  signal,
+});
+rows[0];            // { id: '…', datetime: '…', 'eo:cloud_cover': 3.2, geometry: { type: 'Polygon', … } }
+plan.rowGroups;     // { total: 825, selected: 27 }
+```
+
+- A row holds the **output** columns; `filter.columns` projects exactly as it
+  does for a download. `BigInt` values are coerced — to a number when that is
+  exact, otherwise to a decimal string — so a row always survives
+  `JSON.stringify`.
+- `geometry: 'none'` leaves the geometry out, and does not read it unless the
+  spatial filter needs it. `'wkb'` returns what the file holds.
+- `filter.limit` is honoured and `truncated` reports it. There is **no
+  ceiling** here — there is no output file to size — so bound a query with
+  `limit`, and read `plan.rowGroups.selected` before deciding it is worth
+  the wait. (`plan.requests` is the same model `estimate()` reports: one
+  request per row group. The reader issues one per column chunk, measured at
+  about four per row group on Sentinel-2's item table.)
+- Cancelling rejects with `CANCELLED`.
+- **With no area, a row with no geometry is returned like any other.** There
+  is no spatial filter then, and an index of mixed things — a catalog index
+  holds catalogs and non-spatial tables beside its maps — would otherwise
+  lose them. With an area such a row is left out: it has no place to be in
+  it. (A download still leaves out a row with no geometry either way.)
+- `requestTimeoutMs` abandons a row read that has not finished — headers and
+  body — in that time; it is then made again (`readRetries`). Off by default,
+  and deliberately not offered as a default for downloads: the limit covers
+  the whole response, so a large read on a slow connection would trip it.
+  Set it when the reads are known to be small, as a search's are.
+
+### `describeDataset(dataset, options?) => Promise<{ dataset, parts, columns, table }>`
+
+What is worth knowing before the first query, paid for once: the **resolved**
+descriptor (pass it to `queryRows` so a `portolan-collection` is not fetched
+again by every query), how many files it is made of, and — for a single-file
+dataset — its real top-level columns, `[{ name, struct, fields? }]`, read
+from the footer. With `options.cache`, the listing and the footer land in the
+cache, so the first query does not pay for them again.
+
+A partitioned dataset's footers are per part and can be megabytes each, so
+`columns` is `null` there unless `options.schema: true` asks for the first
+part's. `options.schema: false` never reads a footer.
+
+### `createPlanCache(options?) => PlanCache`
+
+Planning learns which files a dataset is made of and what is in each file's
+footer, and without a cache it learns both again on every call: measured on
+Sentinel-2, 13 listing requests and a 7.9 MB footer before each search read a
+row. Pass one cache as `options.cache` to `queryRows()` and `estimate()` and
+both are kept. With none, nothing changes.
+
+```js
+const cache = createPlanCache({ maxAgeMs: 600_000, loadTimeoutMs: 120_000, maxEntries: 64 });   // the defaults
+cache.stats();          // { partListings, footers, hits, misses }
+cache.evict(url);       // forget one file's footer
+cache.evictParts(key);  // forget one part listing (`plan.partsKey`, from partListingKey())
+cache.clear();
+```
+
+- It holds metadata only — part lists and decoded footers — never rows.
+- **It is bounded** (`maxEntries`, `PLAN_CACHE_MAX_ENTRIES` = 64 each for part
+  listings and footers; `0` for no bound). An age alone frees nothing: an
+  entry nobody asks for again is held until someone does, and one decoded
+  Sentinel-2 footer is ~8 MB. Past the bound the least recently *used* entry
+  goes (a hit counts as a use), expired entries first, and never one whose
+  load is still in flight — that one is shared, and dropping it would send
+  the next caller to the network for something already on its way. 64 is well
+  above the parts of the dataset in front of a user (FIRMS: 27 files;
+  Sentinel-2: 12) plus a few datasets they moved through, so the hit rate is
+  unaffected.
+- Concurrent plans share one load. A failed load is not kept.
+- A cached footer costs **no** request, not even a `HEAD`.
+- A load runs without the caller's abort signal: a search superseded
+  mid-plan leaves its footers for the search that superseded it. The
+  superseded caller is still released at once, with `CANCELLED`.
+- **A load has a time limit** (`loadTimeoutMs`, 2 minutes; `0` for none).
+  Because a load is shared and no caller can cancel it, a request that never
+  answers would otherwise sit in the cache as a promise that never settles,
+  handed to every later caller. Past the limit its requests are dropped and
+  it fails as a retryable `NETWORK` error, `context.reason: 'timeout'` — and,
+  being a failure, is not kept.
+- **Published files get rewritten.** Every range read made against a kept
+  footer checks two things the response says about the file: its current
+  size (`Content-Range`) and its `Last-Modified`, against what was seen when
+  the footer was read. If either differs, the footer is dropped and the read
+  fails as a retryable `DATASET_UNRESOLVED` with
+  `context.reason: 'file-changed'`, before a byte is decoded. `queryRows()`
+  then re-plans once by itself, provided it has delivered no rows yet.
+  - A browser script can always read `Last-Modified`. It can read
+    `Content-Range` only where the host exposes it
+    (`Access-Control-Expose-Headers`: source.coop sends `*`, GitHub Pages
+    sends nothing).
+  - Where a host shows neither, nothing can tell. So a `queryRows()` that
+    fails while reading also drops the footers it used **and the part listing
+    they came from**: a file rewritten under a kept footer is exactly when a
+    dataset's set of parts may have changed too, and re-planning from the
+    same kept list would plan over the old files again.
+- A source that lists its own `parts` is never cached: it costs nothing to
+  enumerate and has nothing to key on. Neither is one whose identity cannot
+  be stated — `partListingKey()` is `null` for a source with no `url`, no
+  `urls`, no `glob` and no `enumeration`, and an entry no key can tell from
+  another dataset's is worse than no entry.
+
 ### `resolveDataset(descriptor, options?) => Promise<DatasetDescriptor>`
 
 Turns a `portolan-collection` source into a concrete one. Every other kind is
@@ -541,6 +702,13 @@ dataset.table.rowCount;           // 632471436
 dataset.attribution[0].license;   // 'CC0-1.0'
 dataset.source.glob;              // 's3://portolan-mirrors/…'  <-- see the gotcha
 ```
+
+A collection that is **not** partitioned, has **no data parquet of its own**,
+and publishes its STAC items as one parquet file — a `collection-mirror`
+asset, as OpenAerialMap does — resolves to that file,
+`{ kind: 'parquet', url }`: its item index is what there is to read. Before
+0.4.0 such a collection was reported unsupported. A collection with a `data`
+parquet resolves to that, mirror or no mirror, as it always did.
 
 ### `descriptorFromCollection(collection, options?)` / `collectionDownloadSupport(collection, options?)`
 
@@ -904,6 +1072,7 @@ passed through unchecked.
 `boundedExact`, `boundedRange`, `addBounded`, `sumBounded`, `scaleBounded`,
 `capBounded`, `isEstimateWide`, `enumeratePartitions`,
 `partitionPruneCascade`, `pruneRowGroupsByBBox`, `pruneRowGroupsByTime`,
+`partListingKey`, `PLAN_CACHE_MAX_ENTRIES`,
 `CDN`, `loadHyparquet`, `loadHyparquetWriter`, `setHyparquetModules`,
 `clearHyparquetModules`, `CngError`, `CancelledError`,
 `CeilingExceededError`, `isCngError`, `VERSION`.
@@ -922,7 +1091,7 @@ be reworded.**
 
 | code | retryable | what the UI should say / do |
 |---|---|---|
-| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. |
+| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. Two sub-cases carry a `context.reason` and are **not** retryable in the usual sense: `'file-changed'` (retryable, but only after a re-plan — see `createPlanCache`) and `'schema'` (`retryable: false`, `context.column`) for a read of a column the file does not have, which no second attempt can fix and which the engine therefore does not retry. |
 | `DATASET_UNSUPPORTED` | no | Design call #8's graceful refusal. "Downloads aren't supported for raster/zarr data." Names what was found. |
 | `DATASET_NO_GEOMETRY_COLUMN` | no | "This table has no geometry column." |
 | `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. |
@@ -985,6 +1154,11 @@ Inside a bundler this is not optional hygiene: `import(CDN.hyparquet)` is a
 runtime-computed specifier no bundler can rewrite, so without injection a
 bundled app that already has hyparquet runs a second copy off the network.
 
+On the CDN path, a **failed** load is not remembered: it rejects with a
+retryable `CngError` (`NETWORK`, the import failure as `cause`) and the next
+`estimate()`/`download()` tries again. It used to keep the rejection, so one
+CDN hiccup made every later call fail until the page was reloaded.
+
 ---
 
 ## Gotchas
@@ -1041,6 +1215,37 @@ buffer rather than throwing something legible.
 
 Which this package does internally. Chrome serializes concurrent reads of one
 URL behind its cache lock: **2.1 s → 0.4 s for the same eight reads**, measured.
+
+### A file's size is not what `HEAD` says
+
+A parquet reader needs the file's length to find the footer, and `HEAD` is
+the obvious way to ask. On **GitHub Pages** the answer is the length of the
+file's *gzip encoding* (`Content-Encoding: gzip`: 19,030,300 for a file of
+20,409,030 bytes, measured on the Portolan registry's index), a header a
+script cannot read cross-origin and an encoding it cannot decline. The footer
+is then looked for in the wrong place: `parquet file invalid (footer != PAR1)`.
+
+A request that carries a `Range` is served unencoded, so a parquet file is
+never **opened** with a `HEAD` here — a data file, or a collection-mirror
+being enumerated. `remoteByteLength(url, fetch)` asks for one byte
+(`Range: bytes=0-0`) and reads the total from `Content-Range`; where a host
+does not expose that header to scripts — GitHub Pages again — it asks for
+`bytes=0-` and reads `Content-Length`, which is always readable, then drops
+the body. One request where there used to be one; two on such a host.
+
+Give `remoteByteLength` the plain `fetch`. A wrapper that reads a whole body
+before returning (this package's own `requestTimeoutMs` does) turns the
+second step into a download of the file; `{ timeoutMs }` bounds the wait for
+headers instead.
+
+**One `HEAD` is left**, on purpose: the raw passthrough (`parquet-raw`) sizes
+a file that declares no size with a `HEAD`. Nothing is opened at that size —
+it feeds the estimate and the ceiling — and a failure there is already
+"size unknown", not an error. On a host that gzip-encodes, that figure is the
+encoded length: about 7% low for the registry's index.
+
+If you write your own reader with hyparquet, pass it `byteLength` found this
+way: given a length, `asyncBufferFromUrl` makes no `HEAD` of its own.
 
 ### A Portolan `partition:glob` is an `s3://` URI
 

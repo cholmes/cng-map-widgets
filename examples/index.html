@@ -276,6 +276,99 @@
     </div>
   </div>
 
+  <div class="card">
+    <img class="shot" src="timeline-firms/screenshot.png" alt="A dark map of Africa and south Asia covered in cells coloured from blue to red by how many fires were detected in the last week, above a timeline of daily bars with the last five days selected." loading="lazy" />
+    <div class="body">
+      <h3><a href="timeline-firms/index.html">timeline-firms</a></h3>
+      <p>
+        Twenty-six years of NASA fire detections under a timeline. The data is 29 tile archives
+        &mdash; one a year, a rolling week, a monthly overview &mdash; and the timeline loads the two
+        or three the view needs. Drag the selection and the map re-colours without fetching anything;
+        zoom the track out and it turns from days to months; press play. What is not loaded is hatched,
+        never drawn as zero.
+      </p>
+      <div class="links">
+        <a href="timeline-firms/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="timeline-firms/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/timeline</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <img class="shot" src="catalog-search/screenshot.png" alt="A map of Berlin covered in green dots for trees, with a search panel listing collections found for the word Bäume in the Portolan registry, one of them added." loading="lazy" />
+    <div class="body">
+      <h3><a href="catalog-search/index.html">catalog-search</a></h3>
+      <p>
+        Search every collection in the Portolan registry, in the browser. The registry publishes its
+        index as one 20&nbsp;MB parquet file; a search reads the 2&nbsp;MB of it that holds titles,
+        descriptions and extents, and nothing else. Narrow by words, by the map view, by catalog or
+        licence, then add what you find to the map &mdash; and where a collection is a table or an
+        archive with nothing to draw, the result says so.
+      </p>
+      <div class="links">
+        <a href="catalog-search/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="catalog-search/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/extract-core</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <img class="shot" src="imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail and an Add to map button." loading="lazy" />
+    <div class="body">
+      <h3><a href="imagery-search/index.html">imagery-search</a></h3>
+      <p>
+        Find satellite and aerial scenes with no search server: the collection's published
+        STAC-GeoParquet index is read straight from object storage, pruned by the map view, a date
+        range and properties such as cloud cover. Footprints appear on the map; one click adds a
+        scene as a layer. The same page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
+        almost nothing about how they are published.
+      </p>
+      <div class="links">
+        <a href="imagery-search/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="imagery-search/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/extract-core</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <img class="shot" src="layers-demo/screenshot.png" alt="A map of Jamaica with a satellite image, parish boundaries and a drawn box, and a layer panel listing all three." loading="lazy" />
+    <div class="body">
+      <h3><a href="layers-demo/index.html">layers-demo</a></h3>
+      <p>
+        One stack, three kinds of layer: a satellite image read straight from object storage and
+        reprojected in the browser, vector tiles drawn with their collection's own style, and a
+        GeoJSON box. A panel toggles, fades, reorders and removes them, and adds more from a pasted
+        URL &mdash; a STAC collection, a PMTiles archive, a GeoTIFF.
+      </p>
+      <div class="links">
+        <a href="layers-demo/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="layers-demo/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
 </div>
 
 <h2>Verifying them yourself</h2>
@@ -295,6 +388,10 @@
     <tr><td><code>node examples/firms-explorer/verify.mjs 8000</code></td><td>Collection-JSON resolution, partition pruning, and a real download from a 632M-row table.</td></tr>
     <tr><td><code>node examples/s2-footprints/verify.mjs 8000</code></td><td>The ceiling refusal, <code>acceptCeiling()</code>, and the default column projection.</td></tr>
     <tr><td><code>node examples/raster-demo/verify.mjs 8000</code></td><td>A COG header read, band selection, the raster size estimate, and a real clipped GeoTIFF.</td></tr>
+    <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, and the credits owed.</td></tr>
+    <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added and its pixels on the map.</td></tr>
+    <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer.</td></tr>
+    <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>
   </tbody>
 </table>
 

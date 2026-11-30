@@ -1,11 +1,63 @@
 // @cngeo/maplibre -- public entry point.
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.4.0';
 
 export { GeocoderControl } from './geocoder-control.js';
 export { addAreaLayer } from './area-layer.js';
 export { viewportProvider } from './viewport.js';
 export { fitAreaBounds } from './fit-bounds.js';
+export { LayerManager, registerLayerRenderer } from './layer-manager.js';
+export { PMTILES_CDN, loadPmtiles, setPmtilesModules, clearPmtilesModules } from './pmtiles-loader.js';
+export { loadTimeline, setTimelineModules, clearTimelineModules, TIMELINE_REQUIRED_EXPORTS } from './timeline-loader.js';
+export { pmtilesChunkFormat, describePmtilesChunk } from './timeline/pmtiles-chunk-format.js';
+export { timelineFromMetadata } from './timeline/pmtiles-meta.js';
+export { planStyle, defaultVectorStyle, opacityPaint } from './renderers/style-plan.js';
+export { attributionHtml, sanitizeAttributionHtml } from './layer-attribution.js';
+export { LayerControl } from './layer-control.js';
+export { createControlAdapter, applyPanelOrder } from './layer-control-adapter.js';
+export { urlAddProvider, specsFromUrl, addFromUrl } from './add-providers.js';
+export {
+  LAYER_CONTROL_VERSION,
+  LAYER_CONTROL_CDN,
+  loadLayerControl,
+  setLayerControlModules,
+  clearLayerControlModules,
+} from './layer-control-loader.js';
+
+// The built-in renderers. Registered as a side effect of importing this
+// module (the way @cngeo/extract-core registers its built-in formats), so a
+// `new LayerManager(map)` can draw every kind out of the box. Importing a
+// renderer loads none of its dependencies: pmtiles and the deck.gl bundle are
+// fetched the first time a layer of that kind is added.
+import { registerLayerRenderer } from './layer-manager.js';
+import { pmtilesVectorRenderer } from './renderers/pmtiles-vector.js';
+import { geojsonRenderer } from './renderers/geojson.js';
+import { cogRenderer } from './renderers/cog.js';
+import { timelineRenderer } from './timeline/timeline-renderer.js';
+
+registerLayerRenderer('pmtiles-vector', pmtilesVectorRenderer);
+registerLayerRenderer('geojson', geojsonRenderer);
+registerLayerRenderer('cog', cogRenderer);
+// `@cngeo/timeline` itself is fetched only when a timeline layer is added.
+registerLayerRenderer('timeline', timelineRenderer);
+export { registerChunkFormat } from './timeline/timeline-renderer.js';
+export { TimelineControl } from './timeline-control.js';
+export { createTimelineModel, timelineStatusOf, presetsFor, inputsFor, selectionTotal, notLoadedBuckets } from './timeline-model.js';
+export {
+  DECK_BUNDLE_URL,
+  DECK_REQUIRED_EXPORTS,
+  APPROX_BYTES,
+  loadDeck,
+  setDeckModules,
+  clearDeckModules,
+  deckSupport,
+} from './deck-loader.js';
+export { utmDefinition, registerKnownProjections, KNOWN_UTM_CODES } from './projections.js';
+export { decodePoolFor, canStartBlobWorker } from './decode-pool.js';
+export { ImagerySearchControl, FOOTPRINTS_SOURCE, FOOTPRINTS_FILL, FOOTPRINTS_LINE } from './imagery-search-control.js';
+export { CatalogSearchControl, catalogAddProvider, KIND_LABELS, EXTENT_SOURCE, EXTENT_FILL, EXTENT_LINE } from './catalog-search-control.js';
+export { createCatalogSearchModel, catalogStatusOf, extentsGeoJson } from './catalog-search-model.js';
+export { createImagerySearchModel, footprintsGeoJson, areaFromBounds, whereFromFilters, statusOf, defaultTimeWindow } from './imagery-search-model.js';
 export {
   createDrawTool,
   rectangleRingFromCorners,

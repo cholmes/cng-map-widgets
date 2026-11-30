@@ -9,7 +9,7 @@
 // dependencies and makes zero network requests, so the externalize-to-CDN
 // question (§4.2) does not apply to this package at all.
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.4.0';
 
 export { AREA_VERSION, generateAreaId, buildArea, validateArea, toAreaDocument, fromAreaDocument } from './area.js';
 export {
@@ -28,6 +28,7 @@ export { visvalingamRing, ringArea, simplifyToVertexCeiling, vertexCount, totalA
 export { visvalingamRingAsync, simplifyToVertexCeilingAsync } from './simplify-async.js';
 export { yieldToMain, forEachChunked } from './yield.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from './errors.js';
+export { LAYER_SPEC, LAYER_KINDS, RENDERABLE_KINDS, validateLayerSpec, layerSlug } from './layer.js';
 
 // §O11: a runtime singleton guard so two different `@cngeo/spec` versions
 // loaded on one zero-build page don't silently diverge on `instanceof`
