@@ -567,10 +567,20 @@ off by default.
    §12's local-validation path work.
 3. **Every array parallel to row groups has `row_groups.num_rows.length`
    entries.** A length mismatch invalidates the document.
-4. **An index never changes an answer, only its cost.** Anything an index does
-   not carry degrades to "read more" or "fall back to the footer". A client
-   that cannot satisfy a query from the index MUST read the footer, never
-   return a narrower answer.
+4. **With an index, the ROWS returned are always identical to the footer
+   path's.** Anything an index does not carry degrades to "read more" or
+   "fall back to the footer" — never to a narrower, wrong answer. A client
+   that cannot satisfy a query from the index MUST read the footer instead.
+   **`prune`, `rows`, `rowGroups` and `readBytes` are identical to the
+   footer path's only when the index carries the same statistics as the
+   footer for the columns a filter actually uses.** A publisher MAY narrow
+   `--stats` to fewer columns than the footer effectively offers; pruning is
+   then correspondingly WEAKER through the index (more row groups read,
+   `no-statistics` may be raised where the footer path would not raise it),
+   and — because `readBytes`/`rows` feed the ceiling check — a request that
+   the footer path would pass could trip a ceiling through the index path
+   that a narrower `--stats` made it unable to prune. (2026-11-30: this rule
+   previously said "only its cost", full stop; corrected after review.)
 5. **An index is derived data.** It MUST be reproducible from the parquet
    file's footer alone (`geometry.bbox_split` excepted), so anyone can audit
    or regenerate it.

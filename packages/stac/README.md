@@ -222,9 +222,12 @@ part's footer opened blindly.
 (`spec-draft/parquet-sidecar.md`) is a small JSON document beside a parquet
 file carrying the slice of its footer a range-reading client needs: on
 Sentinel-2's 2025 part, 0.4 MB and one request in place of 7.9 MB and three.
-The answer does not change — `plan.prune`, the scenes and their order are
-identical — and `plan.metadataSource` (`'footer' | 'index' | 'mixed'`) says
-which was used. Both `warm()` and `search()` plan from the same thing,
+The scenes and their order are always identical. `plan.prune` is identical
+too only when the index carries the same statistics as the footer for the
+columns this search reads — a publisher may narrow `--stats`, in which
+case pruning through the index is correspondingly weaker (more read,
+possibly a `no-statistics` the footer path would not raise). `plan.metadataSource`
+(`'footer' | 'index' | 'mixed'`) says which was used. Both `warm()` and `search()` plan from the same thing,
 because `warm()` passes the columns a search reads and an index is used only
 where it covers them.
 

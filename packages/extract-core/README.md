@@ -676,10 +676,16 @@ Nothing is guessed and nothing is speculative: a part uses an index only
 where one is declared (see [Partition enumeration](#partition-enumeration)),
 and a dataset that declares none makes exactly the requests it always made.
 
-The invariant, and the thing the tests defend: **an index never changes an
-answer, only its cost.** For the same query, `prune`, `rows`, `readBytes`,
-`rowGroups`, `columns` and the rows themselves are identical either way;
-`metadataSource` and the request log are what differ.
+The invariant, and the thing the tests defend: **with an index, the ROWS
+returned are always identical to the footer path's.** `prune`, `rows`,
+`readBytes`, `rowGroups` and `columns` are identical too only when the
+index carries the same statistics as the footer for the columns the query
+actually uses — a publisher may narrow `--stats` to fewer columns, in which
+case pruning through the index is correspondingly weaker (more row groups
+read, a `no-statistics` warning the footer path would not raise), and
+`readBytes`/`rows` could trip a ceiling the footer path would pass.
+`metadataSource` and the request log are what differ when nothing was
+narrowed.
 
 ```js
 const est = await estimate(dataset, area, filter, { fetch, cache });

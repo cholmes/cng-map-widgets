@@ -365,8 +365,9 @@ export class ImagerySearch {
    * resolves `{ scenes: [], superseded: true }`.
    *
    * `sort` and `limit` apply to what was READ, and a read is bounded by
-   * `scanLimit` matching rows: rows come in file order, so the newest N cannot
-   * be had without reading every match. `partial: true` says the read stopped
+   * `scanLimit` matching rows: rows come in COMPLETION order (this search
+   * reads with `deliveryOrder: 'completion'`, not file order), so the
+   * newest N cannot be had without reading every match. `partial: true` says the read stopped
    * at `scanLimit` and the order is over that subset only -- narrow the area or
    * the dates. `truncated` says there were more matches than `scenes` returned.
    *

@@ -429,10 +429,14 @@ source: {
       // Optional: a published index of that file's footer (`cng-pqidx/1.0`,
       // spec-draft/parquet-sidecar.md). One small document instead of the
       // footer -- 0.4 MB against 7.9 MB on Sentinel-2's 2025 part -- and
-      // the SAME answer: `est.prune`, `est.rows`, `est.readBytes` and the
-      // rows are unchanged, `est.metadataSource` says `'index'`. It may be
-      // on another host; its offsets are absolute. `null` means "there is
-      // none, do not look", which is also what omitting it means.
+      // the rows are always IDENTICAL, `est.metadataSource` says `'index'`.
+      // `est.prune`/`est.rows`/`est.readBytes` are unchanged too ONLY when
+      // the index carries the same statistics as the footer for the columns
+      // the filter uses -- a publisher may narrow `--stats`, in which case
+      // pruning through the index is correspondingly weaker (more read,
+      // possibly a `no-statistics` the footer path would not raise). It may
+      // be on another host; its offsets are absolute. `null` means "there
+      // is none, do not look", which is also what omitting it means.
       indexUrl: 'https://…/a.pqidx.json' },
   ],
 }
@@ -858,9 +862,10 @@ Hard rules:
   spec-draft/parquet-sidecar.md): one small JSON document carrying the
   column-chunk byte ranges and per-row-group statistics a plan needs, in
   place of the footer — 0.4 MB against 7.9 MB on Sentinel-2's 2025 part, one
-  request instead of three. The answer does not change, only its cost, and
-  `plan.metadataSource` (`'footer' | 'index' | 'mixed'`) says which was
-  used. A collection's items declare theirs as an asset with
+  request instead of three. The rows returned never change; what can change
+  is pruning cost when the index carries fewer statistics than the footer
+  for the columns searched, and `plan.metadataSource`
+  (`'footer' | 'index' | 'mixed'`) says which was used. A collection's items declare theirs as an asset with
   `roles: ['index']` bound by `cng:indexes`, which costs no extra request
   because the item document is fetched anyway. For a collection that
   declares none — every published one today — supply them yourself:
