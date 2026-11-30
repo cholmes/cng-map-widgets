@@ -44,7 +44,12 @@
 //      and the sum of num_rows equals the footer's num_rows.
 //   4. Round-trip: metadata rebuilt from the document just written/checked
 //      plans the SAME [offset, offset+length) read range, for every row
-//      group and every covered leaf, as the real footer.
+//      group and every covered leaf, as the real footer -- AND carries the
+//      SAME min_value/max_value/null_count for every leaf named in
+//      coverage.statistics (Date vs ISO-string compared by epoch ms, as
+//      prune.js's toEpochMs does), AND the same geometry.bbox per row
+//      group as the footer's own GeospatialStatistics, when geometry is
+//      carried.
 //   5. No chunk carries file_path (hyparquet refuses those outright) --
 //      enforced by indexFromMetadata() itself.
 //   6. file.byte_length matches the source's real size, and -- for a URL --
@@ -62,6 +67,7 @@ import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata } from '../packages/extract-core/src/parquet-index.js';
 import { remoteByteLength } from '../packages/extract-core/src/parquet-io.js';
+import { toEpochMs } from '../packages/extract-core/src/prune.js';
 
 const GENERATOR = 'cng-make-parquet-index/0.1.0';
 
@@ -179,6 +185,61 @@ function verifyRoundTrip(index, realMetadata) {
       const realEnd = realStart + r.total_compressed_size;
       const gotEnd = gotStart + g2.total_compressed_size;
       if (gotEnd !== realEnd) throw new Error(`row group ${g}, leaf "${path}": read-range END ${gotEnd} !== footer's ${realEnd}`);
+    }
+  }
+
+  // #4b (finding 6): the STATISTICS this index claims to carry, compared
+  // against the real footer's, for every leaf whose top-level column is
+  // named in `coverage.statistics`. A statistic revived from JSON is not
+  // always the SAME JS TYPE as hyparquet's own parse hands back for the
+  // real footer -- a timestamp round-trips as an ISO string here but as a
+  // `Date` from the real footer (`indexFromMetadata`'s `jsonableStat`) --
+  // so values are compared via `toEpochMs` (the exact equivalence
+  // `prune.js` itself relies on for the same reason) wherever either side
+  // can be read as a time, and by `===` otherwise.
+  const statEqual = (a, b) => {
+    if (a === undefined || a === null || b === undefined || b === null) return (a ?? null) === (b ?? null);
+    const ta = toEpochMs(a);
+    const tb = toEpochMs(b);
+    if (ta !== null && tb !== null) return ta === tb;
+    return a === b;
+  };
+  const statsColumns = new Set(index.coverage.statistics ?? []);
+  for (let g = 0; g < n; g++) {
+    const real = new Map(realMetadata.row_groups[g].columns.map((c) => [c.meta_data.path_in_schema.join('.'), c.meta_data]));
+    const got = new Map(rebuilt.row_groups[g].columns.map((c) => [c.meta_data.path_in_schema.join('.'), c.meta_data]));
+    for (const [path, r] of real) {
+      if (!statsColumns.has(path.split('.')[0])) continue;
+      const g2 = got.get(path);
+      if (!g2) continue; // not covered: nothing to compare, same as #4
+      if (!statEqual(r.statistics?.min_value, g2.statistics?.min_value)) {
+        throw new Error(`row group ${g}, leaf "${path}": min_value ${JSON.stringify(g2.statistics?.min_value)} !== footer's ${JSON.stringify(r.statistics?.min_value)}`);
+      }
+      if (!statEqual(r.statistics?.max_value, g2.statistics?.max_value)) {
+        throw new Error(`row group ${g}, leaf "${path}": max_value ${JSON.stringify(g2.statistics?.max_value)} !== footer's ${JSON.stringify(r.statistics?.max_value)}`);
+      }
+      const realNull = r.statistics?.null_count === undefined ? undefined : Number(r.statistics.null_count);
+      const gotNull = g2.statistics?.null_count === undefined ? undefined : Number(g2.statistics.null_count);
+      if (realNull !== gotNull) {
+        throw new Error(`row group ${g}, leaf "${path}": null_count ${gotNull} !== footer's ${realNull}`);
+      }
+    }
+  }
+
+  // #4c (finding 6): `geometry.bbox` against the real footer's native
+  // GeospatialStatistics, per row group.
+  if (index.geometry) {
+    for (let g = 0; g < n; g++) {
+      const real = new Map(realMetadata.row_groups[g].columns.map((c) => [c.meta_data.path_in_schema.join('.'), c.meta_data]));
+      const realGeo = real.get(index.geometry.column)?.geospatial_statistics?.bbox;
+      const realBbox = realGeo ? [realGeo.xmin, realGeo.ymin, realGeo.xmax, realGeo.ymax] : null;
+      const gotBbox = index.geometry.bbox[g] ?? null;
+      const bboxEqual =
+        (realBbox === null && gotBbox === null) ||
+        (Array.isArray(realBbox) && Array.isArray(gotBbox) && realBbox.length === 4 && realBbox.every((v, i) => v === gotBbox[i]));
+      if (!bboxEqual) {
+        throw new Error(`row group ${g}: geometry.bbox ${JSON.stringify(gotBbox)} !== footer's GeospatialStatistics ${JSON.stringify(realBbox)}`);
+      }
     }
   }
 }

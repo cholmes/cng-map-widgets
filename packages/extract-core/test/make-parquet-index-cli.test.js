@@ -101,6 +101,70 @@ test('make-parquet-index.mjs --check fails (exit 1) when the index disagrees wit
   });
 });
 
+// Reviewer finding 6: `--check` (and the generator's own round-trip check)
+// only ever compared byte RANGES against the real footer -- never the
+// min/max/null_count statistics a column actually carries, nor a
+// geometry's per-row-group bbox. A corrupted statistic (hand-edited, or a
+// bug in a future generator change) passed `--check` silently.
+
+function buildStatsFixtureBytes() {
+  const rows = [];
+  for (let g = 0; g < 3; g++) {
+    for (let r = 0; r < 4; r++) rows.push({ id: `g${g}-r${r}`, n: g * 10 + r, geom: { type: 'Point', coordinates: [g, r] } });
+  }
+  const schema = [
+    { name: 'schema', num_children: 3 },
+    { type: 'BYTE_ARRAY', repetition_type: 'OPTIONAL', name: 'id', converted_type: 'UTF8' },
+    { type: 'INT32', repetition_type: 'OPTIONAL', name: 'n' },
+    { type: 'BYTE_ARRAY', repetition_type: 'OPTIONAL', name: 'geom', logical_type: { type: 'GEOMETRY' } },
+  ];
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'id', data: rows.map((r) => r.id) },
+      { name: 'n', data: rows.map((r) => r.n) },
+      { name: 'geom', data: rows.map((r) => r.geom) },
+    ],
+    schema,
+    rowGroupSize: 4,
+    createdBy: 'cng-pqidx CLI stats-check fixture',
+  });
+  return new Uint8Array(buffer);
+}
+
+test('make-parquet-index.mjs --check catches a hand-corrupted statistic', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,n,geom', '--stats', 'n', '--out', outPath]);
+
+    // Sanity: the honest index passes.
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.columns.find((c) => c.path === 'n').min[0] += 1000; // corrupt a min_value
+    writeFileSync(outPath, JSON.stringify(doc));
+
+    assert.throws(() => execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' }));
+  });
+});
+
+test('make-parquet-index.mjs --check catches a hand-corrupted geometry.bbox', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,n,geom', '--out', outPath]);
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    assert.ok(doc.geometry, 'the fixture\'s geom column was auto-detected as the geometry');
+    doc.geometry.bbox[0] = [-999, -999, 999, 999]; // corrupt row group 0's bbox
+    writeFileSync(outPath, JSON.stringify(doc));
+
+    assert.throws(() => execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' }));
+  });
+});
+
 test('make-parquet-index.mjs refuses a column that does not exist in the footer', async () => {
   await withTmpDir((dir) => {
     const parquetPath = join(dir, 'fixture.parquet');
