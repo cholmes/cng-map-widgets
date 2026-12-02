@@ -42,19 +42,26 @@ async function startWorker() {
     waiter = null;
     w.resolve(outbox.splice(i, 1)[0]);
   };
-  globalThis.self = {
+  // One scope object per worker, installed as `self` only for the moment
+  // the body is evaluated -- the body captures it (`const scope = self`),
+  // so two workers can coexist here the way two dedicated workers would
+  // in a page. Reading `self` per call made the first worker post into
+  // whichever scope was installed last.
+  const scope = {
     postMessage: (msg) => deliver(msg),
     onmessage: null,
   };
+  globalThis.self = scope;
 
   // Unique per call: Node caches `data:` modules by URL, and the body
-  // installs `self.onmessage` on evaluation.
+  // installs `scope.onmessage` on evaluation.
   const src = `${gpkgOpfsWorkerSource()}\n// ${Math.random()}`;
   await import('data:text/javascript;base64,' + Buffer.from(src).toString('base64'));
 
   return {
+    scope,
     send(msg) {
-      globalThis.self.onmessage({ data: msg });
+      scope.onmessage({ data: msg });
     },
     /** Resolves on the first queued message of any of `types` -- or on an
      *  `error`, always, so a failing worker shows up as a failing
@@ -152,29 +159,111 @@ test('open() installs the pool, runs the setup SQL and prepares the insert', asy
   assert.deepEqual(log.binds[0], ['features']);
 });
 
-test('open() sweeps a crashed session’s leftover VFS directory but not a locked one', async () => {
+/** A leftover VFS directory as a crashed session leaves it: a claim file
+ *  nobody holds any more, and a pool slot. */
+async function staleVfsDir(root, name, { withClaim = true } = {}) {
+  const dir = await root.getDirectoryHandle(name, { create: true });
+  if (withClaim) await dir.getFileHandle('.cng-claim', { create: true });
+  const opaque = await dir.getDirectoryHandle('.opaque', { create: true });
+  await opaque.getFileHandle('sahpool-slot-0', { create: true });
+  return dir;
+}
+
+test('open() sweeps a crashed session’s leftover VFS directory but not a live one', async () => {
   const log = installFakeOpfs();
-  // A crashed session's directory...
-  const stale = await log.root.getDirectoryHandle('.cng-gpkg-crashed', { create: true });
-  const staleOpaque = await stale.getDirectoryHandle('.opaque', { create: true });
-  await staleOpaque.getFileHandle('sahpool-slot-0', { create: true });
-  // ...one belonging to a writer running right now, whose files are
-  // locked by its sync access handles...
-  const live = await log.root.getDirectoryHandle('.cng-gpkg-live', { create: true });
-  const liveOpaque = await live.getDirectoryHandle('.opaque', { create: true });
-  const lockedFile = await liveOpaque.getFileHandle('sahpool-slot-0', { create: true });
-  await lockedFile.createSyncAccessHandle();
-  // ...and somebody else's directory entirely.
+  // A crashed session's directory: its claim file is there and unheld.
+  await staleVfsDir(log.root, '.cng-gpkg-crashed');
+  // One belonging to a writer running right now, which holds its claim.
+  const live = await staleVfsDir(log.root, '.cng-gpkg-live');
+  const liveClaim = await (await live.getFileHandle('.cng-claim')).createSyncAccessHandle();
+  // One with no claim file at all -- a writer between creating its
+  // directory and claiming it, or a build older than this scheme. Not
+  // worth risking a live download for, so it is skipped and REPORTED.
+  await staleVfsDir(log.root, '.cng-gpkg-unclaimed', { withClaim: false });
+  // And somebody else's directory entirely.
   await log.root.getDirectoryHandle('.other-app', { create: true });
 
   const worker = await startWorker();
   worker.send(openMessage());
   const reply = await worker.next('open');
 
-  assert.deepEqual(reply.swept, ['.cng-gpkg-crashed']);
+  assert.deepEqual(reply.swept, ['.cng-gpkg-crashed'], reply.message);
   assert.equal(log.root.entries.has('.cng-gpkg-crashed'), false);
   assert.equal(log.root.entries.has('.cng-gpkg-live'), true, 'a live writer’s directory is left alone');
+  assert.equal(log.root.entries.has('.cng-gpkg-unclaimed'), true, 'and so is one that has not claimed itself yet');
+  assert.deepEqual(
+    reply.skipped.slice().sort((a, b) => a.name.localeCompare(b.name)),
+    [
+      { name: '.cng-gpkg-live', reason: 'in-use' },
+      { name: '.cng-gpkg-unclaimed', reason: 'no-claim' },
+    ],
+    'a leak that was left behind is visible, not silent',
+  );
   assert.equal(log.root.entries.has('.other-app'), true);
+  liveClaim.close();
+});
+
+test('a writer holds its claim from before the pool is installed until cleanup', async () => {
+  // The window this closes: `installOpfsSAHPoolVfs()` creates the
+  // directory and `.opaque` and only THEN acquires its handles, both
+  // async. A sweep running in that window -- another tab, or a second
+  // download in this page -- would delete a live writer's directory. So
+  // the claim is taken before the pool is installed, and the directory
+  // never exists unclaimed.
+  const log = installFakeOpfs();
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+
+  const dir = log.root.entries.get('.cng-gpkg-test1');
+  const claimFile = dir.entries.get('.cng-claim');
+  assert.ok(claimFile, 'the claim file exists');
+  assert.equal(claimFile.locked, true, 'and is held');
+
+  // Released by cleanup -- it must be, or `removeVfs()`'s recursive
+  // delete would trip over it and leave the directory behind.
+  worker.send({ t: 'abort' });
+  await worker.next('abort');
+  assert.equal(log.root.entries.has('.cng-gpkg-test1'), false);
+});
+
+test('two writers in one page do not sweep each other', async () => {
+  // The case the original PR listed as untested. Each gets its own VFS
+  // name and directory; what makes that safe is the claim, since each
+  // worker's `open()` sweeps everything matching the prefix.
+  const log = installFakeOpfs();
+  const first = await startWorker();
+  first.send(openMessage({ vfsName: 'cng-gpkg-one', dbPath: '/one.gpkg' }));
+  const firstOpen = await first.next('open');
+  assert.equal(firstOpen.ok, true, firstOpen.message);
+
+  const second = await startWorker();
+  second.send(openMessage({ vfsName: 'cng-gpkg-two', dbPath: '/two.gpkg' }));
+  const secondOpen = await second.next('open');
+  assert.equal(secondOpen.ok, true, secondOpen.message);
+
+  assert.deepEqual(secondOpen.swept, [], 'the second writer swept nothing');
+  assert.deepEqual(secondOpen.skipped, [{ name: '.cng-gpkg-one', reason: 'in-use' }]);
+  assert.equal(log.root.entries.has('.cng-gpkg-one'), true, 'the first writer’s directory survived');
+  assert.equal(log.root.entries.has('.cng-gpkg-two'), true);
+
+  // Both still work, and each finishes with its own database.
+  first.send({ t: 'rows', seq: 1, rowWidth: 2, values: [new Uint8Array([1]), 'a'] });
+  assert.deepEqual(await first.next('rows'), { t: 'rows', seq: 1 });
+  second.send({ t: 'rows', seq: 1, rowWidth: 2, values: [new Uint8Array([2]), 'b'] });
+  assert.deepEqual(await second.next('rows'), { t: 'rows', seq: 1 });
+
+  first.send(finishMessage(64 * 1024));
+  const firstFinish = await first.collect();
+  assert.equal(firstFinish.finish.via, 'slice');
+  // The first one leaving does not disturb the second.
+  assert.equal(log.root.entries.has('.cng-gpkg-one'), false);
+  assert.equal(log.root.entries.has('.cng-gpkg-two'), true);
+
+  second.send(finishMessage(64 * 1024));
+  const secondFinish = await second.collect();
+  assert.equal(secondFinish.finish.via, 'slice');
+  assert.equal(log.root.entries.has('.cng-gpkg-two'), false);
 });
 
 test('rows are bound one batch per transaction, straight from the flat array', async () => {

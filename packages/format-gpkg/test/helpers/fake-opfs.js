@@ -30,6 +30,16 @@ class FakeFileHandle {
   }
 
   async createSyncAccessHandle() {
+    // A real OPFS allows exactly ONE sync access handle per file and
+    // rejects the second with NoModificationAllowedError. That is the
+    // whole basis of the sweep's claim-file interlock -- "can I take this
+    // directory's claim?" means "is nobody else holding it?" -- so the
+    // fake has to refuse it too, or every such test passes vacuously.
+    if (this.locked) {
+      const err = new Error(`a sync access handle is already open on ${this.name}`);
+      err.name = 'NoModificationAllowedError';
+      throw err;
+    }
     this.locked = true;
     const self = this;
     return {
@@ -190,10 +200,26 @@ export function installFakeOpfs(opts = {}) {
       const opaque = await dir.getDirectoryHandle('.opaque', { create: true });
       // Pre-create the pool's slots, like the real thing: unused ones are
       // all-zero headers the worker's search must skip over.
+      //
+      // And LOCK each one with a sync access handle, which is what the
+      // real `acquireAccessHandles()` does and what makes `getFile()`
+      // throw until the VFS is paused. Without this the fake let the
+      // worker read pool files it could not have read in a browser, and
+      // the sweep's interlock could only be tested against a lock placed
+      // by hand.
+      /** @type {any[]} */
+      const slotHandles = [];
       for (let i = 0; i < (options.initialCapacity || 2) + (opts.extraPoolFiles || 0); i++) {
         const f = await opaque.getFileHandle('sahpool-slot-' + i, { create: true });
         f.bytes = new Uint8Array(SECTOR);
+        slotHandles.push({ file: f, sah: await f.createSyncAccessHandle() });
       }
+      const releaseSlots = async () => {
+        for (const s of slotHandles) s.sah.close();
+      };
+      const reacquireSlots = async () => {
+        for (const s of slotHandles) s.sah = await s.file.createSyncAccessHandle();
+      };
       let paused = false;
       const pool = {
         vfsName: options.name,
@@ -251,10 +277,15 @@ export function installFakeOpfs(opts = {}) {
         pauseVfs() {
           if (opts.failOnPause) throw new Error('cannot pause');
           paused = true;
+          // Synchronous in the real thing too (`releaseAccessHandles()`),
+          // which is why `findPoolFile()` can read the pool file straight
+          // after.
+          releaseSlots();
           return pool;
         },
         async unpauseVfs() {
           paused = false;
+          await reacquireSlots();
           return pool;
         },
         unlink(name) {
@@ -266,6 +297,10 @@ export function installFakeOpfs(opts = {}) {
           return fakeDatabaseBytes(opts.pageCount ?? 3);
         },
         async removeVfs() {
+          // The real one releases its handles first, then deletes -- and
+          // the delete still fails if anything else in the tree is locked
+          // (our own claim file, if cleanup forgot to release it).
+          if (!paused) releaseSlots();
           await root.removeEntry(vfsDir, { recursive: true });
           return true;
         },

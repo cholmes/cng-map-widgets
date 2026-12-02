@@ -34,7 +34,9 @@
 //   <- { t: 'probe', ok, reason? }
 //   -> { t: 'open', sqliteUrl, vfsName, dbPath, sweepPrefix,
 //        openPragmas, setupSql, setupInserts, insertSql, initialCapacity }
-//   <- { t: 'open', ok: true, swept, sqliteVersion }
+//   -> { t: 'load', sqliteUrl }                       import only, no OPFS
+//   <- { t: 'load', ok: true, sqliteVersion }
+//   <- { t: 'open', ok: true, swept, skipped, sqliteVersion }
 //   -> { t: 'rows', seq, values, rowWidth }           geometry transferred
 //   <- { t: 'rows', seq }                             one batch in flight
 //   -> { t: 'finish', updates, pragmas, chunkSize }
@@ -69,16 +71,26 @@ import { SAH_HEADER_OFFSET_DATA, SQLITE_HEADER_BYTES, sahHeaderName, isSqliteHea
  * helpers it calls are declared ahead of it in the assembled source.
  */
 function gpkgOpfsWorkerBody() {
+  // Captured once, not read per call. In a real dedicated worker `self`
+  // is the global scope and this makes no difference; it is what lets two
+  // instances of this body coexist in ONE scope, which is how
+  // test/gpkg-opfs-worker.test.js runs two workers at a time to exercise
+  // concurrent downloads. Reading `self` dynamically made the first
+  // instance post into whichever scope was installed last.
+  const scope = self;
   /** @type {any} */ let sqlite3 = null;
   /** @type {any} */ let poolUtil = null;
   /** @type {any} */ let db = null;
   /** @type {any} */ let stmt = null;
+  /** The sync access handle on this VFS directory's `.cng-claim` file,
+   *  held for as long as this worker owns the database. See `claimVfsDir`. */
+  /** @type {any} */ let claim = null;
   let dbPath = '';
   let vfsDir = '';
   let chunkSeq = 0;
   const chunkAcks = new Map();
 
-  const post = (msg, transfer) => self.postMessage(msg, transfer || []);
+  const post = (msg, transfer) => scope.postMessage(msg, transfer || []);
 
   /**
    * Can this environment host an `opfs-sahpool` VFS? Deliberately does
@@ -120,32 +132,102 @@ function gpkgOpfsWorkerBody() {
     return { ok: true, reason: null };
   }
 
+  /** Closes a sync access handle, tolerating the older spec where
+   *  `close()` returned a promise. */
+  async function closeHandle(h) {
+    try {
+      const r = h.close();
+      if (r && typeof r.then === 'function') await r;
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /**
+   * Stakes this writer's claim on its VFS directory, BEFORE the pool is
+   * installed into it: creates the directory and holds a sync access
+   * handle on a `.cng-claim` file inside it for as long as this worker
+   * owns the database.
+   *
+   * This is the sweep's interlock, and it has to be ours rather than the
+   * pool's. `installOpfsSAHPoolVfs()` creates the directory and `.opaque`
+   * and only THEN acquires its handles (`reset()` -> `acquireAccessHandles()`,
+   * both async), so there is a window in which a live writer's directory
+   * exists with nothing locked in it -- and a concurrent sweep, in this
+   * page or another tab, would delete it. Relying on "removeEntry throws
+   * if something inside is locked" also risks a recursive delete that
+   * removes some entries before reaching the locked one.
+   *
+   * The claim file sits in the VFS root, not in `.opaque`, so the pool
+   * never sees it: `reset()` touches only `vfsDir` and `.opaque`, and
+   * `acquireAccessHandles()` iterates `.opaque` alone (verified against
+   * sqlite-wasm 3.54.1-build1).
+   */
+  async function claimVfsDir() {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle(vfsDir, { create: true });
+    const file = await dir.getFileHandle('.cng-claim', { create: true });
+    claim = await file.createSyncAccessHandle();
+  }
+
+  async function releaseClaim() {
+    if (!claim) return;
+    const h = claim;
+    claim = null;
+    await closeHandle(h);
+  }
+
   /**
    * Removes VFS directories a crashed or closed earlier session left in
    * OPFS. Each download uses a fresh, unique VFS name, so a leftover is
    * pure quota leak -- but one belonging to a download running right now
-   * in another tab (or another writer in this page) is still locked by
-   * its sync access handles, and `removeEntry` then throws. That throw is
-   * the interlock: swept only if removable.
+   * must be left strictly alone.
+   *
+   * The test is whether this worker can take that directory's claim file
+   * (see `claimVfsDir`). If a live writer holds it, `createSyncAccessHandle`
+   * throws and the directory is skipped. If the file is not there at all
+   * the directory is ALSO skipped: that is either a writer between
+   * creating its directory and claiming it, or a build older than this
+   * scheme, and neither is worth risking a live download for. Both end up
+   * in `skipped`, so the leak is visible rather than silent.
    */
   async function sweep(prefix) {
     const removed = [];
-    if (!prefix) return removed;
+    const skipped = [];
+    if (!prefix) return { removed, skipped };
     try {
       const root = await navigator.storage.getDirectory();
+      const names = [];
       for await (const entry of root.values()) {
         if (entry.kind !== 'directory' || !entry.name.startsWith(prefix)) continue;
+        if (entry.name === vfsDir) continue; // our own, just claimed
+        names.push(entry.name);
+      }
+      for (const name of names) {
+        let taken = null;
+        let reason = 'in-use';
         try {
-          await root.removeEntry(entry.name, { recursive: true });
-          removed.push(entry.name);
+          const dir = await root.getDirectoryHandle(name);
+          const file = await dir.getFileHandle('.cng-claim');
+          taken = await file.createSyncAccessHandle();
+        } catch (err) {
+          if (err && err.name === 'NotFoundError') reason = 'no-claim';
+          skipped.push({ name, reason });
+          continue;
+        }
+        // Nobody else holds the claim, so nobody else owns the directory.
+        await closeHandle(taken);
+        try {
+          await root.removeEntry(name, { recursive: true });
+          removed.push(name);
         } catch {
-          /* in use by a live writer, or not ours to take: leave it */
+          skipped.push({ name, reason: 'undeletable' });
         }
       }
     } catch {
       /* no OPFS, or no permission to enumerate: nothing to sweep */
     }
-    return removed;
+    return { removed, skipped };
   }
 
   /**
@@ -168,22 +250,26 @@ function gpkgOpfsWorkerBody() {
   }
 
   async function open(m) {
-    sqlite3 = await loadSqlite(m.sqliteUrl);
+    // sqlite-wasm's own default when `directory` is not given.
+    vfsDir = '.' + m.vfsName;
+    dbPath = m.dbPath;
+    // Claim BEFORE sweeping (so our own directory cannot be swept by a
+    // concurrent worker) and before installing the pool (so the directory
+    // never exists unclaimed).
+    await claimVfsDir();
     const swept = await sweep(m.sweepPrefix);
+    sqlite3 = await loadSqlite(m.sqliteUrl);
     poolUtil = await sqlite3.installOpfsSAHPoolVfs({
       name: m.vfsName,
       initialCapacity: m.initialCapacity || 2,
       clearOnInit: true,
     });
-    // sqlite-wasm's own default when `directory` is not given.
-    vfsDir = '.' + m.vfsName;
-    dbPath = m.dbPath;
     db = new poolUtil.OpfsSAHPoolDb(dbPath);
     for (const sql of m.openPragmas || []) db.exec(sql);
     for (const sql of m.setupSql) db.exec(sql);
     for (const pair of m.setupInserts) db.exec({ sql: pair[0], bind: pair[1] });
     stmt = db.prepare(m.insertSql);
-    return { swept, sqliteVersion: (sqlite3.version && sqlite3.version.libVersion) || null };
+    return { swept: swept.removed, skipped: swept.skipped, sqliteVersion: (sqlite3.version && sqlite3.version.libVersion) || null };
   }
 
   /** One batch, one transaction, bound straight from the flat array the
@@ -359,7 +445,22 @@ function gpkgOpfsWorkerBody() {
       /* ignore */
     }
     db = null;
-    if (!poolUtil) return;
+    // Before removeVfs(): its recursive delete of the VFS directory would
+    // otherwise trip over our own still-locked claim file and bail out
+    // ("failed with no recovery strategy"), leaving the leak this whole
+    // function exists to prevent.
+    await releaseClaim();
+    if (!poolUtil) {
+      // No pool, but `claimVfsDir()` may still have created the directory
+      // (an `open()` that failed between the claim and the install).
+      try {
+        const root = await navigator.storage.getDirectory();
+        await root.removeEntry(vfsDir, { recursive: true });
+      } catch {
+        /* never created, or already gone */
+      }
+      return;
+    }
     const pool = poolUtil;
     poolUtil = null;
     try {
@@ -385,7 +486,7 @@ function gpkgOpfsWorkerBody() {
     }
   }
 
-  self.onmessage = async (ev) => {
+  scope.onmessage = async (ev) => {
     const m = ev.data;
     try {
       if (m.t === 'probe') {

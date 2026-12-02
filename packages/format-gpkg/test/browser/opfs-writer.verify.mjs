@@ -294,6 +294,62 @@ window.__run = async ({ which, filename, batches, rowsPerBatch, vertices, abortA
   };
 };
 
+/*
+ * TWO GeoPackage writers at once in this page, each driven directly (the
+ * registry holds one plugin per format id, so download() cannot run two
+ * different ones concurrently -- but two of the SAME plugin is exactly
+ * the case worth testing, and open() is what the registry would call).
+ *
+ * The hazard: every worker's open() sweeps leftover .cng-gpkg-*
+ * directories, and installOpfsSAHPoolVfs() creates its directory before
+ * it acquires its handles. Without a claim held across that window, the
+ * second writer's sweep deletes the first writer's VFS.
+ */
+window.__concurrent = async () => {
+  const plugin = createGpkgOpfsFormat();
+  const mk = async (name, rows) => {
+    const handle = await (await opfsRoot()).getFileHandle(name, { create: true });
+    const sink = await fileSystemSink({ handle });
+    const sinkWriter = await sink.open();
+    const writer = await plugin.open({
+      writer: sinkWriter,
+      schema: SCHEMA,
+      geometryColumn: 'geometry',
+      crs: 'OGC:CRS84',
+      options: { layerName: 'features' },
+      attribution: [],
+    });
+    return { writer, sink, rows, name };
+  };
+
+  const a = await mk('concurrent-a.gpkg', 40);
+  const b = await mk('concurrent-b.gpkg', 70);
+  const vfsDirs = [a.writer._opfs.vfsName, b.writer._opfs.vfsName];
+
+  // Interleaved, so neither finishes before the other starts.
+  const batch = (n, tag) => ({
+    rows: n,
+    columns: { id: Array.from({ length: n }, (_, i) => tag + "-" + i), score: Array.from({ length: n }, (_, i) => i / 10) },
+    geometry: Array.from({ length: n }, (_, i) => polygonWkb(40, i)),
+  });
+  await a.writer.writeBatch(batch(a.rows, 'a'));
+  await b.writer.writeBatch(batch(b.rows, 'b'));
+  await a.writer.writeBatch(batch(a.rows, 'a2'));
+  await b.writer.writeBatch(batch(b.rows, 'b2'));
+
+  const ra = await a.writer.close();
+  await a.sink.close();
+  const rb = await b.writer.close();
+  await b.sink.close();
+
+  return {
+    vfsDirs,
+    a: { rows: ra.rows, bytes: ra.bytes, warnings: ra.warnings.map((w) => w.code), size: (await (await (await opfsRoot()).getFileHandle(a.name)).getFile()).size },
+    b: { rows: rb.rows, bytes: rb.bytes, warnings: rb.warnings.map((w) => w.code), size: (await (await (await opfsRoot()).getFileHandle(b.name)).getFile()).size },
+    leftovers: await leftoverVfsDirs(),
+  };
+};
+
 window.__bytes = (filename) => base64(filename);
 window.__clear = () => clearOpfs();
 window.__plugins = async () => {
@@ -521,12 +577,21 @@ async function main() {
     // --- 5. a crashed session's leftovers are swept on next use --------
     const swept = await page.evaluate(async () => {
       const root = await navigator.storage.getDirectory();
-      const stale = await root.getDirectoryHandle('.cng-gpkg-stale-session', { create: true });
-      const opaque = await stale.getDirectoryHandle('.opaque', { create: true });
-      const f = await opaque.getFileHandle('slot-0', { create: true });
-      const w = await f.createWritable();
-      await w.write(new Uint8Array(4096));
-      await w.close();
+      // A crashed session leaves its claim file behind, unheld -- which is
+      // exactly how the sweep tells "crashed" from "running right now".
+      const mk = async (name, withClaim) => {
+        const dir = await root.getDirectoryHandle(name, { create: true });
+        if (withClaim) await dir.getFileHandle('.cng-claim', { create: true });
+        const opaque = await dir.getDirectoryHandle('.opaque', { create: true });
+        const f = await opaque.getFileHandle('slot-0', { create: true });
+        const w = await f.createWritable();
+        await w.write(new Uint8Array(4096));
+        await w.close();
+      };
+      await mk('.cng-gpkg-stale-session', true);
+      // And one that never got as far as claiming itself, which must be
+      // left alone: it is indistinguishable from a writer mid-startup.
+      await mk('.cng-gpkg-unclaimed', false);
       const before = [];
       for await (const k of root.keys()) before.push(k);
       const run = await window.__run({ which: 'opfs', filename: 'after-crash.gpkg', batches: 1, rowsPerBatch: 10, vertices: 20 });
@@ -537,7 +602,30 @@ async function main() {
     console.log('\nsweep:', JSON.stringify({ before: swept.before, after: swept.after }, null, 2));
     check(swept.before.includes('.cng-gpkg-stale-session'), 'the stale directory existed before the run');
     check(!swept.after.includes('.cng-gpkg-stale-session'), `a crashed session’s leftovers are swept on next use (${JSON.stringify(swept.after)})`);
+    check(
+      swept.after.includes('.cng-gpkg-unclaimed'),
+      `a directory that has not claimed itself is NOT swept -- it could be a writer mid-startup (${JSON.stringify(swept.after)})`,
+    );
     check(swept.run.error === null, 'the download that swept them still succeeded');
+
+    // --- 5b. two GeoPackage writers at once in one page ----------------
+    await page.evaluate(() => window.__clear());
+    const concurrent = await page.evaluate(() => window.__concurrent());
+    console.log('\nconcurrent:', JSON.stringify(concurrent, null, 2));
+    check(concurrent.vfsDirs[0] !== concurrent.vfsDirs[1], 'two writers got different VFS directories');
+    check(concurrent.a.rows === 80 && concurrent.b.rows === 140, `both wrote every row (${concurrent.a.rows}, ${concurrent.b.rows})`);
+    check(
+      concurrent.a.warnings.length === 0 && concurrent.b.warnings.length === 0,
+      `neither fell back to a whole-file copy (${JSON.stringify([concurrent.a.warnings, concurrent.b.warnings])})`,
+    );
+    check(concurrent.a.size === concurrent.a.bytes && concurrent.b.size === concurrent.b.bytes, 'both committed what they reported');
+    check(concurrent.leftovers.length === 0, `and neither left a directory behind (${JSON.stringify(concurrent.leftovers)})`);
+    if (HAS_OGRINFO) {
+      const fa = writeTemp('concurrent-a.gpkg', await page.evaluate(() => window.__bytes('concurrent-a.gpkg')));
+      const fb = writeTemp('concurrent-b.gpkg', await page.evaluate(() => window.__bytes('concurrent-b.gpkg')));
+      check(/Feature Count: 80/.test(ogrSummary(fa)), 'the first concurrent GeoPackage is valid and complete');
+      check(/Feature Count: 140/.test(ogrSummary(fb)), 'the second concurrent GeoPackage is valid and complete');
+    }
 
     // --- 6. memory: peak renderer RSS against output size --------------
     if (measure) {
