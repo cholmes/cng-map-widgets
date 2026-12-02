@@ -599,10 +599,30 @@ overrides: options.ceiling })`:
     format's own derivation, which still applies in full on a `memorySink`
     (an earlier draft of this had the budget exemption wrong, which left
     `gpkg` through a `memorySink` unbounded).
+- **`capabilities.maxOutputBytes`** is a limit the FORMAT imposes, and it
+  narrows whichever of the two derivations above applies (an explicit
+  `ceiling.outputBytes` override still wins over both). Today only
+  `shapefile` declares one: **2 GiB**, because `.shx` stores byte offsets as
+  signed int32 counts of 16-bit words, so `.shp`/`.dbf` stop being reliably
+  readable around there — a fact about the file format, true on a server
+  writing straight to disk, and the honest thing to refuse a large
+  Shapefile for. `maxOutputBytesOf(format)` reads it.
 
-Import `effectiveCeiling`, `memoryFactorOf`, `UNBOUNDED_BYTES`,
-`MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to compute the same numbers
-a UI would show before calling `download()`.
+**`shapefile` streams, but only where it has somewhere to spool to.** It
+writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
+a browser, a temp file in Node — and assembles the `.shp.zip` at `close()`,
+so it is `streaming: true` / `memoryFactor: 0` there, bounded by the 2 GiB
+above (measured: 68.7 MiB of peak memory for 401 MiB of output, flat).
+Where OPFS is unusable the bodies stay in the heap and it declares
+`memoryFactor: 1.2`. Which one you get depends on a capability probe, so
+**call `probeShapefilePath()` from `@cngeo/format-shapefile` once at startup
+if you show a size estimate before the first download** — until it has run,
+the lazy descriptor deliberately reports the conservative fallback numbers.
+Same rule, same reason, as `gpkg`'s `probeGpkgPath()`.
+
+Import `effectiveCeiling`, `memoryFactorOf`, `maxOutputBytesOf`,
+`UNBOUNDED_BYTES`, `MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to
+compute the same numbers a UI would show before calling `download()`.
 
 `CeilingExceededError.context.suggestedFormats` lists OTHER registered
 formats whose own `effectiveCeiling` would fit this exact plan. It never
@@ -1572,6 +1592,20 @@ node examples/timeline-firms/verify.mjs 8000     # recipe 9
 # dialog. Drives the real `download()` into a real OPFS writable, which has
 # the same swap-file commit semantics a picker handle does.
 node packages/extract-core/test/browser/filesystem-sink.verify.mjs
+
+# Same shape, same reason: `@cngeo/format-shapefile` spools its component
+# files to OPFS, which no Node runtime has. Drives the real `download()`
+# for format: 'shapefile' through the real probe and the real OPFS spool,
+# reads the committed archive back with ogrinfo, and checks that neither a
+# finished run nor a cancelled one leaves a spool behind. `--rows N` sizes
+# the big run.
+node packages/format-shapefile/test/browser/opfs-spool.verify.mjs
+
+# The memory claim `capabilities.memoryFactor` makes, measured rather than
+# reasoned about: one child process per spool backend, hundreds of
+# megabytes of output, peak heap + arrayBuffers against it. Non-zero exit
+# if the spool path's peak grows with the output. `--mb N` sizes it.
+node packages/format-shapefile/test/memory.verify.mjs
 ```
 
 If you add a widget to a page, copy the shape of one of the

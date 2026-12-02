@@ -148,7 +148,7 @@ import {
 // uniform code path -- exactly the thing RESULTS.md §8 says the registry
 // was designed to demonstrate.
 import { gpkgFormatDescriptor } from '@cngeo/format-gpkg';
-import { shapefileFormatDescriptor } from '@cngeo/format-shapefile';
+import { shapefileFormatDescriptor, probeShapefilePath } from '@cngeo/format-shapefile';
 import { flatGeobufFormatDescriptor } from '@cngeo/format-flatgeobuf';
 import { csvFormatDescriptor, esriJsonFormatDescriptor } from '@cngeo/format-extras';
 
@@ -157,6 +157,18 @@ registerLazyFormat(shapefileFormatDescriptor);
 registerLazyFormat(flatGeobufFormatDescriptor);
 registerLazyFormat(csvFormatDescriptor);
 registerLazyFormat(esriJsonFormatDescriptor);
+
+// Shapefile has two memory profiles behind one format id -- it spools its
+// component files out of the heap where it has somewhere to spool to
+// (OPFS), and keeps them in the heap where it has not -- and its lazy
+// descriptor reports the conservative one until probed, because
+// extract-core reads `capabilities` before any `load()`. This page shows
+// an `estimate()` BEFORE every download, so it probes at startup: one
+// 4-byte write and delete in OPFS, never rejects, and without it the
+// ceiling shown here would be the fallback's even in a browser that
+// streams. Not awaited -- the probe settles long before a user picks a
+// dataset, and every `estimate()` reads the descriptor fresh.
+probeShapefilePath();
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };

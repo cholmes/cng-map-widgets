@@ -549,10 +549,23 @@ with no real write-time cap to predict. (An earlier draft of this
 derivation waived the budget for *any* format on a memory sink, which left
 `gpkg` unbounded there; fixed before release.)
 
+**`capabilities.maxOutputBytes` narrows either derivation.** It is a limit
+the *format* imposes rather than one its writer's memory implies, and the
+two are different questions: `@cngeo/format-shapefile` declares **2 GiB**,
+because `.shx` stores byte offsets as signed int32 counts of 16-bit words
+and `.shp`/`.dbf` stop being reliably readable around there — true however
+much memory is going spare, and true on a server streaming straight to
+disk. Before it existed, a format with a hard limit had to express it as a
+memory factor, which both refused downloads that would have been fine and
+gave the wrong reason for the ones it refused. `maxOutputBytesOf(format)`
+reads it; a non-number, zero or negative value is ignored rather than
+trusted into a zero-byte ceiling.
+
 An explicit `overrides.outputBytes` (i.e. `options.ceiling.outputBytes`)
-always wins over either derivation. Import `effectiveCeiling`,
-`memoryFactorOf`, `UNBOUNDED_BYTES`, `MEMORY_BUDGET_DEFAULT` to compute the
-same numbers a UI would show before calling `download()`.
+always wins over every derivation above, `maxOutputBytes` included. Import
+`effectiveCeiling`, `memoryFactorOf`, `maxOutputBytesOf`,
+`UNBOUNDED_BYTES`, `MEMORY_BUDGET_DEFAULT` to compute the same numbers a UI
+would show before calling `download()`.
 
 ### `downloadRequest(request, area, options?) => DownloadHandle`
 
