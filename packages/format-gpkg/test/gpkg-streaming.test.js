@@ -253,3 +253,69 @@ test('the sql.js writer binds each row as it is encoded, holding no batch of blo
   assert.deepEqual(rowsAtRead, [0, 1, 2, 3, 4, 5, 6, 7], `rows already bound when each geometry was reached: ${rowsAtRead}`);
   await writer.abort();
 });
+
+// --- one encoder, so the two writers cannot disagree --------------------
+//
+// The claim the shared module exists to make good on is "the two paths
+// are interchangeable for a given input". The place that was weakest is
+// the values the encoder passes through untouched: sql.js and sqlite-wasm
+// do not accept the same things, so anything not normalized here turns
+// into two different failures (or two different columns) from one input.
+
+test('sqliteValue normalizes every awkward type the same way for both writers', async () => {
+  const schema = [
+    { name: 'txt', type: 'string' },
+    { name: 'n', type: 'int64' },
+    { name: 'big', type: 'int64' },
+    { name: 'flag', type: 'boolean' },
+    { name: 'when', type: 'timestamp' },
+    { name: 'nested', type: 'string' },
+    { name: 'list', type: 'string' },
+    { name: 'missing', type: 'string' },
+    { name: 'geometry', type: 'geometry' },
+  ];
+  const plan = await gpkgPlan({ schema, geometryColumn: 'geometry', crs: 'EPSG:4326', options: {} });
+  const state = newGpkgState();
+  const batch = {
+    rows: 1,
+    columns: {
+      txt: ['hello'],
+      n: [42n],
+      big: [9007199254740993n], // 2^53 + 1: beyond double precision
+      flag: [true],
+      when: [new Date('2026-12-02T10:11:12.000Z')],
+      nested: [{ a: 1, b: [2, 3] }],
+      list: [[1, 2, 3]],
+      missing: [undefined],
+    },
+    geometry: [geojsonToWkb({ type: 'Point', coordinates: [1, 2] })],
+  };
+  const [row] = [...encodeRows(batch, plan, state)];
+
+  assert.equal(row[1], 'hello');
+  assert.equal(row[2], 42, 'a bigint becomes a number');
+  assert.equal(typeof row[3], 'number', 'even one that cannot be represented exactly');
+  assert.equal(row[4], 1, 'true becomes 1');
+  assert.equal(row[5], '2026-12-02T10:11:12.000Z', 'a Date becomes ISO 8601, which is GeoPackage DATETIME');
+  assert.equal(row[6], '{"a":1,"b":[2,3]}', 'a struct becomes JSON text, not a bind error');
+  assert.equal(row[7], '[1,2,3]', 'and so does a list');
+  assert.equal(row[8], null, 'undefined becomes NULL');
+});
+
+test('a nested value round-trips through the sql.js writer as JSON text', async () => {
+  // Before this, a struct column reached sql.js's binding layer and threw
+  // "Wrong API use"; the OPFS path threw a different error from
+  // sqlite-wasm. Now both write the same readable column.
+  const SQL = await initializedSqlJs;
+  const schema = [{ name: 'props', type: 'string' }, { name: 'geometry', type: 'geometry' }];
+  const { ctx } = makeCtx(schema);
+  const writer = await createGpkgFormat(SQL).open(ctx);
+  await writer.writeBatch({
+    rows: 2,
+    columns: { props: [{ k: 'v' }, [1, 2]] },
+    geometry: [geojsonToWkb({ type: 'Point', coordinates: [0, 0] }), geojsonToWkb({ type: 'Point', coordinates: [1, 1] })],
+  });
+  const { values } = writer._db.exec('SELECT "props" FROM "features" ORDER BY fid')[0];
+  assert.deepEqual(values, [['{"k":"v"}'], ['[1,2]']]);
+  await writer.abort();
+});

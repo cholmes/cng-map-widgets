@@ -46,11 +46,40 @@ function quoteIdent(name) {
   return `"${String(name).replace(/"/g, '""')}"`;
 }
 
+/**
+ * One source value as SQLite can bind it.
+ *
+ * Every coercion here is shared by both writers, which is the point: the
+ * sql.js and OPFS paths must produce the same column for the same input,
+ * and the two libraries underneath do NOT agree on what they accept.
+ *
+ * - `bigint` -> `Number`. Lossy above 2^53, and sqlite-wasm could bind an
+ *   int64 natively where sql.js cannot -- so this deliberately gives up
+ *   precision the OPFS path could have kept, in exchange for the two
+ *   paths writing identical files. See the README's "INT64 precision".
+ * - `Date` -> ISO 8601 string, which is what GeoPackage's DATETIME is.
+ * - `boolean` -> 0/1, GeoPackage's BOOLEAN.
+ * - a plain object or array -> JSON text. `capabilities.nestedColumns` is
+ *   `false` and extract-core does not enforce it, so a struct or list
+ *   column does reach this function; left alone it reached the binding
+ *   layer, where sql.js threw "Wrong API use" and sqlite-wasm threw
+ *   "Unsupported bind() argument type" -- two different failures from the
+ *   one input, which is exactly the drift this module exists to prevent.
+ *   JSON text is both writers agreeing, and is readable.
+ */
 function sqliteValue(v) {
   if (v === undefined || v === null) return null;
-  if (typeof v === 'bigint') return Number(v); // precision above 2^53 is not exact; no real dataset here carries one
+  if (typeof v === 'bigint') return Number(v);
   if (v instanceof Date) return v.toISOString();
   if (typeof v === 'boolean') return v ? 1 : 0;
+  if (v instanceof Uint8Array || ArrayBuffer.isView(v)) return v; // a BLOB column, bound as bytes
+  if (typeof v === 'object') {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return String(v); // a cycle, or a BigInt inside: text beats a throw
+    }
+  }
   return v;
 }
 
