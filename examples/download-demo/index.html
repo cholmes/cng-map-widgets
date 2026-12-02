@@ -139,7 +139,8 @@ import {
 // here: they're @cngeo/extract-core's own eager built-ins (registered as a
 // side effect of importing that package).
 //
-// `format-gpkg` is the heavy one (sql.js, ~340KB min+gz) and
+// `format-gpkg` is the heavy one (340-590KB min+gz, depending on which of
+// its two writers this browser can use) and
 // `format-flatgeobuf` fetches a small jsdelivr `+esm` bundle (~10KB);
 // `format-shapefile` and `format-extras` (CSV, Esri JSON) are zero-dependency
 // and would work fine registered eagerly, but are registered lazily here too
@@ -147,7 +148,7 @@ import {
 // picker can list and weight every non-built-in format through one
 // uniform code path -- exactly the thing RESULTS.md §8 says the registry
 // was designed to demonstrate.
-import { gpkgFormatDescriptor } from '@cngeo/format-gpkg';
+import { gpkgFormatDescriptor, probeGpkgPath } from '@cngeo/format-gpkg';
 import { shapefileFormatDescriptor } from '@cngeo/format-shapefile';
 import { flatGeobufFormatDescriptor } from '@cngeo/format-flatgeobuf';
 import { csvFormatDescriptor, esriJsonFormatDescriptor } from '@cngeo/format-extras';
@@ -157,6 +158,24 @@ registerLazyFormat(shapefileFormatDescriptor);
 registerLazyFormat(flatGeobufFormatDescriptor);
 registerLazyFormat(csvFormatDescriptor);
 registerLazyFormat(esriJsonFormatDescriptor);
+
+// GeoPackage has two writers, and which one this browser gets is known
+// only after an async capability probe (OPFS + a sync access handle in a
+// worker). Until it has run, the lazy descriptor deliberately reports the
+// CONSERVATIVE fallback numbers -- `memoryFactor: 3.0`, a ~341 MiB
+// ceiling, the smaller payload as its floor -- because under-promising is
+// the only direction that cannot hurt.
+//
+// This page shows a size estimate and a payload weight BEFORE any
+// download, so it is exactly the page the package's README tells you to
+// probe at startup: without this call the picker and the estimate quote
+// the in-memory writer's ceiling even in a browser that would stream the
+// output to disk with no such limit. It loads no wasm (one short-lived
+// worker, no sqlite), never rejects, and nothing depends on it having
+// finished -- `load()` awaits the same cached answer.
+probeGpkgPath().then(({ path, reason }) => {
+  console.log(`[download-demo] GeoPackage writer: ${path}${reason ? ` (${reason})` : ''}`);
+});
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };

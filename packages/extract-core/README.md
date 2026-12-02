@@ -534,7 +534,7 @@ a `streaming` format and `3` otherwise:
   clamps that number to `blobBytes`** (`Math.min(derived, blobBytes)`):
   `blobSink` genuinely refuses to write above 256 MiB regardless of what a
   format's memory factor would otherwise allow (`SINK_QUOTA_EXCEEDED` in
-  `sinks.js`), so `gpkg` (~353 MiB derived) would otherwise pass the gate
+  `sinks.js`), so `gpkg` (~341 MiB derived) would otherwise pass the gate
   only to die at the sink's own
   write-time limit, with no `suggestedFormats` on that late failure. A
   `filesystem` sink is not clamped — it has no 256 MiB limit to predict.
@@ -1287,6 +1287,8 @@ be reworded.**
 | `FORMAT_UNAVAILABLE` | no | No plugin registered for that format id. "GeoPackage output needs the @cngeo/format-gpkg plugin." |
 | `FORMAT_LOAD_FAILED` | no | A lazy format's `load()` threw -- usually its CDN fetch. Carries `context.approxBytes`; the id stays re-attemptable. |
 | `FORMAT_CAPABILITY` | no | e.g. zstd, or nested columns into GeoPackage. Offer GeoParquet. |
+| `FORMAT_QUOTA_EXCEEDED` | no | Raised by a format that needs scratch storage of its own: today only `@cngeo/format-gpkg`'s OPFS path, when the browser's storage quota runs out mid-write (the half-written database is deleted first). No `Ceiling` can predict it -- a streaming format's "unbounded" is about this package's memory, not the browser's disk. Offer `geojson` or `parquet-raw`. |
+| `FORMAT_WORKER_TIMEOUT` | **yes** | A format plugin's own worker stopped answering -- today only `@cngeo/format-gpkg`'s OPFS path. `context.step` names the protocol stage (`open`/`rows`/`finish`). The usual cause is the browser killing the worker under memory pressure, which fires no `error` event at all in Chromium, so a deadline is the only way to notice; retryable because a retry spawns a fresh worker. |
 | `SINK_PERMISSION_DENIED` | yes | The user dismissed the save picker. Not worth a dialog. |
 | `SINK_QUOTA_EXCEEDED` | no | "Too large to buffer in memory; use a browser that supports direct-to-disk saving." |
 | `SINK_UNSUPPORTED` | no | Internal fallback from FS to Blob; surfaced only if both fail. |
