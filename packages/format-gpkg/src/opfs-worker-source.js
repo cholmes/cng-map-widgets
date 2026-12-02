@@ -148,11 +148,27 @@ function gpkgOpfsWorkerBody() {
     return removed;
   }
 
-  async function open(m) {
-    const mod = await import(m.sqliteUrl);
+  /**
+   * Loads sqlite-wasm and checks it can host a SAHPool VFS, WITHOUT
+   * touching OPFS. This is what `gpkgFormatDescriptor.load()` runs before
+   * it resolves the OPFS plugin: the capability probe deliberately loads
+   * no wasm (the answer decides which wasm to fetch), so a page where the
+   * probe passes but the module cannot be imported -- a CSP that allows
+   * `worker-src blob:` and blocks the CDN, or simply a failed fetch --
+   * would otherwise get a plugin that promises streaming and then throws
+   * at `open()`, with no route back to the sql.js writer.
+   */
+  async function loadSqlite(url) {
+    const mod = await import(url);
     const init = mod.default || mod.sqlite3InitModule;
-    sqlite3 = await init();
-    if (!sqlite3.installOpfsSAHPoolVfs) throw new Error('this sqlite-wasm build has no installOpfsSAHPoolVfs');
+    if (typeof init !== 'function') throw new Error('this sqlite-wasm module exports no init function');
+    const s3 = await init();
+    if (!s3.installOpfsSAHPoolVfs) throw new Error('this sqlite-wasm build has no installOpfsSAHPoolVfs');
+    return s3;
+  }
+
+  async function open(m) {
+    sqlite3 = await loadSqlite(m.sqliteUrl);
     const swept = await sweep(m.sweepPrefix);
     poolUtil = await sqlite3.installOpfsSAHPoolVfs({
       name: m.vfsName,
@@ -190,32 +206,49 @@ function gpkgOpfsWorkerBody() {
   /**
    * Finds the pool file holding `dbPath`, for a chunked read. Requires
    * the VFS to be paused (its sync access handles released), or OPFS
-   * refuses to hand out a `File`. Returns null -- never throws -- when
-   * the layout is not what sah-file.js documents, which is the signal to
-   * fall back to `exportFile()`.
+   * refuses to hand out a `File`.
+   *
+   * Returns null for exactly one thing: **the layout is not what
+   * sah-file.js documents** -- the `.opaque` directory is not where
+   * sahpool has always put it, or no file in it carries this database's
+   * name header followed by SQLite's magic. That is the signal to fall
+   * back to `exportFile()`.
+   *
+   * An OPFS error is NOT that, and is rethrown. This used to be one
+   * catch-all returning null, which made a transient failure -- or our own
+   * VFS directory having gone missing -- indistinguishable from a
+   * sqlite-wasm layout change, and silently turned a streaming download
+   * into a whole-file copy at the very last step, after all the work.
    */
   async function findPoolFile() {
+    const root = await navigator.storage.getDirectory();
+    let dir = root;
+    for (const part of vfsDir.split('/')) if (part) dir = await dir.getDirectoryHandle(part);
+    let opaque;
     try {
-      const root = await navigator.storage.getDirectory();
-      let dir = root;
-      for (const part of vfsDir.split('/')) if (part) dir = await dir.getDirectoryHandle(part);
-      const opaque = await dir.getDirectoryHandle('.opaque');
-      for await (const entry of opaque.values()) {
-        if (entry.kind !== 'file') continue;
-        const file = await entry.getFile();
-        if (file.size <= SAH_HEADER_OFFSET_DATA) continue;
-        const head = new Uint8Array(await file.slice(0, SAH_HEADER_OFFSET_DATA + SQLITE_HEADER_BYTES).arrayBuffer());
-        if (sahHeaderName(head) !== dbPath) continue;
-        const dbHead = head.subarray(SAH_HEADER_OFFSET_DATA);
-        if (!isSqliteHeader(dbHead)) continue;
-        const available = file.size - SAH_HEADER_OFFSET_DATA;
-        const declared = sqliteDbSize(dbHead);
-        return { file, size: declared > 0 && declared <= available ? declared : available };
-      }
-    } catch {
-      return null;
+      opaque = await dir.getDirectoryHandle('.opaque');
+    } catch (err) {
+      if (err && err.name === 'NotFoundError') return null; // a layout change
+      throw err;
     }
-    return null;
+    for await (const entry of opaque.values()) {
+      if (entry.kind !== 'file') continue;
+      let file;
+      try {
+        file = await entry.getFile();
+      } catch {
+        continue; // not readable: not a candidate, but not a failure either
+      }
+      if (file.size <= SAH_HEADER_OFFSET_DATA) continue;
+      const head = new Uint8Array(await file.slice(0, SAH_HEADER_OFFSET_DATA + SQLITE_HEADER_BYTES).arrayBuffer());
+      if (sahHeaderName(head) !== dbPath) continue;
+      const dbHead = head.subarray(SAH_HEADER_OFFSET_DATA);
+      if (!isSqliteHeader(dbHead)) continue;
+      const available = file.size - SAH_HEADER_OFFSET_DATA;
+      const declared = sqliteDbSize(dbHead);
+      return { file, size: declared > 0 && declared <= available ? declared : available };
+    }
+    return null; // no candidate matched: a layout change
   }
 
   /** Resolves to true when the host acked, false when it said to stop
@@ -227,6 +260,23 @@ function gpkgOpfsWorkerBody() {
     return acked;
   }
 
+  /** The database's size from SQLite itself, while it is still open --
+   *  `page_count * page_size`, both ordinary pragmas. Needed before the
+   *  handle closes, so the `exportFile()` fallback can be refused on size
+   *  rather than attempted and OOM'd. Null when the build does not offer
+   *  `selectValue`. */
+  function dbSizeNow() {
+    try {
+      if (typeof db.selectValue !== 'function') return null;
+      const pages = Number(db.selectValue('PRAGMA page_count'));
+      const pageSize = Number(db.selectValue('PRAGMA page_size'));
+      if (pages > 0 && pageSize > 0) return pages * pageSize;
+    } catch {
+      /* fall through */
+    }
+    return null;
+  }
+
   async function finish(m) {
     for (const pair of m.updates) db.exec({ sql: pair[0], bind: pair[1] });
     try {
@@ -235,6 +285,7 @@ function gpkgOpfsWorkerBody() {
       // A build that refuses these still produces a readable GeoPackage
       // (GDAL reads the gpkg_* tables, not just the header magic).
     }
+    const dbBytes = dbSizeNow();
     stmt.finalize();
     stmt = null;
     db.close();
@@ -266,6 +317,27 @@ function gpkgOpfsWorkerBody() {
     // Fallback: one whole-file copy. Correct, and the memory profile the
     // sql.js path already had -- never silent, since `via` says which
     // path ran and the host turns it into a warning.
+    //
+    // But only up to a point. This plugin told extract-core it was
+    // streaming, so the ceiling let a download through that no in-memory
+    // writer would have been allowed to attempt; materializing it as one
+    // `Uint8Array` here would be an over-promise collected at the worst
+    // possible moment -- after every row has already been written. Above
+    // the size the in-memory path's own ceiling would have refused
+    // (`maxExportBytes`, which the host derives from exactly that), the
+    // honest answer is a coded failure rather than gigabytes allocated on
+    // a hope.
+    if (typeof m.maxExportBytes === 'number' && m.maxExportBytes > 0 && dbBytes !== null && dbBytes > m.maxExportBytes) {
+      const err = new Error(
+        'The SAHPool file layout was not recognized, so the finished GeoPackage could only be copied out whole -- and at ' +
+          dbBytes +
+          ' bytes that exceeds the ' +
+          m.maxExportBytes +
+          '-byte limit for a single in-memory copy. Write GeoJSON or GeoParquet instead, or use a browser whose sqlite-wasm this build can read incrementally.',
+      );
+      err.code = 'FORMAT_CAPABILITY';
+      throw err;
+    }
     await poolUtil.unpauseVfs();
     const whole = poolUtil.exportFile(dbPath);
     if (whole.byteLength) await sendChunk(whole, whole.buffer);
@@ -318,6 +390,9 @@ function gpkgOpfsWorkerBody() {
     try {
       if (m.t === 'probe') {
         post(Object.assign({ t: 'probe' }, await probe()));
+      } else if (m.t === 'load') {
+        const s3 = await loadSqlite(m.sqliteUrl);
+        post({ t: 'load', ok: true, sqliteVersion: (s3.version && s3.version.libVersion) || null });
       } else if (m.t === 'open') {
         post(Object.assign({ t: 'open', ok: true }, await open(m)));
       } else if (m.t === 'rows') {

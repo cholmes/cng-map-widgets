@@ -212,6 +212,18 @@ export function installFakeOpfs(opts = {}) {
             }
           }
 
+          /** sqlite-wasm's oo1 single-value query. The worker uses it for
+           *  `PRAGMA page_count`/`page_size`, to know the database's size
+           *  while the handle is still open -- which is what lets the
+           *  whole-file `exportFile()` fallback be refused on size rather
+           *  than attempted. */
+          selectValue(sql) {
+            log.sql.push(sql);
+            if (/page_count/i.test(sql)) return opts.pageCount ?? 3;
+            if (/page_size/i.test(sql)) return 4096;
+            return null;
+          }
+
           prepare(sql) {
             log.sql.push(sql);
             return {

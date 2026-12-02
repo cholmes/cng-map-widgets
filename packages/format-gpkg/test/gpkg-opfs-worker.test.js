@@ -212,6 +212,10 @@ test('finish() patches the metadata, then streams the pool file in chunks and cl
   assert.deepEqual(log.sql, [
     'UPDATE gpkg_geometry_columns SET geometry_type_name = ?',
     'PRAGMA application_id = 1196444487',
+    // Asked while the handle is still open, so the `exportFile()` fallback
+    // can be refused on size rather than attempted.
+    'PRAGMA page_count',
+    'PRAGMA page_size',
   ]);
   assert.equal(log.dbClosed, 1, 'the database is closed before the VFS is paused');
   assert.equal(finish.via, 'slice', 'the chunked read found the pool file');
@@ -271,6 +275,65 @@ test('an unrecognizable pool layout falls back to exportFile and says so', async
   assert.equal(finish.bytes, 8192);
   assert.equal(chunks.length, 1, 'the whole file goes over as one chunk');
   assert.equal(log.root.entries.has('.cng-gpkg-test1'), false, 'cleaned up either way');
+});
+
+test('an unrecognizable layout TOO BIG to copy whole is refused, not materialized', async () => {
+  // The fallback has exactly the in-memory path's memory profile, so it
+  // deserves exactly its limit. Above that, materializing the database as
+  // one `Uint8Array` would collect an over-promise at the worst possible
+  // moment -- this plugin told extract-core it was streaming, so the
+  // ceiling let through a download no in-memory writer would have been
+  // allowed to attempt.
+  const log = installFakeOpfs({ breakLayout: true, pageCount: 4 }); // 16,384 bytes
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  worker.send({ ...finishMessage(4096), maxExportBytes: 8192 });
+  const reply = await worker.next('finish');
+
+  assert.equal(reply.t, 'error');
+  assert.equal(reply.code, 'FORMAT_CAPABILITY');
+  assert.match(reply.message, /16384 bytes that exceeds the 8192-byte limit/);
+  assert.equal(log.exported, 0, 'nothing was copied out');
+  assert.equal(log.root.entries.has('.cng-gpkg-test1'), false, 'and the database is still deleted');
+});
+
+test('an unrecognizable layout UNDER the limit still falls back and copies', async () => {
+  const log = installFakeOpfs({ breakLayout: true, pageCount: 2 }); // 8,192 bytes
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  worker.send({ ...finishMessage(4096), maxExportBytes: 64 * 1024 });
+  const { finish } = await worker.collect();
+  assert.equal(finish.via, 'export');
+  assert.equal(log.exported, 1);
+});
+
+test('an OPFS failure during the chunked read is a failure, not a quiet whole-file copy', async () => {
+  // These were one catch-all returning null, so a transient OPFS error --
+  // or our own VFS directory having gone missing -- was indistinguishable
+  // from a sqlite-wasm layout change, and silently turned a streaming
+  // download into a whole-file copy at the very last step.
+  const log = installFakeOpfs({ pageCount: 2 });
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  // The VFS directory itself cannot be walked any more.
+  const realGetDir = log.root.getDirectoryHandle.bind(log.root);
+  log.root.getDirectoryHandle = async (name, opts) => {
+    if (name === '.cng-gpkg-test1') {
+      const err = new Error('OPFS is unavailable');
+      err.name = 'InvalidStateError';
+      throw err;
+    }
+    return realGetDir(name, opts);
+  };
+  worker.send(finishMessage(4096));
+  const reply = await worker.next('finish');
+
+  assert.equal(reply.t, 'error', 'reported, not papered over with exportFile()');
+  assert.match(reply.message, /OPFS is unavailable/);
+  assert.equal(log.exported, 0);
 });
 
 test('a failure inside finish() reports an error AND still removes the VFS directory', async () => {
