@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { runTool } from './helpers/run-tool.js';
 import { writeFileSync, unlinkSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,7 +75,7 @@ test('gpkg format: Point layer with string/integer/float attributes -- ogrinfo r
   assert.equal(rows, 2);
 
   if (HAS_OGRINFO) {
-    const out = execFileSync('ogrinfo', ['-al', '-so', path]).toString();
+    const out = runTool('ogrinfo', ['-al', '-so', path]);
     assert.match(out, /using driver `GPKG' successful/);
     assert.match(out, /Geometry: Point/);
     assert.match(out, /Feature Count: 2/);
@@ -86,10 +87,10 @@ test('gpkg format: Point layer with string/integer/float attributes -- ogrinfo r
   }
 
   if (HAS_DUCKDB) {
-    const csv = execFileSync('duckdb', [
+    const csv = runTool('duckdb', [
       '-csv', '-c',
       `INSTALL spatial; LOAD spatial; SELECT id, pop, ST_AsText(geom) FROM ST_Read('${path}', layer='towns') ORDER BY id;`,
-    ]).toString().trim().split('\n');
+    ]).trim().split('\n');
     assert.deepEqual(csv.slice(1), [
       'schaan,6162,POINT (9.5064 47.1662)',
       'vaduz,5696,POINT (9.5215 47.141)',
@@ -115,17 +116,17 @@ test('gpkg format: MultiPolygon layer -- geometry decoded correctly, matches inp
   const { path } = await writeToTmpFile(null, [batch], { schema, options: { layerName: 'areas' } });
 
   if (HAS_OGRINFO) {
-    const out = execFileSync('ogrinfo', ['-al', path]).toString();
+    const out = runTool('ogrinfo', ['-al', path]);
     assert.match(out, /Geometry: Multi Polygon/);
     assert.match(out, /name \(String\) = Liechtenstein-ish/);
     assert.match(out, /MULTIPOLYGON/);
   }
 
   if (HAS_DUCKDB) {
-    const csv = execFileSync('duckdb', [
+    const csv = runTool('duckdb', [
       '-csv', '-c',
       `INSTALL spatial; LOAD spatial; SELECT ST_Area(geom) > 0, ST_GeometryType(geom) FROM ST_Read('${path}', layer='areas');`,
-    ]).toString().trim().split('\n');
+    ]).trim().split('\n');
     assert.equal(csv[1], 'true,MULTIPOLYGON');
   }
 });
@@ -136,7 +137,7 @@ test('gpkg format: a null geometry row is preserved as a null geom, not dropped'
   const { rows, path } = await writeToTmpFile(null, [batch], { schema, options: { layerName: 'maybe' } });
   assert.equal(rows, 2);
   if (HAS_OGRINFO) {
-    const out = execFileSync('ogrinfo', ['-al', path]).toString();
+    const out = runTool('ogrinfo', ['-al', path]);
     assert.match(out, /Feature Count: 2/);
   }
 });
@@ -167,7 +168,7 @@ test('gpkg format: a source column literally named "geom" or "fid" is renamed, n
   const batch = { rows: 1, columns: { fid: ['source-fid-value'], geom: ['source-geom-value'] }, geometry: [geojsonToWkb({ type: 'Point', coordinates: [0, 0] })] };
   const { path } = await writeToTmpFile(null, [batch], { schema, options: { layerName: 'collide' } });
   if (HAS_OGRINFO) {
-    const out = execFileSync('ogrinfo', ['-al', path]).toString();
+    const out = runTool('ogrinfo', ['-al', path]);
     assert.match(out, /fid_1 \(String\) = source-fid-value/);
     assert.match(out, /geom_1 \(String\) = source-geom-value/);
   }
