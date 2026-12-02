@@ -9,7 +9,7 @@ Chromium and Firefox, no COOP/COEP headers needed — SQLite runs on the
 storage as it goes, so peak memory does not grow with the output and the
 only limit is the sink (and OPFS's own quota). Where it cannot — a private
 window, an older browser, Node — the original in-memory sql.js writer
-runs, with its measured `memoryFactor: 2.9` and its ≈353 MiB ceiling. The
+runs, with its measured `memoryFactor: 3.0` and its ≈341 MiB ceiling. The
 choice is made by a capability probe, and the format reports the
 capabilities of the path it actually took. See
 [Two paths](#two-paths-opfs-backed-streaming-and-the-in-memory-fallback).
@@ -145,8 +145,14 @@ the writer in `src/opfs-writer.js` instead of the sql.js one:
 - **The page keeps the schema and the encoding.** `gpkg-schema.js` derives
   the SQL and turns each engine batch into GeoPackage geometry blobs and
   SQLite-bindable values; the worker only runs statements. Both writers
-  share that module, which is why their output is the same file (asserted:
-  the browser verifier compares `ogrinfo` and DuckDB readings of the two).
+  share that module, which is why they agree on content. The browser
+  verifier asserts that over a fixture built for it: nulls in both
+  geometry and attributes, a `Date`, a bigint past 2^53, a boolean, a
+  nested value, a 40 KB row that spills onto an overflow page -- read back
+  through DuckDB and compared VALUE BY VALUE, plus `ogrinfo`'s schema
+  summary. What is NOT claimed is byte-identical files: SQLite's page
+  allocation differs between the two, so the same fixture is 196,608 bytes
+  one way and 155,648 the other.
 - **Geometry blobs are transferred, not cloned**, so a batch crosses the
   worker boundary without a copy. One batch is in flight at a time, and so
   is one output chunk: `close()` reads the finished database out of OPFS in
@@ -171,8 +177,15 @@ the writer in `src/opfs-writer.js` instead of the sql.js one:
   `abort()` when the *engine* fails, but not when `close()` does). A
   session that crashed cannot run that cleanup at all, so each worker also
   sweeps leftover `.cng-gpkg-*` directories when it opens; one belonging
-  to a writer running right now is locked by its sync access handles, so
-  `removeEntry` throws and it is left alone.
+  to a writer running right now holds a sync access handle on a
+  `.cng-claim` file inside its directory, and the sweep removes a
+  directory only if it can take that claim. The claim is staked BEFORE
+  the pool is installed, because `installOpfsSAHPoolVfs()` creates its
+  directory and only then acquires its handles -- so relying on the
+  pool's own locks left a window in which a live writer's directory was
+  deletable. A directory with no claim file is skipped too (it may be a
+  writer mid-startup) and reported, so a leak is visible rather than
+  silent.
 
 ### The capability probe, and why the descriptor under-promises
 
@@ -189,7 +202,7 @@ only after an async probe", and the smallest correct answer turned out not
 to be adding one:
 
 - the **plugins** each declare what they are (`streaming: true` /
-  `memoryFactor: 0` for OPFS, `false` / `2.9` for sql.js), and a plugin is
+  `memoryFactor: 0` for OPFS, `false` / `3.0` for sql.js), and a plugin is
   what every `download()` uses;
 - the **descriptor** declares the *fallback's* numbers until the probe
   settles, so it can only ever under-promise;
@@ -209,42 +222,100 @@ const { path, reason } = await probeGpkgPath();   // 'opfs' | 'sqljs'
 
 ### Measured
 
-Headless Chromium 2026-11-30, by
+Headless Chromium on an Apple-silicon laptop, 2026-12-02, by
 `test/browser/opfs-writer.verify.mjs --measure --large`: synthetic WKB
 polygons (50 rows × 20,000 vertices per batch), written through the real
-`download()` into an OPFS `fileSystemSink`, peak RSS of the renderer
-processes sampled every 100 ms, each run in a fresh page.
+`download()` into an OPFS `fileSystemSink`.
 
-| path | output | peak renderer RSS over idle | per output byte | wall |
-|---|---|---|---|---|
-| OPFS | 152.9 MB | 347.5 MB | 2.27× | 3.3 s |
-| sql.js | 152.9 MB | 523.2 MB | 3.42× | 0.7 s |
-| OPFS | 305.7 MB | 279.6 MB | 0.91× | 6.4 s |
-| sql.js | 305.7 MB | 926.4 MB | 3.03× | 1.5 s |
-| OPFS | **1,222.7 MB** | 576.3 MB | 0.47× | 7.5 s |
-| sql.js | 1,222.7 MB | *refused* — 3.5× over its own ≈353 MiB ceiling | | |
+Method, because an earlier version of this table got two things wrong and
+both were method problems rather than reading problems:
+
+- **Every run is in its own throwaway *persistent* browser profile.** Same
+  code, same 305.7 MB of output, the browser context the only difference:
+  **6.0 s in a Playwright ephemeral context against 1.8 s in a persistent
+  profile.** The ephemeral context's OPFS charges roughly 3.3× per write,
+  so a throughput measured there is a measurement of Playwright. (It also
+  refuses OPFS writes past ~1.05 GB while reporting a 10 GiB quota, which
+  is how the difference was first noticed.) The last row keeps that
+  artifact on the record.
+- **The wasm is warmed before the idle baseline is sampled.** The SQLite
+  runtime is a fixed cost, it differs between the two paths, and sampling
+  the baseline before it loaded put that constant inside a number meant to
+  be per-output-byte.
+- **Medians of three runs**, each in a fresh page and renderer. The idle
+  baseline alone varies by a hundred MB or so between runs, so one sample
+  cannot carry a claim.
+
+| path | profile | output | peak renderer RSS over idle | per output byte | wall | MB/s |
+|---|---|---|---|---|---|---|
+| OPFS | persistent | 152.9 MB | 189.6 MB | 1.24× | 0.9 s | 163 |
+| sql.js | persistent | 152.9 MB | 494.7 MB | 3.24× | 0.7 s | 229 |
+| OPFS | persistent | 305.7 MB | 235.2 MB | 0.77× | 1.8 s | 169 |
+| sql.js | persistent | 305.7 MB | 951.4 MB | 3.11× | 1.2 s | 251 |
+| OPFS | persistent | **1,222.7 MB** | 336.9 MB | 0.28× | 5.4 s | 228 |
+| sql.js | — | 1,222.7 MB | *refused* — 3.6× over its own ≈341 MiB ceiling | | | |
+| OPFS | *ephemeral* | 305.7 MB | 289.9 MB | 0.95× | *5.9 s* | *52* |
 
 Read the **slope**, not any single row: between 152.9 MB and 305.7 MB of
-output, the OPFS path's peak did not grow at all (−0.44 bytes of peak
-memory per output byte) while the sql.js path's grew by 2.64 — which is
-the whole claim. A single measurement cannot show that, because peak RSS
-also carries a fixed cost (the wasm runtime, the page, one batch in
-flight) and whatever V8 has not yet returned to the OS; on this harness
-the synthetic WKB each batch allocates is itself ~16 MB a batch.
+output the OPFS path's peak grew by **0.30** bytes per output byte and the
+sql.js path's by **2.99** — which is the whole claim. A single measurement
+cannot show it, because peak RSS also carries fixed costs (the page, one
+batch in flight, and for the OPFS path its per-download worker, which
+cannot be warmed because each download gets its own) and whatever V8 has
+not yet returned to the OS; on this harness the synthetic WKB each batch
+allocates is itself ~16 MB a batch.
 
-Caveats, so nobody over-reads the table: RSS is sampled, so a peak between
-two samples is missed (the same limitation the issue's own Node
-measurements carry); renderer RSS deliberately excludes the browser
-process, where OPFS file data is cached — that is not memory the tab has
-to hold, and counting it measured nothing but file traffic; the idle
-baseline varies by a hundred MB or so between runs; and macOS memory
-compression makes large readings read low. The 1.2 GB row ran in a
-persistent browser profile and its wall time is not comparable with the
-rows above it (see "Known limits").
+Remaining caveats: RSS is sampled, so a peak between two samples is missed
+(the same limitation the issue's own Node measurements carry); renderer
+RSS deliberately excludes the browser process, where OPFS file data is
+cached — that is not memory the tab has to hold, and counting it measured
+nothing but file traffic; and macOS memory compression makes large
+readings read low.
 
-**The OPFS path is slower**: roughly 47 MB/s of output here against the
-sql.js path's ~210 MB/s, because every page goes through a real file. That
-is the trade: four times the size at a fifth of the speed, or a refusal.
+**On speed: the OPFS path is modestly slower, not dramatically.** 163–228
+MB/s against the sql.js path's 229–251 MB/s — about 1.3×, because every
+page goes through a real file. A previous version of this README put the
+figure at "~47 MB/s against ~210 MB/s, a fifth of the speed"; that 47
+MB/s was the Playwright ephemeral context, not this writer, and the
+table's own 1.2 GB row (which already ran in a persistent profile)
+contradicted it at 163 MB/s without anyone noticing. **There is therefore
+no speed argument for preferring the in-memory writer when OPFS is
+available**, and the path is chosen by capability alone. The remaining
+argument for the fallback is its smaller payload, not its throughput.
+
+### Bringing your own sqlite-wasm
+
+`setSqliteWasmModules` is this path's equivalent of `setSqlJsModule` and
+of extract-core's `setHyparquetModules` (design doc §4.2) — for a host
+that self-hosts the wasm, or a page whose CSP allows only same-origin
+scripts:
+
+```js
+import { setSqliteWasmModules, probeGpkgPath } from '@cngeo/format-gpkg';
+
+setSqliteWasmModules({ sqliteUrl: '/vendor/sqlite-wasm/index.mjs' });
+// ...or replace the blob shim outright, e.g. with a bundler-built worker:
+setSqliteWasmModules({ spawnWorker: () => new Worker(myWorkerUrl, { type: 'module' }) });
+```
+
+Call it before the first `probeGpkgPath()` or `load()`; both honour it, as
+does `createGpkgOpfsFormat()`'s own default. It takes a **URL**, not a
+module, because sqlite-wasm has to be instantiated inside the worker that
+owns the sync access handles and a module object cannot cross
+`postMessage`. An injected `spawnWorker` also skips the environment
+pre-checks, on the same reasoning as passing one to `probeOpfsSahPool`
+directly: a host that builds its own worker knows better than they do.
+
+### INT64 precision
+
+Both writers coerce a `bigint` attribute with `Number()`, so a value above
+2^53 is not exact (9007199254740993 is written as 9007199254740992). That
+is deliberate and it costs something real: `sqlite-wasm` can bind an int64
+natively, where sql.js cannot, so the OPFS path gives up precision it
+could have kept. The reason is the stronger guarantee — one shared encoder
+means the two paths cannot write different files for the same input — and
+AGENTS.md pitfall 5 is about exactly this coercion elsewhere in the
+system. If you need exact int64s, write GeoParquet.
 
 ### Known limits
 
@@ -259,6 +330,19 @@ is the trade: four times the size at a fifth of the speed, or a refusal.
   half-written database is deleted either way. Checking the estimate *up
   front* is not possible from `FormatPlugin.open()`, which never sees the
   estimate.
+- **A worker that stops answering raises `FORMAT_WORKER_TIMEOUT`** (the
+  other code this package adds; retryable, since a retry spawns a fresh
+  worker). Every request to the worker has a deadline, and `finish`'s
+  resets on each chunk so a legitimately long stream is not cut off. It
+  exists because a dedicated worker killed by the browser under memory
+  pressure fires NO `error` event in Chromium: without a deadline the
+  download simply hung, and `handle.cancel()` could not reach it either.
+- **The whole-file fallback is capped.** If the chunked read cannot
+  recognize the SAHPool layout, the database is copied out in one piece
+  (`gpkg-opfs-whole-file-export`) -- but only up to the in-memory path's
+  own ceiling (~341 MiB), since that is exactly the memory profile it
+  has. Above it the answer is `FORMAT_CAPABILITY` rather than gigabytes
+  allocated on a download the streaming ceiling waved through.
 - **Browsers other than headless Chromium are not verified.** Firefox and
   Safari both have OPFS and sync access handles, and the probe is written
   to refuse Safari's older async `close()` the way sqlite-wasm itself
@@ -266,14 +350,14 @@ is the trade: four times the size at a fifth of the speed, or a refusal.
   fallback, not a failure, so the floor is today's behavior.
 - **Quota exhaustion is verified only as a unit test**, against a faked
   storage estimate — not by filling a real disk.
-- **A Playwright *ephemeral* context caps OPFS at ~1.05 GB** with
-  `QuotaExceededError` while reporting a 10 GiB quota (measured
-  2026-11-30; a persistent profile took 6.4 GB without complaint). That
-  is why the verifier's `--large` case launches a throwaway persistent
-  profile; run it in the default context and you measure Playwright.
-- **Concurrent GeoPackage downloads in one page are untested.** Each gets
-  its own VFS name and directory and so should not collide, but nothing
-  exercises two at once.
+- **A Playwright *ephemeral* context is not a browser, for OPFS.** It
+  caps OPFS at ~1.05 GB with `QuotaExceededError` while reporting a
+  10 GiB quota (measured 2026-11-30; a persistent profile took 6.4 GB
+  without complaint), and it is ~3.3x slower per write (measured
+  2026-12-02, same code and size). Every measurement the verifier makes
+  therefore runs in a throwaway persistent profile; run it in the default
+  context and you measure Playwright, which is how this README's previous
+  throughput figure came to be wrong by a factor of four.
 
 ## The fallback path's memory ceiling (honest, not streaming)
 
@@ -306,7 +390,8 @@ not one:
 
 (Before task 9 there was a third copy — every row buffered in JS arrays
 from `writeBatch` until `close()` — which is what `memoryFactor` dropped
-from 3.5 to **2.9** for. sql.js has no incremental-export mode, so this
+from 3.5 to **3.0** for (measured again after the per-row encoding was
+restored; see below). sql.js has no incremental-export mode, so this
 is not a flat-memory writer; the OPFS path above is what gets there, and
 this one is what a browser without OPFS still gets.)
 
@@ -321,28 +406,42 @@ on. So **an OPFS-backed SQLite was the only path to a GeoPackage writer whose
 peak memory doesn't scale with the output, not one option among
 several** — which is what the section above now implements.
 
-**`memoryFactor: 2.9` is measured, not estimated**, by
+**`memoryFactor: 3.0` is measured, not estimated**, by
 `test/memory-factor.verify.mjs`: synthetic WKB polygons at 2,000 rows ×
 {100, 5,000, 20,000} vertices/row, one row-count/vertex-count case per
 Node **process** (so one case's sql.js wasm heap can never carry into the
 next), `process.memoryUsage().rss` sampled on a ~20 ms interval and kept
-at its peak. The declared `2.9` comes from the 20,000-vertices/row case
+at its peak. The declared `3.0` comes from the 20,000-vertices/row case
 **alone**, not the maximum across all three cases: at the 100-vertex case
 the output is only ~4 MB while the fixed Node + sql.js-wasm baseline RSS
 is ~110–150 MB, so that case's ratio (28–38×, before and after this
 change alike — confirmed by re-running against the pre-task-9 writer)
 is baseline overhead swamping a tiny output, not a per-byte buffering
 cost, which is what `memoryFactor` is meant to measure. Rounded up from a
-measured max of 2.82× over 10 runs at the 20,000-vertex case; rounding up
-is the safe direction, since a higher factor means a *lower*, more
-conservative ceiling.
+measured max of **2.99×** over 10 runs at the 20,000-vertex case
+(2026-12-02; the ten were 1.92, 2.25, 2.25, 2.41, 2.44, 2.49, 2.56, 2.94,
+2.97, 2.99). Rounding up is not a nicety: the factor DIVIDES the memory
+budget, so a declaration below the measurement raises the ceiling above
+what the writer costs. The 2.9 declared before this sat inside that
+spread rather than above it. Measured the same way, the predecessor of
+the current per-row encoding gave 2.27-2.63 over four runs, so the two
+differ in their median (2.47 against 2.53) and in nothing a single run
+could show.
+
+Note also what the script's summary line used to say: it reported the max
+across every case bar the smallest as "the number that belongs in
+memoryFactor", which on this machine is 9.6-10.4x -- the 5,000-vertex
+case, whose ~156 MB of output is still small enough for baseline and GC
+noise to dominate, on both encodings. Following it would have cut the
+ceiling to ~100 MiB to chase noise. It now names the large case as the
+basis and prints the runs behind it.
 
 For the row counts this system's download ceiling targets that's tens of
 MB in practice, not hundreds — but it is real, and it is what
 `extract-core`'s own `effectiveCeiling({ format, sink })` actually
 protects a page against: because this plugin declares
-`capabilities.memoryFactor: 2.9` on a `streaming: false` format, its
-`outputBytes` ceiling is `memoryBudget / 2.9` — **≈353 MiB** at the 1 GiB
+`capabilities.memoryFactor: 3.0` on a `streaming: false` format, its
+`outputBytes` ceiling is `memoryBudget / 3.0` — **≈341 MiB** at the 1 GiB
 default `memoryBudget` — regardless of which sink the download writes to,
 including a `memorySink` (the sink-exemption applies only to a format
 whose `memoryFactor` is `0`; see `@cngeo/extract-core`'s README/AGENTS.md
@@ -409,10 +508,10 @@ The OPFS path splits across three files, because Node has neither OPFS nor
 
 | what | where | covers |
 |---|---|---|
-| the page half | `gpkg-opfs-protocol.test.js` | request/reply sequencing against a fake worker (which emulates `postMessage`'s transfer semantics with `structuredClone`), one batch in flight, chunk backpressure, every failure path telling the worker to delete its database, the probe's reporting |
-| the worker half | `gpkg-opfs-worker.test.js` | the **real** worker body, imported as a `data:` module with `self`/`navigator` faked: the chunked read of a sahpool-shaped pool file, the sweep, the `exportFile` fallback, the quota code, cleanup ordering |
+| the page half | `gpkg-opfs-protocol.test.js` | request/reply sequencing against a fake worker (which emulates `postMessage`'s transfer semantics with `structuredClone`), one batch in flight, chunk backpressure and `chunk-abort` for a dead sink, the per-request deadlines (including that `finish`'s resets per chunk), every failure path telling the worker to delete its database, the probe's reporting |
+| the worker half | `gpkg-opfs-worker.test.js` | the **real** worker body, imported as a `data:` module with `self`/`navigator` faked: the chunked read of a sahpool-shaped pool file, a stale in-header size not truncating it, the claim-file sweep and two workers at once, the `exportFile` fallback and its size cap, the quota code, cleanup ordering. The fake OPFS refuses a second sync access handle on one file, as a real one does -- without that every test of the sweep's interlock passed vacuously. |
 | the pool-file layout | `gpkg-sah-file.test.js` | the header and SQLite-header decoding those two depend on |
-| which path a page gets | `gpkg-path-choice.test.js` | the probe's effect on the descriptor, and the `effectiveCeiling` each path really gets |
+| which path a page gets | `gpkg-path-choice.test.js` | the probe's effect on the descriptor, the `effectiveCeiling` each path really gets, the fall back to sql.js when sqlite-wasm cannot be imported, and `setSqliteWasmModules` |
 
 And the part only a browser can answer:
 
@@ -425,8 +524,11 @@ node packages/format-gpkg/test/browser/opfs-writer.verify.mjs --large    # + a 1
 It starts its own `serve.py` (a port in 8150–8159), drives the real
 `download()` through the real `opfs-sahpool` VFS and the real sqlite-wasm
 from the CDN, validates the bytes it pulls back with `ogrinfo` and DuckDB,
-asserts the two writers' output agrees, checks that an abort and a crashed
-session leave no OPFS directory, and fails on any console error.
+asserts the two writers' output agrees value by value over a fixture of
+nulls, a `Date`, a bigint past 2^53, a boolean, a nested value and a 40 KB
+row, runs TWO writers at once against two real SAHPool VFSes, checks that
+an abort and a crashed session leave no OPFS directory, and fails on any
+console error.
 
 `memory-factor.verify.mjs` is a slow, hand-run script (deliberately
 **not** part of `npm test`) that re-measures the sql.js path's

@@ -379,8 +379,20 @@ and each `attribution[].url` (they end up in an `<img src>` and an `href`).
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` defaults to `true` for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
-`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED` and `LAYER_LOAD_FAILED`, and `false`
-otherwise.
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED` and
+`FORMAT_WORKER_TIMEOUT`, and `false` otherwise.
+
+Two codes belong to a format plugin's own scratch storage and its own
+worker, and today only `@cngeo/format-gpkg`'s OPFS writer raises either:
+`FORMAT_QUOTA_EXCEEDED` -- the browser's storage quota ran out mid-write,
+which no `Ceiling` can predict, since a streaming format's "unbounded" is
+about the package's memory and not the browser's disk (the half-written
+file is deleted first; offer `geojson` or `parquet-raw`); and
+`FORMAT_WORKER_TIMEOUT` -- the plugin's worker stopped answering, with
+`context.step` naming the protocol stage. The usual cause of the second is
+the browser killing a worker under memory pressure, which fires no
+`error` event at all in Chromium, so a deadline is the only way to notice
+it; it is retryable because a retry spawns a fresh worker.
 
 Three codes belong to layers: `LAYER_INVALID` — a `LayerSpec` failed
 validation (`context.field`), or its id is already in the stack

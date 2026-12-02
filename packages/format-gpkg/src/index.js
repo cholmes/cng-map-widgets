@@ -40,7 +40,7 @@
 // probe actually chose.
 //
 // A UI that shows an estimate BEFORE the first download would otherwise
-// see the ~353 MiB sql.js ceiling even in a browser that can stream, so
+// see the ~341 MiB sql.js ceiling even in a browser that can stream, so
 // `probeGpkgPath()` is exported: call it once at startup (it costs one
 // short-lived worker and no wasm at all) and it updates this descriptor
 // in place -- `capabilities`, `streaming` and `approxBytes` -- so

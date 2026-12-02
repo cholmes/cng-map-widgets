@@ -311,7 +311,10 @@ export function gpkgFinishSql(plan, state) {
  */
 export function estimateGpkgBytes(schema, rows, ctx) {
   // ~12 bytes/column of SQLite record overhead + value width, plus a
-  // per-row fixed cost (record header, page padding, the rtree index row).
+  // per-row fixed cost (record header, page padding). NOT an rtree index
+  // row, which an earlier version of this comment credited: neither
+  // writer creates one (see gpkg-writer.js on SQLITE_ENABLE_RTREE), so
+  // the 120 is measured against files that have no spatial index at all.
   const perRowProps = schema.length * 12 + 120;
   const perRowGeometry = typeof ctx?.avgGeometryBytes === 'number' ? ctx.avgGeometryBytes * 1.05 + 8 : 70;
   const perRow = perRowProps + perRowGeometry;

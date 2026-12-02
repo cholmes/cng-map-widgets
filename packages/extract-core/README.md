@@ -534,7 +534,7 @@ a `streaming` format and `3` otherwise:
   clamps that number to `blobBytes`** (`Math.min(derived, blobBytes)`):
   `blobSink` genuinely refuses to write above 256 MiB regardless of what a
   format's memory factor would otherwise allow (`SINK_QUOTA_EXCEEDED` in
-  `sinks.js`), so `gpkg` (~353 MiB derived) would otherwise pass the gate
+  `sinks.js`), so `gpkg` (~341 MiB derived) would otherwise pass the gate
   only to die at the sink's own
   write-time limit, with no `suggestedFormats` on that late failure. A
   `filesystem` sink is not clamped — it has no 256 MiB limit to predict.

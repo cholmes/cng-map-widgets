@@ -5,7 +5,7 @@
 // database lives in the wasm heap and `close()` serializes it into one
 // more `Uint8Array` for the sink -- two copies of the output alive at
 // once, measured at 2.82x the output size in peak RSS, hence
-// `memoryFactor: 2.9` and a ~353 MiB ceiling. Here SQLite writes its
+// `memoryFactor: 3.0` and a ~341 MiB ceiling. Here SQLite writes its
 // pages to real storage as it goes, so the working set is its page cache
 // (a couple of MB) plus one batch in flight, whatever the output size,
 // and `close()` copies the finished file to the sink `chunkBytes` at a
