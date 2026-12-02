@@ -87,7 +87,7 @@ The first layer takes the collection's `id` and `title`; any further layer
 is `<id>:<asset key>`. `bbox` is left off when the collection's extent
 crosses the antimeridian (no single `[w, s, e, n]` box describes it).
 
-## `imageryProfile(collection, { baseUrl, overrides? })`
+## `imageryProfile(collection, { baseUrl, overrides?, indexes?, indexNaming? })`
 
 Reads an imagery collection into what a scene search needs. Synchronous, no
 fetch. It exists because published imagery collections agree on STAC and on
@@ -153,6 +153,8 @@ import { imageryProfile, ImagerySearch } from '@cngeo/stac';
 
 const search = new ImagerySearch(imageryProfile(collection, { baseUrl: collectionUrl }));
 search.warm();                                  // when the search panel opens; optional
+search.warm({ time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } });
+                                                 // also prefetches the footer(s) that window needs
 
 const { scenes, truncated, partial, plan } = await search.search({
   area,                                         // an Area, or omit to search everywhere
@@ -192,19 +194,88 @@ footers are kept (a plan cache, 10 minutes and 64 entries by default; `options.m
 pass your own `options.cache` to share one). A repeated search pays for row
 reads only. `onPlan(plan)` fires before any row with what will be read
 (`plan.files`, `plan.rowGroups`) and the pruning narration (`plan.prune`).
-`plan.requests` models one request per row group; the reader makes one per
-column chunk, so expect about four times as many on a wide table.
+`plan.requests` is the real range count: one per RUN of nearby column chunks
+in each row group read, which on a wide table is about four per row group
+(measured: 87 for 21 selected row groups of Sentinel-2's item table). Pass
+`coalesce: true` to `new ImagerySearch(...)` to merge those runs further --
+87 requests become 47 for +26% bytes, measured, which at the engine's 12
+concurrent reads was *not* faster; see `@cngeo/extract-core`'s README for
+when that trade pays.
 
-**`limit`, `sort` and `scanLimit`.** Rows come in file order, so the newest N
-cannot be had without reading every match. A search therefore reads up to
-`scanLimit` matching rows (5,000 by default), then sorts, then cuts to
-`limit`. `truncated` says there were more matches than `scenes` returned;
-`partial: true` says the read itself stopped at `scanLimit`, so the order is
-over that subset only — narrow the area or the dates. `matched` is how many
-rows were read. `onScenes` batches are unsorted and uncut. A non-positive or
-non-finite `limit` (`0`, a negative number, `NaN`) is not refused: it falls
-back to the default (200), the same rule `CatalogIndex.search`'s `limit`
-already followed.
+For a *partitioned* collection (hive, `stac-items` enumeration — Sentinel-2),
+resolving the dataset and listing its parts both start from the same
+`collection.json`, and `ImagerySearch` never fetches that document itself: the
+profile carries the document `imageryProfile()` was handed
+(`profile.collectionDocument`), and `warm()` forwards it straight through to
+`@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions` (`search()`
+itself never needs to: by the time it runs, `warm()` has already resolved the
+dataset and listed its parts, and both are kept in the plan cache). A cold
+search of such a collection used to fetch its `collection.json` three times
+over — once for the page's own `imageryProfile()` call, once more to resolve
+the dataset, and once more again to enumerate its parts.
+
+`warm(window)` goes further: pass it the SAME `{ time, area }` the first
+`search()` call will use (the search panel's own date fields, say) and, for a
+partitioned collection, it also opens the footer(s) of whichever parts that
+window selects — one year out of Sentinel-2's twelve, typically — so that
+first `search()` finds the listing AND the footer already in the plan cache
+and pays for row reads only. Call it again with a new window (the person
+changed a date) to warm that one too: a search that starts before a warm
+finishes shares its in-flight listing/footer loads rather than repeating
+them, and a footer that fails to open while warming is never fatal and never
+fails or poisons the search that follows. `warm()` with no window, or
+`warm({})`, costs exactly what it always did — the listing, never every
+part's footer opened blindly.
+
+**A part can publish an index of its footer.** `cng-pqidx/1.0`
+(`spec-draft/parquet-sidecar.md`) is a small JSON document beside a parquet
+file carrying the slice of its footer a range-reading client needs: on
+Sentinel-2's 2025 part, 0.4 MB and one request in place of 7.9 MB and three.
+The scenes and their order are always identical. `plan.prune` is identical
+too only when the index carries the same statistics as the footer for the
+columns this search reads — a publisher may narrow `--stats`, in which
+case pruning through the index is correspondingly weaker (more read,
+possibly a `no-statistics` the footer path would not raise). `plan.metadataSource`
+(`'footer' | 'index' | 'mixed'`) says which was used. Both `warm()` and `search()` plan from the same thing,
+because `warm()` passes the columns a search reads and an index is used only
+where it covers them.
+
+A collection's items declare their indexes as an asset with
+`roles: ['index']` bound by `cng:indexes`, which costs no extra request.
+**No published collection declares them yet**, so supply them yourself:
+
+```js
+const profile = imageryProfile(collection, {
+  baseUrl: collectionUrl,
+  // Either an exact map from part URL to index URL...
+  indexes: { 'https://…/year=2025/items.parquet': 'http://localhost:8000/items.2025.pqidx.json' },
+  // ...or an opt-in template, filled from each part's URL. `{stem}`, `{name}`
+  // and `{parent}` (the last directory segment, e.g. `year=2025`); it may point
+  // at another host, because an index's offsets are absolute.
+  indexNaming: '{stem}.pqidx.json',
+});
+```
+
+`indexNaming` is the one form that can 404; a miss reads the footer and the
+estimate raises `index-unusable`. Nothing is ever probed speculatively
+otherwise.
+
+**`limit`, `sort` and `scanLimit`.** Rows come in *completion* order — a
+search reads with `deliveryOrder: 'completion'` (extract-core's
+`queryRows`), so a scene from a row group that finished reading first
+reaches `onScenes` before one from an earlier, slower row group, rather
+than waiting for its turn — so the newest N cannot be had without reading
+every match either way. A search therefore reads up to `scanLimit`
+matching rows (5,000 by default), then sorts, then cuts to `limit`.
+`truncated` says there were more matches than `scenes` returned;
+`partial: true` says the read itself stopped at `scanLimit` — **by
+completion order, not file order**, so which matches make the cut can
+depend on which row group happened to finish first — and the order of
+what came back is over that subset only; narrow the area or the dates.
+`matched` is how many rows were read. `onScenes` batches are unsorted,
+uncut, and in completion order too. A non-positive or non-finite `limit`
+(`0`, a negative number, `NaN`) is not refused: it falls back to the default
+(200), the same rule `CatalogIndex.search`'s `limit` already followed.
 
 **A scene's files are resolved when you ask for them**, not for every row.
 `resolveAssets(scene)` returns the first of:

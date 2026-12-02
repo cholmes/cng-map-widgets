@@ -318,8 +318,11 @@ export class ImagerySearchControl {
     });
     this._render();
     // Resolve the dataset and settle the profile while the person is still
-    // reading the panel. A failure here is reported by the search that follows.
-    this.ready = this.model.warm().catch(() => {});
+    // reading the panel, and -- for a partitioned archive -- prefetch the
+    // footer(s) the panel's own date window will need, so the first real
+    // search pays for row reads only. A failure here is reported by the
+    // search that follows.
+    this.ready = this.model.warm({ time: this._timeFromFields() }).catch(() => {});
     return root;
   }
 
@@ -357,11 +360,24 @@ export class ImagerySearchControl {
     }
     this._notice = null;
     this.model.setArea(area);
-    // Dates are whole days, and "to" is inclusive: the window ends at the next midnight.
+    this.model.setTime(this._timeFromFields());
+    await this.model.run();
+  }
+
+  /** The `From`/`To` date fields as `{ start?, end? }` ISO strings. Dates are whole days, and "to" is
+   * inclusive: the window ends at the next midnight. Shared by `search()` and the warming below, so
+   * `warm()` is always asked to prepare the exact window a search would use right now. */
+  _timeFromFields() {
     const start = this._from.value ? `${this._from.value}T00:00:00Z` : undefined;
     const endMs = this._to.value ? Date.parse(`${this._to.value}T00:00:00Z`) : NaN;
-    this.model.setTime({ start, end: Number.isFinite(endMs) ? new Date(endMs + 86_400_000).toISOString() : undefined });
-    await this.model.run();
+    return { start, end: Number.isFinite(endMs) ? new Date(endMs + 86_400_000).toISOString() : undefined };
+  }
+
+  /** Re-warm the search for the panel's current dates: prefetches the footer(s) that window's first
+   * real search will need (recipe 7's "warm() reads the footer for the window the first search will
+   * use"). Never thrown at: a stale/failed warm is the model's problem, not this caller's. */
+  _warm() {
+    this.model.warm({ time: this._timeFromFields() }).catch(() => {});
   }
 
   // --- building blocks --------------------------------------------------------------
@@ -379,6 +395,12 @@ export class ImagerySearchControl {
     const input = this._el('input');
     input.type = 'date';
     if (/^\d{4}-\d{2}-\d{2}$/.test(value ?? '')) input.value = value;
+    // Re-warm for the new window on every date change: cheap (a repeat or
+    // in-flight warm is shared/deduped, not repeated -- ImagerySearch.warm()'s
+    // own doc comment) and never blocks or races an actual search, which
+    // still runs its own full plan regardless of what warming has or hasn't
+    // finished.
+    input.addEventListener('change', () => this._warm());
     field.append(input);
     parent.append(field);
     return input;

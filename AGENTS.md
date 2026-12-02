@@ -404,10 +404,16 @@ const filter = {
 };
 
 const est = await estimate(dataset, area, filter);
-est.files;        // { total: 12, selected: 1 }
+est.files;        // { total: 17, selected: 1 } <- one part per `data`-role ASSET, not per
+                  //    item: this collection's current year publishes the year's archive
+                  //    plus a rolling monthly file per month since the last fold, and they
+                  //    hold different scenes. The count therefore moves over time.
 est.rowGroups;    // { total: 825, selected: 27 } -- pruned by the geometry's
                   //    native GeospatialStatistics (see pitfall 10)
-est.requests;     // 28  <- was 838 before native statistics were read
+est.requests;     // 86  <- the REAL range count: about 4 per selected row group,
+                  //    because the projected column chunks are not adjacent. (It
+                  //    said 28 -- one per row group -- until the model was fixed;
+                  //    see pitfall 9. Before native statistics it was ~3,300.)
 est.columns;      // ['id', 'datetime', 'eo:cloud_cover', 'geometry']
 est.warnings;     // includes 'share-alike' (no longer 'no-covering')
 ```
@@ -424,7 +430,19 @@ source: {
   // Optional per-file metadata. Supply it and whole files prune with ZERO
   // HTTP requests.
   parts: [
-    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null] },
+    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null],
+      // Optional: a published index of that file's footer (`cng-pqidx/1.0`,
+      // spec-draft/parquet-sidecar.md). One small document instead of the
+      // footer -- 0.4 MB against 7.9 MB on Sentinel-2's 2025 part -- and
+      // the rows are always IDENTICAL, `est.metadataSource` says `'index'`.
+      // `est.prune`/`est.rows`/`est.readBytes` are unchanged too ONLY when
+      // the index carries the same statistics as the footer for the columns
+      // the filter uses -- a publisher may narrow `--stats`, in which case
+      // pruning through the index is correspondingly weaker (more read,
+      // possibly a `no-statistics` the footer path would not raise). It may
+      // be on another host; its offsets are absolute. `null` means "there
+      // is none, do not look", which is also what omitting it means.
+      indexUrl: 'https://…/a.pqidx.json' },
   ],
 }
 ```
@@ -600,11 +618,22 @@ Reading the estimate:
 ```js
 est.rows;        // { min, max, estimate, exact } -- exact:false means it is a MODEL
 est.readBytes;   // exact:true -- summed column-chunk sizes from the footers
-est.requests;    // request DEPTH is the latency on this path, not bytes
+est.requests;    // request DEPTH is the latency on this path, not bytes -- and it is
+                 //   now the REAL range count (pitfall 9), not one per row group
+est.coalesce;    // null unless you passed `coalesce`; then the policy plus
+                 //   { wasteBytes, requestsWithout } -- what the trade costs and saves
 est.prune;       // the narration: [{ stage, before, after, basis }, …]
 est.columns;     // the output projection
 est.warnings;    // see below
+est.metadataSource;  // 'footer' | 'index' | 'mixed' -- see recipe 7's note on published indexes
 ```
+
+**Exception: `est.metadataSource` is absent on a raw-passthrough estimate**
+(`output.format: 'parquet-raw'`, recipe 3e). That path never opens a
+part's footer OR a published index at all -- its plan comes from part
+metadata (a declared `bbox`/`interval`/`rowCount`, or a probed size), so
+there is no "which kind of metadata" to report. Read it as absent, not as
+`'footer'` by default.
 
 Warning codes and what they mean for you: `no-covering` (no bbox column —
 or a declared covering none of the files can be read from — → full scan),
@@ -617,7 +646,17 @@ applied to it), `degraded-to-bbox` (the `Area` has no usable
 — say "between X and Y", do not pretend to know), `share-alike` (the output
 inherits a share-alike license), `large-download` (`{ bytes, estimatedSeconds
 }`, fires over 1 GiB), `slow-download` (`{ estimatedSeconds }`, fires over
-120 s at an assumed 10 MB/s) — nine codes so far.
+120 s at an assumed 10 MB/s), `index-unusable` (`{ indexUrl, reason }` —
+a part's published parquet-footer index was found and not used, `reason`
+one of `'spec'` / `'invalid'` / `'fetch-failed'` / `'stale'`), `index-partial`
+(`{ indexUrl, missing }` — it does not cover those columns), `data-asset-skipped`
+(`{ url, assets }` — a `data`-role, plainly-parquet asset of the same STAC
+item or collection-mirror row was passed over because another asset already
+qualified as the slice; FIRMS' `aggregate-r5`/`aggregate-r8` beside `data`
+raise this, correctly — they are a different table, not a bigger answer) —
+twelve codes so far. `index-unusable`/`index-partial`/`data-asset-skipped`
+are all informational: nothing was read wrong, only dearer or narrower than
+it might have been. Do not show them to an end user.
 
 The raw path (recipe 3e) raises `share-alike` exactly as the decoded path
 does — it matters most there, since a single file is handed over verbatim
@@ -641,8 +680,8 @@ neither this warning nor any other signal fires for the second group — a
 known gap, not a correctness bug (`basis` itself is never wrong; there is
 just no way yet to say "some of these").
 
-**All twelve codes above — the nine first, plus these three raw-only ones —
-are FLAT on the warning object** (`w.bytes`, never `w.context.bytes`), so a
+**All fifteen codes above — the twelve first, plus these three raw-only ones
+— are FLAT on the warning object** (`w.bytes`, never `w.context.bytes`), so a
 consumer can switch on `w.code` without special-casing any of them.
 
 Output formats: `geojson` (`memoryFactor: 0` — streams; options `precision`,
@@ -825,11 +864,47 @@ Hard rules:
   minutes and up to 64 entries, least recently used dropped first
   (`options.maxAgeMs`; a bigger bound needs your own `options.cache`, a
   `createPlanCache({ maxEntries })`), so a repeated search pays for row
-  reads only. `search.warm()`, when the panel opens, pays for the listing
-  ahead of time — and for the footer too only when the items are one file
-  (NAIP, OpenAerialMap), not a partitioned set (Sentinel-2).
+  reads only. `search.warm()`, when the panel opens, pays for the listing ahead of
+  time — and for the footer too only when the items are one file (NAIP,
+  OpenAerialMap), not a partitioned set (Sentinel-2) **unless you tell it
+  the window**: `search.warm({ time, area? })` additionally opens the
+  footer(s) of whichever parts that window selects (Sentinel-2: usually
+  one year, out of a 12-file listing), so the first `search()` with that
+  SAME window finds the listing AND the footer already cached and pays for
+  row reads only. Call it again with a new window (a changed date field)
+  to warm that one too — a search that starts before a warm finishes
+  shares its in-flight listing/footer loads rather than repeating them,
+  and a footer that fails to open while warming is never fatal and never
+  poisons the search that follows. Omit the window, or call `warm()` with
+  none, and it costs exactly what it always did: the listing, never every
+  part's footer opened blindly.
+- `imageryProfile(collection, { baseUrl })` keeps the `collection` document
+  it was handed (`profile.collectionDocument`), and `ImagerySearch` forwards
+  it to `resolveDataset`/`enumeratePartitions` instead of fetching
+  `collectionUrl` again -- so the snippet above, which already fetches the
+  collection itself, issues **zero** further requests for it. Before this,
+  a cold search of a partitioned collection fetched its `collection.json`
+  three times over (this page, `resolveDataset`, and the `stac-items`
+  enumeration reading its `links`).
 - **Do not ask for `assets` in a search of Sentinel-2.** It is a JSON string
   of about 18 KB a row. `layerSpecFor(scene)` finds the one asset it needs.
+- **A part can publish an index of its footer** (`cng-pqidx/1.0`,
+  spec-draft/parquet-sidecar.md): one small JSON document carrying the
+  column-chunk byte ranges and per-row-group statistics a plan needs, in
+  place of the footer — 0.4 MB against 7.9 MB on Sentinel-2's 2025 part, one
+  request instead of three. The rows returned never change; what can change
+  is pruning cost when the index carries fewer statistics than the footer
+  for the columns searched, and `plan.metadataSource`
+  (`'footer' | 'index' | 'mixed'`) says which was used. A collection's items declare theirs as an asset with
+  `roles: ['index']` bound by `cng:indexes`, which costs no extra request
+  because the item document is fetched anyway. For a collection that
+  declares none — every published one today — supply them yourself:
+  `imageryProfile(collection, { baseUrl, indexes: { '<part url>': '<index
+  url>' } })`, or `indexNaming: '{stem}.pqidx.json'` (`{stem}`, `{name}`,
+  `{parent}` are filled from the part's URL, and the template may point at
+  another host, since an index's offsets are absolute). `indexNaming` is the
+  one form that can 404; a miss reads the footer and raises
+  `index-unusable`.
 - A non-finite or non-positive `limit` (`0`, a negative number, `NaN`) is
   not refused: it falls back to the default (200).
 - `truncated: true` means `limit` cut the list, not that the search failed.
@@ -1198,11 +1273,52 @@ you write your own reader, pass it.
 parallel, and `onBatch` still delivers them in row-group order, so output
 order is unchanged. Request *depth* is still the latency on this path, so
 `est.requests` is still the number to show a user and to budget against.
-That number also got far smaller: the s2 footprints query planned **838
-requests** before native geometry statistics were read and plans **28**
-after (measured, live, 2026-11-17). Lower the option for a
-file with very large row groups: peak memory is one decoded row group per
-concurrent read.
+Lower the option for a file with very large row groups: peak memory is one
+decoded row group per concurrent read.
+
+**`est.requests` used to be one per selected row group, and that was about
+4x too low.** A projected read is several column chunks and they are not
+adjacent: hyparquet merges gaps up to 8 KiB, which leaves about four range
+requests per row group on the s2 item table (measured live: **87 requests**
+for 21 selected row groups, where the old model said 22). It now counts the
+runs, from the chunk offsets the footer or the published index already
+carries, and a unit test holds the number to what a real read issues.
+
+**You can trade bytes for requests, and by default nothing does.**
+`coalesce: true` (on `estimate`, `download`, `queryRows` and
+`new ImagerySearch`) merges a read's column-chunk ranges that sit within
+64 KiB of each other, inside four bounds — an absolute gap cap, an absolute
+waste cap, an adaptive waste *ratio* against the bytes the run wants, and a
+span cap that keeps peak memory near one row group per concurrent read. On
+recipe 7's s2 imagery search -- nine columns, whose chunks sit tens of KB
+apart -- it does what it says: **87 range requests become 47**
+(84 → 44 on the index path) for **+2.1 MB, +26% of the row bytes**, with
+the same 18 scenes. What it does *not* buy is time, at 12 concurrent reads:
+5 paired runs of 5 were **slower** with it (index path 5.7–6.6 s off,
+6.2–7.4 s on), because at that parallelism the extra bytes cost more than
+the saved requests. At 4 concurrent reads the same query is marginally
+faster with it. So it is off unless asked for; turn it on where the request
+count is what binds (a browser capped at 6 connections per host, a host
+charged per request, a low-concurrency read), and measure. `coalesce:
+false` and `{ gapBytes: 0 }` are the same as not asking.
+`est.coalesce.wasteBytes` is what it will read and throw away;
+`est.readBytes` deliberately does **not** move (it is the column-chunk
+bytes, exact, and the ceiling gates on it). FIRMS detections, measured the
+same way, goes from 10 requests to 7 for +0.05 MB, and recipe 3c's
+four-column footprint estimate does not change at all (86 requests either
+way, `wasteBytes: 0`) — on a narrow projection the waste ratio declines
+every candidate merge, which is the bound working, not a no-op.
+
+"Still delivers in row-group order" is the *default*, not the only mode.
+`queryRows`'s (and so `ImagerySearch.search()`'s) internal engine call can
+pass `deliveryOrder: 'completion'`: `onBatch`/`onRows` then fires the
+moment each row group's OWN read finishes, instead of waiting for every
+earlier one to arrive first — which is what let a slow first row group of
+a Sentinel-2 search hold up every scene behind it, even ones already read.
+`download()` and every format writer keep the default (`'file'`): a file's
+row order has to be stable, and `filter.limit` with `'completion'` is
+honoured by *completion* order, not file order (a deliberate difference,
+fine for a search's `scanLimit`, wrong for a download's page of rows).
 
 ### 10. `includeBbox: true` is a no-op without a covering — but `{ kind: 'none' }` no longer means "full scan"
 
@@ -1440,6 +1556,13 @@ node examples/quickstart/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6
 node examples/imagery-search/verify.mjs 8000     # recipe 7: Sentinel-2, NAIP and OpenAerialMap (add `naip` for one)
+node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned from a published footer index,
+                                      # served locally against the live 6.31 GB file. Generate the index first:
+                                      #   node tools/make-parquet-index.mjs \
+                                      #     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+                                      #     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+                                      #     --stats datetime,eo:cloud_cover --out 'examples/imagery-search/.pqidx/year=2025.items.pqidx.json'
+                                      # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
 

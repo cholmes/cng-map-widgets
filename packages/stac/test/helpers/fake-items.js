@@ -19,7 +19,7 @@
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { parquetWriteBuffer } from 'hyparquet-writer';
-import { setHyparquetModules } from '@cngeo/extract-core';
+import { setHyparquetModules, indexFromMetadata } from '@cngeo/extract-core';
 
 setHyparquetModules({ hyparquet, compressors });
 
@@ -286,6 +286,63 @@ export function s2Profile() {
       { column: 'platform', label: 'Platform', kind: 'enum', type: 'string' },
     ],
     searchColumns: ['id', 'datetime', 'bbox', 'geometry', 'eo:cloud_cover', 'platform', 'thumbnail_url'],
+  };
+}
+
+// --- the same Sentinel-2-like pair, with a published cng-pqidx index each ---------
+
+export const S2_INDEX_URLS = ['https://index.invalid/s2/a.pqidx.json', 'https://index.invalid/s2/b.pqidx.json'];
+
+/** An AsyncBuffer over bytes already in memory. */
+const bufferOf = (bytes) => ({
+  byteLength: bytes.byteLength,
+  slice: async (start, end) => bytes.buffer.slice(bytes.byteOffset + start, bytes.byteOffset + (end ?? bytes.byteLength)),
+});
+
+/**
+ * A `cng-pqidx/1.0` document for `bytes`, generated from the file's own real footer.
+ *
+ * `stats` is worth passing for a STRING time column: the generator's default
+ * set is numeric, temporal and boolean columns, and an ISO-8601 `datetime`
+ * stored as a STRING (this fixture's, OpenAerialMap's) is none of those by
+ * type -- so without naming it, the index carries no time statistics and the
+ * time filter prunes nothing at all. That is a legitimate publisher choice
+ * (design doc D3: prune less, never read the footer for it), but it is not
+ * the choice a real publisher of a scene index would make.
+ */
+export async function pqidxFor(bytes, href, columns, stats) {
+  const metadata = await hyparquet.parquetMetadataAsync(bufferOf(bytes), { initialFetchSize: 65_536, geoparquet: false });
+  return JSON.parse(
+    JSON.stringify(
+      indexFromMetadata(metadata, { file: { href, byteLength: bytes.byteLength }, ...(columns ? { columns } : {}), ...(stats ? { stats } : {}), generator: 'fake-items' }),
+    ),
+  );
+}
+
+/** `allHost()` plus a published index beside each of the two Sentinel-2-like files. */
+export async function s2IndexedHost(opts) {
+  const files = [s2Items([0, 1, 2, 3]), s2Items([4, 5, 6, 7])];
+  const resources = { [S2_URLS[0]]: files[0], [S2_URLS[1]]: files[1] };
+  for (let i = 0; i < files.length; i++) resources[S2_INDEX_URLS[i]] = await pqidxFor(files[i], S2_URLS[i], undefined, ['datetime', 'eo:cloud_cover']);
+  for (let i = 0; i < LONS.length; i++) resources[S2_ITEM_URL(i)] = s2ItemJson(i);
+  const host = itemsHost(resources, opts);
+  return {
+    ...host,
+    indexRequests: () => host.log.filter((e) => S2_INDEX_URLS.includes(e.url)).length,
+    /** Footer reads and HEADs against the parquet files themselves. */
+    parquetOverhead: () => host.overhead().filter((e) => S2_URLS.includes(e.url)),
+  };
+}
+
+/** `s2Profile()` whose parts each declare their published index (design doc §8's `parts[].indexUrl`). */
+export function s2IndexedProfile() {
+  const profile = s2Profile();
+  return {
+    ...profile,
+    dataset: {
+      ...profile.dataset,
+      source: { kind: 'parquet-set', parts: S2_URLS.map((url, i) => ({ url, indexUrl: S2_INDEX_URLS[i] })) },
+    },
   };
 }
 

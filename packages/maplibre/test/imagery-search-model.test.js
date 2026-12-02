@@ -27,11 +27,15 @@ const specOf = (s) => ({ spec: 'cng-layer/1.0', id: `s2:${s.id}`, title: s.id, k
 /** An ImagerySearch stand-in. Each `search()` is held until the test lets it go. */
 function stubSearch(overrides = {}) {
   const calls = [];
+  const warmCalls = [];
   const stub = {
     profile: PROFILE,
     calls,
+    warmCalls,
     cancelled: 0,
-    warm: async () => {},
+    warm: async (window) => {
+      warmCalls.push(window);
+    },
     search(query) {
       let release;
       const call = { query, superseded: false };
@@ -84,6 +88,24 @@ function stubManager() {
 }
 
 const AREA = { type: 'Area', name: 'somewhere', bboxes: [[0, 0, 1, 1]] };
+
+// --- warm(window): forwarded to the injected search, for recipe 7's "warm()
+// reads the footer for the window the first search will use" ----------------
+
+test('warm(window) forwards the window to search.warm() as-is', async () => {
+  const search = stubSearch();
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager: stubManager() });
+  const window = { time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } };
+  await model.warm(window);
+  assert.deepEqual(search.warmCalls, [window]);
+});
+
+test('warm() with no argument forwards undefined, not an empty object -- the search tells the difference', async () => {
+  const search = stubSearch();
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager: stubManager() });
+  await model.warm();
+  assert.deepEqual(search.warmCalls, [undefined]);
+});
 
 // --- what a run sends -------------------------------------------------------------------
 

@@ -24,8 +24,21 @@ export { boundedExact, boundedRange, addBounded, sumBounded, scaleBounded, capBo
 export { enumeratePartitions, partitionPruneCascade, resolveMirrorPartUrl } from './partitions.js';
 export { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, predicateExcludesRowGroup, avgColumnBytesPerRow, STATS_PRUNABLE_OPS } from './prune.js';
 export { createPlanCache, partListingKey, PLAN_CACHE_MAX_ENTRIES } from './plan-cache.js';
+// `cng-pqidx/1.0` (spec-draft/parquet-sidecar.md). Exported because the
+// format is meant to have other implementations: a publisher generating one
+// (`indexFromMetadata`), a CI job validating one (`parseParquetIndex`,
+// `ParquetIndexError.reason`), a client deciding whether one can answer a
+// query (`indexCovers`), and anyone wanting the metadata object the document
+// stands for (`metadataFromIndex`). `INDEX_SPEC` is the one `spec` value a
+// 1.0 reader accepts, and what a STAC asset's `cng:index_spec` is compared
+// against. The helpers the client seam uses internally (`coverageMisses`,
+// `indexUrlForPart`, `projectionFor`) stay internal: they are how THIS
+// package wires the format in, not part of it.
+export { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, indexCovers, ParquetIndexError } from './parquet-index.js';
 export { queryRows, describeDataset } from './query.js';
+export { warmParts } from './estimate.js';
 export { remoteByteLength } from './parquet-io.js';
+export { COALESCE_DEFAULTS, resolveCoalescePolicy, coalesceRanges, plannedRequestCount, plannedWasteBytes } from './coalesce.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from '@cngeo/spec';
 export { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate } from './raw.js';
 

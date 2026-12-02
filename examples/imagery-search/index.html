@@ -129,7 +129,15 @@ try {
   ]);
 
   // One document in, everything a search needs out. No further request.
-  const profile = imageryProfile(collection, { baseUrl: preset.url });
+  //
+  // `?pqidx=<template>` points the search at published parquet-footer
+  // indexes (`cng-pqidx/1.0`) for a collection whose items declare none:
+  // a template filled from each part's URL, `{stem}` / `{name}` /
+  // `{parent}`, which may live on another host entirely because an index's
+  // offsets are absolute. A part with no index there simply 404s and the
+  // footer is read, which is why this is opt-in and never a default.
+  const pqidx = params.get('pqidx');
+  const profile = imageryProfile(collection, { baseUrl: preset.url, ...(pqidx ? { indexNaming: pqidx } : {}) });
   const search = new ImagerySearch(profile);
 
   const manager = new LayerManager(map);

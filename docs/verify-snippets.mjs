@@ -1186,8 +1186,12 @@ async function groupAgents() {
       limit: 100,
     };
     const est = await estimate(dataset, area, filter);
-    assert.equal(est.files.total, 12); // one STAC item per year= partition
-    assert.equal(est.files.selected, 1, 'a one-week window selects one year');
+    // One part per `data`-role ASSET, not per STAC item: the current year
+    // publishes its archive plus a rolling file per month since the last
+    // fold, so this count moves over time (17 on 2026-11-27, of which 12
+    // are year archives). Asserted as a floor, deliberately.
+    assert.ok(est.files.total >= 12, `expected at least one part per year= partition, got ${est.files.total}`);
+    assert.equal(est.files.selected, 1, 'a one-week window in 2025 selects one part');
     assert.ok(!est.columns.includes('assets'), 'the fat assets column is not in the projection');
     assert.deepEqual(est.columns, ['id', 'datetime', 'eo:cloud_cover', 'geometry']);
     // This collection's `bbox` column is a LIST, not a struct covering, so
@@ -1200,7 +1204,26 @@ async function groupAgents() {
     assert.ok(!est.warnings.some((w) => w.code === 'no-covering'));
     // CC-BY-SA-3.0-IGO: the estimate tells you the output carries share-alike.
     assert.ok(est.warnings.some((w) => w.code === 'share-alike'));
-    return `${est.files.selected}/${est.files.total} year partitions, ${est.rowGroups.selected}/${est.rowGroups.total} row groups, ${est.requests} requests`;
+    // AGENTS.md pitfall 9: `est.requests` is the REAL range count -- one per
+    // run of nearby column chunks -- so on this wide table it is several per
+    // selected row group, not one.
+    assert.ok(
+      est.requests > est.rowGroups.selected * 2,
+      `expected several range requests per row group, got ${est.requests} for ${est.rowGroups.selected}`,
+    );
+    assert.equal(est.coalesce, null, 'coalescing is off unless asked for');
+    // ...and asking for it can merge those runs, for more bytes. On THIS
+    // projection -- four narrow columns of a 57-column table -- the adaptive
+    // waste ratio refuses every candidate merge and the plan is unchanged,
+    // which is the bound working, not a no-op: the nine-column search of
+    // recipe 7 is where the same policy turns 87 requests into 47.
+    const merged = await estimate(dataset, area, filter, { coalesce: true });
+    assert.ok(merged.requests <= est.requests, `coalescing must never add requests: ${est.requests} -> ${merged.requests}`);
+    assert.equal(merged.coalesce.requestsWithout, est.requests);
+    assert.equal(merged.coalesce.gapBytes, 65_536);
+    assert.ok(merged.coalesce.wasteBytes >= 0 && merged.coalesce.wasteBytes <= 1024 * 1024 * est.rowGroups.selected, 'the waste it trades is bounded, and disclosed');
+    assert.deepEqual(merged.readBytes, est.readBytes, 'readBytes keeps its exact, column-chunk meaning');
+    return `${est.files.selected}/${est.files.total} year partitions, ${est.rowGroups.selected}/${est.rowGroups.total} row groups, ${est.requests} requests (${merged.requests} with coalesce: true, +${(merged.coalesce.wasteBytes / 1e6).toFixed(2)} MB)`;
   });
 
   await snippet('AGENTS.md', 'recipe 3e: parquet-raw passthrough (original bytes, not decoded)', async () => {

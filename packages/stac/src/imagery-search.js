@@ -17,7 +17,7 @@
 //      anyway.
 
 import { CngError, validateLayerSpec } from '@cngeo/spec';
-import { queryRows, describeDataset, createPlanCache } from '@cngeo/extract-core';
+import { queryRows, describeDataset, createPlanCache, warmParts } from '@cngeo/extract-core';
 import { httpUrl } from './url.js';
 import { asUtc } from './time.js';
 import { isTiffType } from './media-type.js';
@@ -147,6 +147,15 @@ const superseded = () => ({ scenes: [], truncated: false, matched: 0, partial: f
  * `described.columns` is the file's real schema when the dataset is one file.
  * For a partitioned dataset no footer has been read, and the columns the
  * collection declared are all there is to go on.
+ *
+ * An entry may name a column WITHOUT saying whether it is a struct: that is
+ * what `@cngeo/extract-core`'s `schemaColumns()` reports when the plan came
+ * from a published index, whose `coverage.file_columns` lists every column
+ * the file holds but describes none of them. A missing `struct` therefore
+ * means "not known", never `false` -- reading it as `false` would decide
+ * that a struct `assets` column is a JSON string and quietly stop a search
+ * reading the assets it could have had. Presence, which is what every other
+ * decision here turns on, is answered correctly either way.
  */
 function settleProfile(profile, described) {
   const real = described.columns ? new Map(described.columns.map((c) => [c.name, c])) : null;
@@ -159,7 +168,13 @@ function settleProfile(profile, described) {
     const interval = settled.table.timeInterval;
     if (interval && !(has(interval.start) && has(interval.end))) delete settled.table.timeInterval;
     const assets = real.get('assets');
-    settled.assets = assets ? (assets.struct ? 'struct' : 'json') : 'unknown';
+    settled.assets = assets
+      ? 'struct' in assets
+        ? assets.struct
+          ? 'struct'
+          : 'json'
+        : profile.assets // the column is there, but this schema does not say how it is encoded
+      : 'unknown';
     if (!settled.displayAsset && assets?.struct) {
       const fields = assets.fields ?? [];
       settled.displayAsset = fields.find((f) => f === 'visual') ?? fields.find((f) => f === 'image') ?? fields[0];
@@ -195,6 +210,10 @@ export class ImagerySearch {
    *   maxAgeMs?: number,    Lifetime of the cache this makes (default 10 minutes).
    *   timeoutMs?: number,   How long any one request may take: preparing, a footer, a row read (default 60 s; 0 = no limit).
    *   scanLimit?: number,   Most matching rows one search reads (default 5000).
+   *   coalesce?: object|boolean,  Merge each row-group read's nearby column-chunk ranges, trading bytes
+   *                        for requests (`@cngeo/extract-core`'s `resolveCoalescePolicy`). Off unless
+   *                        asked for: `true` halves the request count of an s2 search for +26% bytes,
+   *                        which measured no faster at the default 12 concurrent reads.
    * }} [options]
    */
   constructor(profile, options = {}) {
@@ -212,6 +231,10 @@ export class ImagerySearch {
       options.cache ??
       createPlanCache({ loadTimeoutMs: this._timeoutMs, ...(options.maxAgeMs === undefined ? {} : { maxAgeMs: options.maxAgeMs }) });
     this._scanLimit = options.scanLimit ?? DEFAULT_SCAN_LIMIT;
+    // Forwarded to every row-group read. Off unless a caller asks: halving
+    // the request count costs +26% bytes, and measured no faster at the
+    // engine's 12 concurrent reads (extract-core's `resolveCoalescePolicy`).
+    this._coalesce = options.coalesce;
     this._generation = 0;
     /** @type {AbortController|null} */
     this._controller = null;
@@ -220,6 +243,10 @@ export class ImagerySearch {
     this._dataset = null;
     /** @type {Map<string, Promise<Record<string, object>>>} */
     this._items = new Map();
+    /** The window the most recent footer-warming call was for; see `warm()`. */
+    this._footerWarmKey = null;
+    /** @type {Promise<void>|null} */
+    this._footerWarm = null;
   }
 
   /**
@@ -227,9 +254,23 @@ export class ImagerySearch {
    * read its footer and settle the profile against it. Idempotent; a search
    * calls it. Call it yourself when a search panel opens, so the first search
    * does not pay for it. A failure is not remembered.
+   *
+   * With `window` (`{ area?, time? }` -- the same shape `search()` takes),
+   * also opens the footer(s) of whichever parts that window selects, for a
+   * PARTITIONED dataset (Sentinel-2's year files): once this resolves, a
+   * `search()` with the same window finds the listing AND those footers
+   * already in the plan cache, and pays for row reads only. Omit `window`
+   * (or call `warm()` with none) and this costs exactly what it always
+   * did -- the listing, never a part's footer opened blindly. Call it again
+   * with a new window (a changed date field) to warm that one too; a
+   * search that starts before either finishes shares the same underlying
+   * listing/footer loads rather than repeating them (plan-cache.js), and a
+   * footer that fails to open here is never fatal and is simply not in the
+   * cache afterwards -- the search that actually needs it reads it itself.
+   * @param {{ area?: import('@cngeo/spec').Area|null, time?: { start?: string, end?: string } }} [window]
    * @returns {Promise<void>}
    */
-  warm() {
+  warm(window) {
     if (!this._ready) {
       // Under its own time limit, not any one search's signal: a search that
       // is superseded must not undo a preparation the next search needs.
@@ -250,7 +291,27 @@ export class ImagerySearch {
           }, ms);
         }
       });
-      const work = describeDataset(this._given.dataset, { cache: this._cache, fetch: this._fetch, signal: limited ? controller.signal : undefined }).then((described) => {
+      const work = describeDataset(this._given.dataset, {
+        cache: this._cache,
+        fetch: this._fetch,
+        signal: limited ? controller.signal : undefined,
+        // The collection document the profile was already built from, if
+        // any -- so this does not re-fetch what the caller (and
+        // `imageryProfile()`) already read. See `resolveDataset`'s doc
+        // comment in `@cngeo/extract-core`.
+        collectionDocument: this._given.collectionDocument,
+        // What a search will ask for -- in principle, so that for a
+        // single-file item table this reads the part's published index
+        // rather than its footer when one covers the search. In practice,
+        // `describeDataset({ columns })` can only do that for a dataset
+        // whose descriptor declares `table.columns` (its `projectionFor`
+        // returns null otherwise, finding 11), and `imageryProfile()`'s
+        // single-file dataset declares no `table` at all -- so today this
+        // always reads the footer here, exactly as omitting `columns`
+        // would. Left in place for the partitioned case (`warmParts`
+        // below), and in case a future profile DOES declare a table.
+        columns: this._given.searchColumns,
+      }).then((described) => {
         this._dataset = described.dataset;
         this.profile = settleProfile(this._given, described);
       });
@@ -270,7 +331,36 @@ export class ImagerySearch {
         if (this._ready === ready) this._ready = null;
       });
     }
-    return this._ready;
+    const base = this._ready;
+    const time = window?.time && (window.time.start || window.time.end) ? window.time : undefined;
+    const area = window?.area ?? null;
+    if (!time && !area) return base;
+    // Dedupe repeat calls with the SAME window (the control re-warms on
+    // every date-field change): a window already being warmed, or one
+    // already warmed by the time this is called again, is not warmed a
+    // second time -- `warmParts` itself would no-op on an already-cached
+    // footer anyway, but this also skips resolving/listing again.
+    const key = JSON.stringify({ time: time ?? null, areaId: area?.id ?? null });
+    if (this._footerWarmKey !== key) {
+      this._footerWarmKey = key;
+      this._footerWarm = base.then(
+        () =>
+          // `columns` is what a search will ask for, and it is what decides
+          // whether a part's PUBLISHED INDEX can answer it (0.25 MB) or its
+          // footer must be read (7.9 MB, measured on Sentinel-2's 2025
+          // part). Warming the wrong one of the two is worse than not
+          // warming at all: the search then pays for the other anyway. It
+          // is read from `this.profile`, which `base` has by now settled
+          // against the item table, so it is the same list `search()` will
+          // put in `filter.columns.include`.
+          warmParts(this._dataset, { area, time }, { cache: this._cache, fetch: this._fetch, columns: this.profile.searchColumns }).catch(() => {}),
+        () => {}, // the base preparation's own failure is base's to report, not this
+      );
+    }
+    // `base` is awaited directly (not just through the chain above) so its
+    // rejection -- a real failure, e.g. a timeout -- still propagates; a
+    // footer-warming failure never does (see above).
+    return Promise.all([base, this._footerWarm]).then(() => undefined);
   }
 
   /**
@@ -278,8 +368,9 @@ export class ImagerySearch {
    * resolves `{ scenes: [], superseded: true }`.
    *
    * `sort` and `limit` apply to what was READ, and a read is bounded by
-   * `scanLimit` matching rows: rows come in file order, so the newest N cannot
-   * be had without reading every match. `partial: true` says the read stopped
+   * `scanLimit` matching rows: rows come in COMPLETION order (this search
+   * reads with `deliveryOrder: 'completion'`, not file order), so the
+   * newest N cannot be had without reading every match. `partial: true` says the read stopped
    * at `scanLimit` and the order is over that subset only -- narrow the area or
    * the dates. `truncated` says there were more matches than `scenes` returned.
    *
@@ -348,6 +439,16 @@ export class ImagerySearch {
         // for good fails all of it. Two more tries, a moment apart (seen
         // live: a host that answered 520 to a read and to its first retry).
         readRetries: 2,
+        // A search sorts its own results (`sortScenes`, after the scan
+        // completes) and has no use for file order, so a slow early row
+        // group should not hold up `onScenes` for every later one that
+        // already finished reading (engine-hyparquet.js's module doc
+        // comment). `scanLimit` (`filter.limit` here) is then satisfied by
+        // completion order rather than file order -- a deliberate trade,
+        // documented there and acceptable for a soft scan ceiling almost
+        // never actually reached by a real search.
+        deliveryOrder: 'completion',
+        coalesce: this._coalesce,
         onPlan: (plan) => {
           if (!stale()) query.onPlan?.(plan);
         },
@@ -511,6 +612,8 @@ export class ImagerySearch {
     // A cache the host passed in is the host's, and may be serving other searches.
     if (this._ownsCache) this._cache.clear();
     this._ready = null;
+    this._footerWarmKey = null;
+    this._footerWarm = null;
   }
 }
 
