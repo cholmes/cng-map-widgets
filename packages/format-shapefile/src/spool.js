@@ -288,23 +288,56 @@ export function probeOpfs(options = {}) {
   return opfsProbe;
 }
 
-/** True in a Node-like runtime (where `nodeSpool` will work). */
-export function hasNodeFs() {
-  return typeof process !== 'undefined' && !!process.versions?.node;
+/** @type {Promise<{ ok: boolean, reason: string|null }>|null} */
+let nodeProbe = null;
+
+/**
+ * Can this environment spool to a temp file? Looks like a Node runtime
+ * AND actually manages one round trip -- a bundler's `process` shim can
+ * claim `versions.node` in a browser, where `import('node:fs/promises')`
+ * then fails, and finding that out at download time rather than at probe
+ * time would mean a failed download instead of a heap fallback.
+ *
+ * @param {{ force?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, reason: string|null }>}
+ */
+export function probeNodeFs(options = {}) {
+  if (options.force) nodeProbe = null;
+  if (nodeProbe) return nodeProbe;
+  nodeProbe = (async () => {
+    if (typeof process === 'undefined' || !process.versions?.node) return { ok: false, reason: 'no-node-fs' };
+    let spool = null;
+    try {
+      spool = await nodeSpool('probe');
+      await spool.append(new Uint8Array([1, 2, 3, 4]));
+      await spool.seal();
+      let seen = 0;
+      for await (const chunk of spool.read()) seen += chunk.length;
+      return seen === 4 ? { ok: true, reason: null } : { ok: false, reason: 'read-back-mismatch' };
+    } catch {
+      return { ok: false, reason: 'node-fs-unusable' };
+    } finally {
+      await spool?.dispose().catch(() => {});
+    }
+  })();
+  return nodeProbe;
 }
 
 /**
- * Which backend this environment gets, probed once. OPFS first (a
- * browser), then a temp file (Node), then the heap.
+ * Which backend this environment gets, probed once. A temp file (Node)
+ * first, then OPFS (a browser), then the heap.
  *
  * @param {{ force?: boolean }} [options]
  * @returns {Promise<{ backend: 'opfs'|'node'|'memory', reason: string|null }>}
  */
 export async function probeSpoolBackend(options = {}) {
-  if (hasNodeFs()) return { backend: 'node', reason: null };
+  const node = await probeNodeFs(options);
+  if (node.ok) return { backend: 'node', reason: null };
   const opfs = await probeOpfs(options);
   if (opfs.ok) return { backend: 'opfs', reason: null };
-  return { backend: 'memory', reason: opfs.reason };
+  // Both reasons matter when neither worked; the one that explains the
+  // environment is whichever probe got furthest than "not here at all".
+  return { backend: 'memory', reason: opfs.reason === 'no-opfs' && node.reason !== 'no-node-fs' ? node.reason : opfs.reason };
 }
 
 /**

@@ -278,3 +278,29 @@ test('the .dbf pieces reassemble into exactly what writeDbf produces', () => {
   const parts = [dbfHeader(fields, rows.length), ...rows.map((r) => dbfRecord(fields, r, [])), new Uint8Array([DBF_EOF])];
   assert.deepEqual(Buffer.from(concat(parts)), Buffer.from(whole));
 });
+
+
+test('the probe picks a temp file in Node, and says why OPFS is not on the table', async () => {
+  const { probeSpoolBackend, probeOpfs, probeNodeFs } = await import('../src/spool.js');
+  assert.deepEqual(await probeNodeFs({ force: true }), { ok: true, reason: null });
+  assert.deepEqual(await probeOpfs({ force: true }), { ok: false, reason: 'no-opfs' });
+  assert.deepEqual(await probeSpoolBackend({ force: true }), { backend: 'node', reason: null });
+});
+
+test('probeShapefilePath updates the descriptor in place, and load() follows it', async () => {
+  const { shapefileFormatDescriptor, probeShapefilePath, SPOOL_CAPABILITIES } = await import('../src/index.js');
+  const decided = await probeShapefilePath({ force: true });
+  assert.equal(decided.path, 'spool');
+  assert.equal(decided.backend, 'node');
+  assert.equal(shapefileFormatDescriptor.streaming, true);
+  assert.equal(shapefileFormatDescriptor.capabilities, SPOOL_CAPABILITIES);
+  assert.equal(shapefileFormatDescriptor.capabilities.memoryFactor, 0);
+  assert.equal(shapefileFormatDescriptor.capabilities.maxOutputBytes, 2 * 1024 ** 3);
+
+  const plugin = await shapefileFormatDescriptor.load();
+  assert.equal(plugin.streaming, true);
+  assert.equal(plugin.capabilities.memoryFactor, 0);
+  // The descriptor's estimateBytes and the plugin's are the same function,
+  // so the two can never disagree about a size.
+  assert.equal(plugin.estimateBytes, shapefileFormatDescriptor.estimateBytes);
+});
