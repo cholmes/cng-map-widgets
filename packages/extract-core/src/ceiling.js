@@ -74,6 +74,31 @@ export function memoryFactorOf(format) {
 }
 
 /**
+ * A ceiling the FORMAT itself imposes, whatever the memory derivation
+ * says -- `capabilities.maxOutputBytes`, in bytes, or `null` for a format
+ * with no such limit.
+ *
+ * This exists because "how much can this format write" and "how much
+ * memory does this writer hold" are two different questions, and before
+ * `@cngeo/format-shapefile` started streaming only the second one was
+ * ever asked. A Shapefile's .shp and .dbf each stop being addressable
+ * around 2 GiB (`.shx` stores byte offsets as signed int32 counts of
+ * 16-bit words) -- that is a fact about the file format, true on a
+ * 64-core server writing straight to disk, and it should be what refuses
+ * an over-large Shapefile, with `suggestedFormats` naming the formats
+ * that have no such limit. A memory budget standing in for it both
+ * refused downloads that would have been fine and said the wrong thing
+ * about why.
+ *
+ * @param {{ capabilities?: { maxOutputBytes?: number } }} format
+ * @returns {number|null}
+ */
+export function maxOutputBytesOf(format) {
+  const declared = format?.capabilities?.maxOutputBytes;
+  return typeof declared === 'number' && declared > 0 ? declared : null;
+}
+
+/**
  * Derives a `Ceiling` from a format's memory cost and the sink it is
  * writing into, instead of one flat `outputBytes` for every format.
  *
@@ -144,6 +169,11 @@ export function effectiveCeiling({ format, sink, overrides = {} } = {}) {
         outputBytes = Math.min(outputBytes, blobLimit);
       }
     }
+    // A limit the format itself imposes narrows either derivation, and is
+    // never narrowed BY them -- an explicit `overrides.outputBytes` has
+    // already won above if there was one.
+    const formatMax = maxOutputBytesOf(format);
+    if (formatMax !== null) outputBytes = Math.min(outputBytes, formatMax);
   }
 
   return {
