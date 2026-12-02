@@ -44,7 +44,7 @@
 //   <- { t: 'finish', bytes, via: 'slice'|'export', aborted? }  after cleanup
 //   -> { t: 'abort' }
 //   <- { t: 'abort', ok: true }
-//   <- { t: 'error', for, seq, message, code }        any step may fail
+//   <- { t: 'error', for, seq, message, name, code }  any step may fail
 //   <- { t: 'hello' }                                 once, on evaluation
 //
 // `chunk-abort` is `chunk-ack`'s twin: it releases the same wait, but the
@@ -54,9 +54,10 @@
 // never hangs waiting for it.
 //
 // `code` is `'FORMAT_QUOTA_EXCEEDED'` when the failure was OPFS running
-// out of room (SQLite reports that as a bare `SQLITE_IOERR`, so the
-// worker asks `navigator.storage.estimate()` before cleaning up, while
-// the evidence still exists) and otherwise whatever `err.code` carried.
+// out of room, and otherwise either a taxonomy code the failure already
+// carried or `null`, which the host maps to `INTERNAL`. It is never a
+// value from outside @cngeo/spec's taxonomy -- see the `catch` below for
+// why that took saying.
 //
 // Every reply reuses the request's `t`, so the host can wait on one
 // message type per request without a correlation table.
@@ -336,15 +337,34 @@ function gpkgOpfsWorkerBody() {
       }
     } catch (err) {
       const message = String((err && err.message) || err);
-      // Asked BEFORE cleanup, which frees the very space being measured.
-      // SQLite surfaces a failed OPFS write as a plain `SQLITE_IOERR`,
-      // so "the disk/quota is full" has to be inferred -- either from the
-      // DOMException's own words (when they reach us) or from how little
-      // room is left.
-      let code = err && err.code ? String(err.code) : null;
-      if (/QuotaExceeded|No space available/i.test(message)) {
+      const name = err && err.name ? String(err.name) : null;
+      // Three ways to recognize "out of room", in order of reliability.
+      //
+      //  1. `err.name`. A DOMException thrown by OPFS itself -- growing
+      //     the pool inside `open()`, creating a file -- says
+      //     'QuotaExceededError' there and may say nothing about quota in
+      //     its MESSAGE, which is why matching on wording alone missed
+      //     exactly the case this code exists for.
+      //  2. the message, for a wrapper that kept the words but not the name.
+      //  3. a bare `SQLITE_IOERR`, which is how SQLite reports a failed
+      //     OPFS *write* whatever the cause, inferred from how little room
+      //     is left. Asked BEFORE cleanup, which frees the very space
+      //     being measured.
+      //
+      // `err.code` is deliberately NOT trusted: a DOMException's legacy
+      // `code` is a NUMBER (QUOTA_EXCEEDED_ERR is 22), and passing it
+      // through produced `code: '22'` -- not in @cngeo/spec's taxonomy, so
+      // a consumer switching on `code` matched neither it nor INTERNAL.
+      // Only a code that IS one of ours survives; anything else becomes
+      // null, which the host maps to INTERNAL. `name` goes over the wire
+      // separately, since it is the useful diagnostic.
+      let code = null;
+      if (err && typeof err.code === 'string' && /^(FORMAT|SINK|NETWORK|INTERNAL)/.test(err.code)) {
+        code = err.code;
+      }
+      if (name === 'QuotaExceededError' || /QuotaExceeded|No space available/i.test(message)) {
         code = 'FORMAT_QUOTA_EXCEEDED';
-      } else if (/SQLITE_IOERR/i.test(message)) {
+      } else if (code === null && /SQLITE_IOERR/i.test(message)) {
         try {
           const est = await navigator.storage.estimate();
           if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota - est.usage < 64 * 1024 * 1024) {
@@ -359,7 +379,7 @@ function gpkgOpfsWorkerBody() {
       } catch {
         /* ignore */
       }
-      post({ t: 'error', for: m.t, seq: m.seq === undefined ? null : m.seq, message, code });
+      post({ t: 'error', for: m && m.t, seq: m && m.seq !== undefined ? m.seq : null, message, name, code });
     }
   };
 

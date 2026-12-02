@@ -129,7 +129,7 @@ function link(worker) {
       // Error into anyway.
       fail(
         new CngError(`@cngeo/format-gpkg OPFS worker failed on "${m.for}": ${m.message}`, m.code || 'INTERNAL', {
-          context: { step: m.for, workerMessage: m.message },
+          context: { step: m.for, workerMessage: m.message, workerErrorName: m.name ?? null },
         }),
       );
       return;

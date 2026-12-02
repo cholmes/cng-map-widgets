@@ -306,6 +306,70 @@ test('a quota failure is reported as FORMAT_QUOTA_EXCEEDED, not a bare I/O error
   assert.equal(log.root.entries.has('.cng-gpkg-test1'), false, 'and the half-written database is still deleted');
 });
 
+test('a DOMException-shaped quota failure is recognized by its NAME, not its wording', async () => {
+  // This is the shape the platform actually throws, and the shape the
+  // original inference missed on both counts: OPFS calls OUTSIDE SQLite's
+  // write path (growing the pool inside `open()`, creating the probe file)
+  // reject with a real DOMException whose `name` is 'QuotaExceededError'
+  // and whose message says nothing about "QuotaExceeded" -- and whose
+  // legacy `code` is the NUMBER 22, which used to be passed through as if
+  // it were a taxonomy code.
+  const log = installFakeOpfs();
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  // A roomy quota, so only the name can be the reason it is recognized.
+  navigator.storage.estimate = async () => ({ quota: 10_000_000_000, usage: 1_000 });
+  log.pools[0].OpfsSAHPoolDb.prototype.exec = () => {
+    const err = new Error('The operation failed because it would cause the application to exceed its storage quota.');
+    err.name = 'QuotaExceededError';
+    err.code = 22;
+    throw err;
+  };
+  worker.send({ t: 'rows', seq: 1, rowWidth: 1, values: [new Uint8Array([1])] });
+  const reply = await worker.next('rows');
+  assert.equal(reply.t, 'error');
+  assert.equal(reply.code, 'FORMAT_QUOTA_EXCEEDED');
+  assert.equal(log.root.entries.has('.cng-gpkg-test1'), false);
+});
+
+test('a numeric or unknown err.code is never passed off as a taxonomy code', async () => {
+  // `code` is the API -- a consumer switches on it. A DOMException's
+  // legacy numeric `code`, or any string a dependency happens to carry,
+  // is not one of ours, so it must not leave the worker as one.
+  const log = installFakeOpfs();
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  log.pools[0].OpfsSAHPoolDb.prototype.exec = () => {
+    const err = new Error('something went sideways');
+    err.name = 'NotFoundError';
+    err.code = 8;
+    throw err;
+  };
+  worker.send({ t: 'rows', seq: 1, rowWidth: 1, values: [new Uint8Array([1])] });
+  const reply = await worker.next('rows');
+  assert.equal(reply.t, 'error');
+  assert.equal(reply.code, null, 'no code at all beats a wrong one; the host maps null to INTERNAL');
+  assert.match(reply.message, /something went sideways/);
+  // The name is still reported, since it is the useful diagnostic.
+  assert.equal(reply.name, 'NotFoundError');
+});
+
+test('a FORMAT_* code the worker itself raises is kept', async () => {
+  const log = installFakeOpfs();
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  log.pools[0].OpfsSAHPoolDb.prototype.exec = () => {
+    const err = new Error('out of room');
+    err.code = 'FORMAT_QUOTA_EXCEEDED';
+    throw err;
+  };
+  worker.send({ t: 'rows', seq: 1, rowWidth: 1, values: [new Uint8Array([1])] });
+  assert.equal((await worker.next('rows')).code, 'FORMAT_QUOTA_EXCEEDED');
+});
+
 test('an I/O error with room to spare is NOT blamed on quota', async () => {
   const log = installFakeOpfs();
   const worker = await startWorker();
