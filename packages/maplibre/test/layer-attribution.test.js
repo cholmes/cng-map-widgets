@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { attributionHtml } from '../src/layer-attribution.js';
+import { attributionHtml, creditSources, sanitizeAttributionHtml } from '../src/layer-attribution.js';
 
 // Attribution text comes from remote collection documents and ends up in
 // MapLibre's attribution control, which sets it as HTML. This is the one
@@ -44,4 +44,70 @@ test('several credits are joined; duplicates are stated once; none gives an empt
   assert.equal(attributionHtml([]), '');
   assert.equal(attributionHtml(undefined), '');
   assert.equal(attributionHtml([{}, null]), '');
+});
+
+// --- a published style's OWN source attribution --------------------------
+//
+// MapLibre's convention is that `sources[].attribution` is HTML (every
+// basemap style carries `<a href="…">© OpenStreetMap</a>`), and MapLibre
+// sets it as innerHTML. It comes from a third-party style document, so it is
+// sanitised here rather than escaped whole or passed through.
+
+test('a legitimate OSM-style credit survives as a working link', () => {
+  const out = sanitizeAttributionHtml('&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors');
+  assert.equal(out, '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors');
+});
+
+test('well-formed character entities are kept, a bare ampersand is escaped', () => {
+  assert.equal(sanitizeAttributionHtml('&copy; &#169; &#xA9; A &amp; B'), '&copy; &#169; &#xA9; A &amp; B');
+  assert.equal(sanitizeAttributionHtml('Rock & Roll'), 'Rock &amp; Roll');
+});
+
+test('every tag but a safe <a> is dropped, and so are its attributes', () => {
+  for (const [input, forbidden] of [
+    ['<img src=x onerror=alert(1)>Credit', /<img|onerror/],
+    ['<a href="javascript:alert(1)">Credit</a>', /href|javascript/],
+    ['<a href="https://ok.example" onclick="alert(1)" style="x">Credit</a>', /onclick|style=/],
+    ['<span style="position:fixed">Credit</span>', /<span|style/],
+    ['<svg><use href="#x"/></svg>Credit', /<svg|<use/],
+    ['<a href="https://ok.example"><a href="https://two.example">Credit</a></a>', /two\.example/],
+    ['Credit <b>bold', /<b>/],
+    ['<iframe src="https://evil.example">Credit', /<iframe/],
+  ]) {
+    const out = sanitizeAttributionHtml(input);
+    assert.doesNotMatch(out, forbidden, input);
+    assert.match(out, /Credit/, input);
+  }
+});
+
+test('the text of a script or style element is dropped with its tag', () => {
+  assert.equal(sanitizeAttributionHtml('<script>alert(1)</script>'), '');
+  assert.equal(sanitizeAttributionHtml('<style>body{}</style>Credit'), 'Credit');
+  assert.doesNotMatch(sanitizeAttributionHtml('A<script>alert(1)</script>B'), /alert/);
+});
+
+test('a safe <a> is closed even when the style did not close it', () => {
+  const out = sanitizeAttributionHtml('<a href="https://ok.example">Credit');
+  assert.equal(out, '<a href="https://ok.example/" target="_blank" rel="noopener noreferrer">Credit</a>');
+});
+
+test('nothing worth showing gives an empty string', () => {
+  for (const input of ['', '   ', undefined, null, 42, '<img src=x>', '<a href="https://x.example"></a>']) {
+    assert.equal(sanitizeAttributionHtml(input), '', String(input));
+  }
+});
+
+test("creditSources sanitises a style's own credit, and falls back to the layer's when nothing survives", () => {
+  const credit = [{ text: 'OCHA', license: 'CC-BY-4.0' }];
+  const hostile = creditSources({ a: { type: 'vector', attribution: '<img src=x onerror=alert(1)><a href="javascript:alert(2)">Map data</a>' } }, credit);
+  assert.doesNotMatch(hostile.a.attribution, /<img|javascript|onerror/);
+  assert.match(hostile.a.attribution, /Map data/);
+
+  // Nothing of it survives: the layer's own credit is used after all.
+  const empty = creditSources({ a: { type: 'vector', attribution: '<img src=x onerror=alert(1)>' } }, credit);
+  assert.match(empty.a.attribution, /OCHA/);
+
+  // No style credit at all: unchanged behaviour.
+  assert.match(creditSources({ a: { type: 'vector' } }, credit).a.attribution, /OCHA/);
+  assert.equal('attribution' in creditSources({ a: { type: 'vector' } }, []).a, false);
 });

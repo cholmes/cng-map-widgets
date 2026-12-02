@@ -15,6 +15,8 @@
 // both guarded where they are used. Bumping it means re-running
 // examples/layers-demo/verify.mjs.
 
+import { CngError } from '@cngeo/spec';
+
 export const LAYER_CONTROL_VERSION = '0.18.3';
 
 export const LAYER_CONTROL_CDN = {
@@ -44,9 +46,18 @@ export function clearLayerControlModules() {
 export async function loadLayerControl() {
   if (injected) return injected;
   if (!loading) {
-    loading = import(/* @vite-ignore */ LAYER_CONTROL_CDN.js);
-    loading.catch(() => {
-      loading = null;
+    // As in pmtiles-loader.js: a bare `import()` rejection carries no code,
+    // so a caller following the documented `isCngError(err)` pattern cannot
+    // tell what failed. A failed CDN fetch is `NETWORK`, and retryable.
+    const pending = import(/* @vite-ignore */ LAYER_CONTROL_CDN.js).catch((cause) => {
+      throw new CngError(`Couldn't load the layer-control module: ${LAYER_CONTROL_CDN.js}`, 'NETWORK', {
+        cause,
+        context: { module: 'maplibre-gl-layer-control', url: LAYER_CONTROL_CDN.js },
+      });
+    });
+    loading = pending;
+    pending.catch(() => {
+      if (loading === pending) loading = null;
     });
   }
   return loading;

@@ -47,6 +47,12 @@ const FONT = 'ui-sans-serif,-apple-system,"Segoe UI",sans-serif';
 
 const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(Math.round(n)));
 const raf = (fn) => (globalThis.requestAnimationFrame ?? ((f) => setTimeout(f, 16)))(fn);
+// Cancelled through whichever of the two `raf` used, or a frame outlives the
+// component that queued it.
+const unraf = (id) => (globalThis.requestAnimationFrame ? globalThis.cancelAnimationFrame?.(id) : clearTimeout(id));
+
+/** A bar ramp, or the default: an empty one has no colour to give and threw on every paint. */
+const rampOr = (ramp) => (Array.isArray(ramp) && ramp.length ? ramp : COUNT_RAMP);
 
 export class TimelineCanvas {
   /**
@@ -65,7 +71,7 @@ export class TimelineCanvas {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onChange = options.onChange || (() => {});
-    this.ramp = options.ramp || COUNT_RAMP;
+    this.ramp = rampOr(options.ramp);
     this.metricLabel = options.metricLabel || 'features';
     this.theme = { ...TIMELINE_THEME_DARK, ...options.theme };
     this.prefix = options.prefix ?? 'count_';
@@ -99,8 +105,16 @@ export class TimelineCanvas {
       pointermove: (e) => this._onMove(e),
       pointerup: (e) => this._onUp(e),
       pointercancel: (e) => this._onUp(e),
-      pointerleave: () => {
+      // `setPointerCapture` can throw (swallowed above), and without capture a
+      // release outside the canvas never arrives: the pointer would stay
+      // recorded, every event would say `dragging: true` for ever, and the
+      // next press would be read as the second finger of a pinch. Losing the
+      // capture ends that pointer's gesture exactly as its release does; so
+      // does leaving the canvas with no button held.
+      lostpointercapture: (e) => this._onUp(e),
+      pointerleave: (e) => {
         this.hover = null;
+        if (e && !e.buttons && this._pointers.has(e.pointerId)) this._onUp(e);
         this.draw();
       },
       keydown: (e) => this._onKey(e),
@@ -112,10 +126,18 @@ export class TimelineCanvas {
     this.resize();
   }
 
+  /**
+   * Done with: listeners removed, the pending frame cancelled, and silent
+   * from here. Its mutators still run rather than throw -- an owner tearing
+   * down may still have a call in flight -- but nothing is painted and
+   * nothing is reported, because there is no longer anyone to report to.
+   */
   destroy() {
     this._destroyed = true;
     for (const [type, fn] of Object.entries(this._on)) this.canvas.removeEventListener(type, fn);
     this._ro?.disconnect();
+    if (this._frame) unraf(this._frame);
+    this._frame = 0;
   }
 
   // ------------------------------------------------------------------ the axis
@@ -183,7 +205,7 @@ export class TimelineCanvas {
   }
 
   setRamp(ramp) {
-    this.ramp = ramp || COUNT_RAMP;
+    this.ramp = rampOr(ramp);
     this.draw();
   }
 
@@ -366,7 +388,12 @@ export class TimelineCanvas {
   }
 
   _emit() {
-    if (!this.axis) return;
+    if (!this.axis || this._destroyed) return;
+    // Reported by the one event that carries it, then forgotten: it describes
+    // the zoom that was refused, not the state of the view, and left in place
+    // it was re-reported by every later event.
+    const overflowDays = this.overflowDays || 0;
+    this.overflowDays = 0;
     this.onChange({
       view: this.viewDays(),
       selection: this.selectionDays(),
@@ -374,7 +401,7 @@ export class TimelineCanvas {
       // True while a pointer gesture is in flight. A listener doing expensive
       // work can wait for the event that has it false, which always comes.
       dragging: this._drag !== null || this._pinch !== null,
-      overflowDays: this.overflowDays || 0,
+      overflowDays,
     });
   }
 
@@ -710,7 +737,11 @@ export class TimelineCanvas {
       this.domain = panDomain(d.domain, x - d.x, this.width, this.axis.count);
     } else if (d.mode === 'body') {
       const delta = Math.round(xToCoord(x, this.domain, this.width) - d.coord);
-      this.selection = moveSelection(d.selection, delta, this.bounds());
+      // Along the AXIS, as the keyboard moves it: `clampSelection` shrinks to
+      // the bounds' width first, so clamping to the VIEW collapsed a
+      // selection wider than it -- ninety days became thirty on a
+      // twenty-pixel drag, and that went out through onChange.
+      this.selection = moveSelection(d.selection, delta, this.axisBounds());
     } else {
       const r = resizeSelection(this.selection, d.edge, bucketAt(x, this.domain, this.width), this.bounds());
       d.edge = r.edge;

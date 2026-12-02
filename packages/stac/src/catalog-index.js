@@ -15,6 +15,8 @@ import { queryRows, describeDataset, createPlanCache } from '@cngeo/extract-core
 import { loadMinisearch } from './minisearch-loader.js';
 import { layersFromCollection } from './layers-from-collection.js';
 import { layersFromRender } from './render-column.js';
+import { httpUrl } from './url.js';
+import { asUtc } from './time.js';
 
 /** The kinds a map can draw as one layer today. `scenes` are searched, not drawn; `timeline` waits for its control. */
 const DRAWABLE_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'geojson']);
@@ -54,16 +56,6 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const text = (v) => (typeof v === 'string' ? v : '');
-
-function httpUrl(value, base) {
-  if (typeof value !== 'string' || !value) return null;
-  try {
-    const url = base ? new URL(value, base) : new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
-  } catch {
-    return null;
-  }
-}
 
 function isoTime(value) {
   if (value === null || value === undefined) return null;
@@ -108,7 +100,7 @@ function entryFromRow(row, href, indexUrl) {
     start: isoTime(row.start_datetime),
     end: isoTime(row.end_datetime),
     kinds: render ? [...new Set(render.map((r) => r.kind))] : [],
-    thumbnail: httpUrl(row.thumbnail, indexUrl),
+    thumbnail: httpUrl(row.thumbnail, indexUrl) ?? null,
     render: render && render.length ? render : null,
     attribution: Array.isArray(row.attribution) && row.attribution.some(isObject) ? row.attribution.filter(isObject) : null,
   };
@@ -332,9 +324,11 @@ export class CatalogIndex {
       for (const hit of hits) textScores.set(hit.id, hit.score);
     }
 
-    const viewBoxes = Array.isArray(query.area?.bboxes) && query.area.bboxes.length ? query.area.bboxes : null;
-    const from = query.time?.start ? Date.parse(query.time.start) : null;
-    const to = query.time?.end ? Date.parse(query.time.end) : null;
+    const viewBoxes = viewBoxesOf(query.area);
+    // A zone-less date-time ('2025-06-06T00:00:00', what <input type="datetime-local">
+    // produces) is UTC, not the reader's own zone: stored dates are UTC too.
+    const from = query.time?.start ? Date.parse(asUtc(query.time.start)) : null;
+    const to = query.time?.end ? Date.parse(asUtc(query.time.end)) : null;
     const timed = Number.isFinite(from) || Number.isFinite(to);
     const chosen = { license: asSet(query.license), catalog: asSet(query.catalog), kinds: asSet(query.kinds) };
     const facetOk = {
@@ -490,6 +484,19 @@ function asSet(value) {
 function unwrap(box) {
   const [w, s, e, n] = box;
   return w > e ? [[w, s, 180, n], [-180, s, e, n]] : [box];
+}
+
+/**
+ * The view boxes to search within, from an `Area`-shaped `query.area`:
+ * `bboxes` when it has them, else a fallback to its single, SIGNED `bbox`
+ * (`west > east` means it wraps the antimeridian, so it is unwrapped the
+ * same way a `CatalogEntry`'s own `bbox` is). `null` -- "no area filter" --
+ * for anything else, including an area with neither.
+ */
+function viewBoxesOf(area) {
+  if (Array.isArray(area?.bboxes) && area.bboxes.length) return area.bboxes;
+  if (Array.isArray(area?.bbox) && area.bbox.length === 4 && area.bbox.every((n) => typeof n === 'number' && Number.isFinite(n))) return unwrap(area.bbox);
+  return null;
 }
 
 const areaOfBox = ([w, s, e, n]) => Math.max(0, e - w) * Math.max(0, n - s);

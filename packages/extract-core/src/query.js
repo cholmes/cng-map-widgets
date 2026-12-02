@@ -12,19 +12,23 @@
 
 import { CancelledError } from '@cngeo/spec';
 import { createHyparquetEngine } from './engine-hyparquet.js';
-import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema } from './estimate.js';
+import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema, projectionFor } from './estimate.js';
+import { indexUrlForPart } from './partitions.js';
 import { resolveDataset } from './dataset-resolve.js';
 import { decodeWkbGeometry } from './wkb-geometry.js';
-import { isFileChanged, openParquetFile } from './parquet-io.js';
+import { isFileChanged, isIndexStale, openParquetFile } from './parquet-io.js';
 
 /**
  * @typedef {Object} QueryPlan
  * @property {{ total: number, selected: number }} files
  * @property {{ total: number, selected: number }} rowGroups
  * @property {{ stage: string, before: number, after: number, basis: string }[]} prune  What narrowed the read, in order.
- * @property {number} requests   `estimate()`'s model: one request per row group read, plus planning requests
- *   not already paid for through a plan cache. The reader issues one request per column CHUNK, so the real
- *   count is higher (about 4x on Sentinel-2's item table, E14).
+ * @property {number} requests   The range requests this query will issue: one per RUN of nearby column
+ *   chunks in each row group it reads -- hyparquet's own plan, with this query's coalescing policy applied
+ *   when it has one (coalesce.js) -- plus planning requests not already paid for through a plan cache. Reading a part's
+ *   footer still counts as the one request the model has always called it, though it is three.
+ * @property {'footer'|'index'|'mixed'} metadataSource  Whether this plan was built from the files' own
+ *   footers, from published `cng-pqidx/1.0` indexes, or from some of each.
  * @property {object[]} warnings `estimate()`'s warnings (`no-covering`, `share-alike`, ...), flat.
  */
 
@@ -71,8 +75,20 @@ import { isFileChanged, openParquetFile } from './parquet-io.js';
  *   maxConcurrentRequests?: number,
  *   readRetries?: number,
  *   requestTimeoutMs?: number,
+ *   collectionDocument?: object,
+ *   deliveryOrder?: 'file'|'completion',
+ *   coalesce?: object|false,
  * }} [options]  `requestTimeoutMs` abandons a row read that has not finished in that time (it is then made
  *   again, see `readRetries`). Off by default; set it when the reads are known to be small.
+ *   `collectionDocument`: an already-fetched collection JSON for a `portolan-collection` dataset -- see
+ *   `resolveDataset`'s doc comment; avoids re-fetching it to resolve the dataset and, for a `stac-items`
+ *   enumeration, to list its parts. `deliveryOrder` ('file', the default): `'completion'` hands each row
+ *   group's batch to `onRows`/`onProgress` as soon as it is read rather than holding it for file order --
+ *   see `engine-hyparquet.js`'s module doc comment for what that trades away.
+ *   `coalesce`: merge the column-chunk ranges of each row-group read that sit close enough together,
+ *   trading bytes for requests (coalesce.js). OFF unless asked for -- `true` for `COALESCE_DEFAULTS`,
+ *   an object to override part of them -- because the measured request win does not pay for its bytes
+ *   at `maxConcurrentRequests: 12`; see `resolveCoalescePolicy`.
  * @returns {Promise<{ rows: object[], truncated: boolean, plan: QueryPlan }>}
  */
 export async function queryRows(dataset, area, filter, options = {}) {
@@ -92,10 +108,23 @@ export async function queryRows(dataset, area, filter, options = {}) {
 
   /** The files the attempt in progress was planned over, for the catch below. */
   let plannedUrls = [];
-  async function attempt() {
+  /** And the part listing those files came from, which can be just as stale. */
+  let plannedPartsKey = null;
+  async function attempt(attemptOptions = {}) {
     plannedUrls = [];
-    const enginePlan = await engine.plan(dataset, area, effective, { fetch: options.fetch, signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs });
+    plannedPartsKey = null;
+    const enginePlan = await engine.plan(dataset, area, effective, {
+      fetch: options.fetch,
+      signal,
+      cache: options.cache,
+      requestTimeoutMs: options.requestTimeoutMs,
+      collectionDocument: options.collectionDocument,
+      deliveryOrder: options.deliveryOrder,
+      coalesce: options.coalesce,
+      noIndex: attemptOptions.noIndex,
+    });
     plannedUrls = enginePlan.plan.perPart.map((p) => p.handle.url);
+    plannedPartsKey = enginePlan.plan.partsKey ?? null;
     const { outputColumns, geometryColumn } = enginePlan.plan;
     const estimate = await finalizeEstimate(enginePlan.plan, area, effective, {});
     const plan = {
@@ -103,6 +132,7 @@ export async function queryRows(dataset, area, filter, options = {}) {
       rowGroups: estimate.rowGroups,
       prune: estimate.prune,
       requests: estimate.requests,
+      metadataSource: estimate.metadataSource,
       warnings: estimate.warnings,
     };
     if (signal?.aborted) throw cancelled();
@@ -114,7 +144,14 @@ export async function queryRows(dataset, area, filter, options = {}) {
         rows.push(...out);
         await options.onRows?.(out);
       },
-      { signal, rowFormat: 'objects', maxConcurrentRequests: options.maxConcurrentRequests, readRetries: options.readRetries, onProgress: options.onProgress },
+      {
+        signal,
+        rowFormat: 'objects',
+        maxConcurrentRequests: options.maxConcurrentRequests,
+        readRetries: options.readRetries,
+        onProgress: options.onProgress,
+        deliveryOrder: options.deliveryOrder,
+      },
     );
     return plan;
   }
@@ -124,11 +161,16 @@ export async function queryRows(dataset, area, filter, options = {}) {
    * footer: a file rewritten on a host that shows neither its size nor its
    * `Last-Modified` to a script decodes as garbage, with nothing to say why.
    * Forgetting the footers it used costs the next query one re-read, and
-   * without it every query fails the same way until the cache expires.
+   * without it every query fails the same way until the cache expires. The
+   * part LISTING those files came from goes too: a file rewritten under a kept
+   * footer is exactly the moment a dataset's set of parts may have changed
+   * as well, and re-planning from the same kept list would plan over the old
+   * files again.
    */
-  const forgetFooters = (err) => {
+  const forgetPlan = (err) => {
     if (!options.cache || signal?.aborted || err?.code === 'CANCELLED') return;
     for (const url of plannedUrls) options.cache.evict(url);
+    if (plannedPartsKey) options.cache.evictParts?.(plannedPartsKey);
   };
 
   let plan;
@@ -140,13 +182,20 @@ export async function queryRows(dataset, area, filter, options = {}) {
     // nothing was delivered: rows already handed to `onRows` cannot be taken
     // back, and the retry would deliver them a second time.
     if (!isFileChanged(err) || rows.length > 0 || signal?.aborted) {
-      forgetFooters(err);
+      forgetPlan(err);
       throw err;
     }
+    forgetPlan(err); // the footer is already gone; this drops the file list too
     try {
-      plan = await attempt();
+      // When the first attempt tripped specifically on a STALE PUBLISHED
+      // INDEX, the retry must not use any index at all -- see the comment
+      // on `options.noIndex` in estimate.js's `planRequest`. A plain
+      // file-changed (kept-footer) failure needs no such flag: dropping
+      // the footer from the cache (where one exists) is already enough to
+      // make the retry read the real file.
+      plan = await attempt({ noIndex: isIndexStale(err) });
     } catch (again) {
-      forgetFooters(again);
+      forgetPlan(again);
       throw again;
     }
   }
@@ -169,26 +218,47 @@ export async function queryRows(dataset, area, filter, options = {}) {
  * asked for, and then it describes the first part.
  *
  * @param {import('./types.js').DatasetDescriptor} dataset
- * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean }} [options]
+ * `options.columns` is what the queries this is preparing for will ask for.
+ * Given it -- and a descriptor that declares its table, so nothing has to be
+ * inferred from a schema -- the one footer this reads can instead be the
+ * part's PUBLISHED INDEX when one covers that projection: 0.25 MB rather
+ * than 7.9 MB, measured, and the same plan the first query will use, so it
+ * is not read twice. `columns` then describes what the FILE holds
+ * (`coverage.file_columns`), never the index's pruned schema -- see
+ * `schemaColumns`.
+ *
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, schema?: boolean, collectionDocument?: object, columns?: string[] }} [options]
+ *   `collectionDocument`: an already-fetched collection JSON -- see `resolveDataset`'s doc comment. Forwarded
+ *   to the `stac-items` enumeration below too, so neither call fetches the collection a second time.
  * @returns {Promise<{
  *   dataset: import('./types.js').DatasetDescriptor,
  *   parts: number,
- *   columns: { name: string, struct: boolean, fields?: string[] }[]|null,
+ *   columns: { name: string, struct?: boolean, fields?: string[] }[]|null,
  *   table: object|null,
  * }>}
  */
 export async function describeDataset(dataset, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
-  const resolved = await resolveDataset(dataset, { fetch: fetchImpl, signal });
-  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache });
+  // See `planRequest`'s identical comment: a fresh options object so
+  // `resolveDataset` can write back what it fetched for `listParts` to reuse.
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
+  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
   const readSchema = options.schema ?? parts.length === 1;
   if (!readSchema || parts.length === 0) return { dataset: resolved, parts: parts.length, columns: null, table: resolved.table ?? null };
-  const handle = await openParquetFile(parts[0].url, fetchImpl, { signal, cache: options.cache });
+  const indexColumns = options.columns
+    ? projectionFor(resolved.table, { spec: 'cng-filter/1.0', spatial: { mode: 'intersects' }, columns: { include: options.columns, includeBbox: true } }, null)
+    : null;
+  const handle = await openParquetFile(parts[0].url, fetchImpl, {
+    signal,
+    cache: options.cache,
+    ...(indexColumns ? { index: indexUrlForPart(parts[0], resolved.source), indexColumns } : {}),
+  });
   return {
     dataset: resolved,
     parts: parts.length,
-    columns: schemaColumns(handle.metadata),
+    columns: schemaColumns(handle),
     table: resolved.table ?? inferTableFromSchema(handle.metadata),
   };
 }

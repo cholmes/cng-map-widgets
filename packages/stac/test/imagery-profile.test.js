@@ -102,6 +102,24 @@ test('Sentinel-2: the dataset is the collection itself, to be resolved into its 
   assert.equal(p.columnsKnown, true);
 });
 
+// Fix (imagery-first-load): a cold search of a hive/`stac-items` collection
+// fetched its collection.json three times -- this page's own fetch, then
+// `resolveDataset`'s, then `enumeratePartitions`'s. The document a search
+// needs to resolve and enumerate this dataset is exactly the one
+// `imageryProfile` was handed in the first place, so it is kept on the
+// profile for `ImagerySearch` to forward instead of re-fetching it.
+test("Sentinel-2: the profile carries the collection document it was built from, for ImagerySearch to reuse", () => {
+  const doc = fixture('sentinel-2-c1-l2a');
+  const p = imageryProfile(doc, { baseUrl: URLS.s2 });
+  assert.equal(p.collectionDocument, doc, 'the exact same object, not a copy -- nothing re-reads it from the network');
+});
+
+test('NAIP: one file needs no collectionDocument -- there is nothing left to resolve', () => {
+  const p = imageryProfile(fixture('naip'), { baseUrl: URLS.naip });
+  assert.equal(p.dataset.source.kind, 'parquet');
+  assert.equal('collectionDocument' in p, false);
+});
+
 test('Sentinel-2: assets are a JSON string and are NOT read by a search', () => {
   // E14: that column is 85% of the file, about 6.5 MB per row group.
   const p = imageryProfile(fixture('sentinel-2-c1-l2a'), { baseUrl: URLS.s2 });
@@ -167,4 +185,70 @@ test('malformed table:columns members and summaries are ignored, not fatal', () 
   const p = imageryProfile(collection, { baseUrl: URLS.s2 });
   assert.equal(p.table.timeColumn, 'datetime');
   assert.equal(p.assets, 'json');
+});
+
+// Design doc §8: a caller's way to supply published parquet-footer indexes
+// for a collection whose items declare none yet. The index may be on another
+// host -- its offsets are absolute -- which is what makes the feature usable
+// (and testable) before anyone republishes.
+test('imageryProfile carries indexes/indexNaming onto the dataset source, and adds nothing when neither is given', () => {
+  const collection = fixture('sentinel-2-c1-l2a');
+  const partUrl = 'https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet';
+  const indexes = { [partUrl]: 'http://localhost:8123/items.2025.pqidx.json' };
+
+  const supplied = imageryProfile(collection, { baseUrl: URLS.s2, indexes, indexNaming: 'http://localhost:8123/{parent}.{name}.pqidx.json' });
+  assert.deepEqual(supplied.dataset.source.indexes, indexes);
+  assert.equal(supplied.dataset.source.indexNaming, 'http://localhost:8123/{parent}.{name}.pqidx.json');
+
+  const plain = imageryProfile(collection, { baseUrl: URLS.s2 });
+  assert.ok(!('indexes' in plain.dataset.source));
+  assert.ok(!('indexNaming' in plain.dataset.source));
+});
+
+// --- a struct `assets` type with no space after the colon --------------------
+
+/** A minimal imagery collection whose `assets` column is the given struct type string, with no `item_assets`. */
+function structCollection(assetsType) {
+  return {
+    type: 'Collection',
+    stac_version: '1.0.0',
+    id: 'c',
+    description: 'd',
+    license: 'CC-BY-4.0',
+    extent: { spatial: { bbox: [[-1, -1, 1, 1]] }, temporal: { interval: [['2020-01-01T00:00:00Z', null]] } },
+    links: [],
+    'table:columns': [
+      { name: 'id', type: 'string' },
+      { name: 'datetime', type: 'timestamp' },
+      { name: 'geometry', type: 'geometry' },
+      { name: 'stac_version', type: 'string' },
+      { name: 'assets', type: assetsType },
+    ],
+    assets: { items: { href: 'items.parquet', type: 'application/vnd.apache.parquet', roles: ['data'] } },
+  };
+}
+const BASE = 'https://example.org/c/collection.json';
+
+test('a struct assets type with no space after the colon still finds the field name (not "visual:string")', () => {
+  const p = imageryProfile(structCollection('struct<visual:string, thumbnail:string>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a struct assets type WITH a space after the colon still works (the already-working case)', () => {
+  const p = imageryProfile(structCollection('struct<visual: string, thumbnail: string>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a DuckDB-style struct type ("name TYPE", space-separated) still works', () => {
+  const p = imageryProfile(structCollection('STRUCT(visual VARCHAR, thumbnail VARCHAR)'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'visual');
+});
+
+test('a nested struct type (NAIP-shaped: field names containing colons one level down) still finds the top-level field', () => {
+  const p = imageryProfile(structCollection('struct<image: struct<file:checksum: string, href: string>>'), { baseUrl: BASE });
+  assert.equal(p.assets, 'struct');
+  assert.equal(p.displayAsset, 'image');
 });

@@ -296,7 +296,7 @@ export function download(dataset, area, filter, output, options = {}) {
         format = await resolveFormat(output.format); // throws FORMAT_LOAD_FAILED on failure
       }
 
-      const enginePlan = await engine.plan(dataset, area, filter, { fetch: options.fetch, signal: controller.signal });
+      const enginePlan = await engine.plan(dataset, area, filter, { fetch: options.fetch, signal: controller.signal, coalesce: options.coalesce });
       const plan = enginePlan.plan;
       // Test-only seam: a fake engine's `plan` can skip the (network-bound)
       // real planRequest/finalizeEstimate pipeline by supplying a

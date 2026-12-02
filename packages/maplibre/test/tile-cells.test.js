@@ -196,3 +196,39 @@ test('points in view are counted by their day, or by its month', () => {
   assert.deepEqual(cache.pointHistogram(5, 9, WHOLE, 'day'), { buckets: {}, points: 0 });
   assert.deepEqual(new TileCache({}).pointHistogram(0, 20, WHOLE, 'day'), { buckets: {}, points: 0 }, 'no time property: no point histogram');
 });
+
+// The cell records are derived from loaded tiles. Before this they were only
+// ever added to: 50 tiles of 200 cells, added and unloaded, left 10,000
+// records behind for tiles deck.gl no longer had.
+test('a cell record goes when the last loaded tile holding it goes', () => {
+  const cache = new TileCache({ idProperty: 'a5_cell' });
+  const bbox = { west: 0, south: 0, east: 10, north: 10 };
+  const view = { w: -180, s: -85, e: 180, n: 85 };
+  const cell = (id) => ({
+    geometry: { type: 'Polygon', coordinates: [[[0.1, 0.1], [0.2, 0.1], [0.2, 0.2], [0.1, 0.1]]] },
+    properties: { a5_cell: id, count_20240105: 1 },
+  });
+  const tile = (id, cells) => ({ id, index: { z: 6 }, bbox, content: { cells, points: [] } });
+
+  for (let t = 0; t < 50; t++) {
+    const one = tile(`t${t}`, Array.from({ length: 20 }, (_, i) => cell(`c${t}-${i}`)));
+    cache.add(one);
+    cache.histogram(6, 6, view); // what populates this.cells
+    cache.remove(one);
+  }
+  assert.equal(cache.size, 0);
+  assert.equal(cache.cells.size, 0, 'no record outlives every tile that held it');
+
+  // A cell on a tile seam: its record survives while any tile still has it,
+  // with the widened bounds the whole-cell test needs.
+  const a = tile('a', [cell('shared')]);
+  const b = tile('b', [cell('shared')]);
+  cache.add(a);
+  cache.add(b);
+  cache.histogram(6, 6, view);
+  assert.equal(cache.cells.size, 1);
+  cache.remove(a);
+  assert.equal(cache.cells.size, 1, 'still held by tile b');
+  cache.remove(b);
+  assert.equal(cache.cells.size, 0);
+});

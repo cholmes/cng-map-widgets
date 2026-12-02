@@ -7,7 +7,7 @@ import { buildArea, validateLayerSpec } from '@cngeo/spec';
 import { readFileSync } from 'node:fs';
 import { ImagerySearch, sortScenes } from '../src/imagery-search.js';
 import { imageryProfile } from '../src/imagery-profile.js';
-import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, naipItems, oamItems, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL } from './helpers/fake-items.js';
+import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, s2IndexedHost, s2IndexedProfile, pqidxFor, naipItems, oamItems, s2Items, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL, S2_URLS } from './helpers/fake-items.js';
 
 const ids = (scenes) => scenes.map((s) => s.id);
 const byId = (scenes, id) => scenes.find((s) => s.id === id);
@@ -71,6 +71,26 @@ test('Sentinel-2-like: a list bbox, a thumbnail column, its own item link -- and
   assert.equal(scenes.length, 8);
 });
 
+// Review (S6): a relative href in the row -- a struct asset, a `self` link,
+// a thumbnail column -- is relative to the item TABLE's own address (the
+// single file it is read from, when there is one), not to nothing. Only the
+// STAC-item path (`resolveAssets` fetching `scene.self`) resolved against a
+// base; the row-level path did not.
+test('a relative struct-asset href resolves against the item table\'s own file', async () => {
+  const host = itemsHost({ [NAIP_URL]: naipItems([0], { relativeHref: true }) });
+  const { scenes } = await new ImagerySearch(naipProfile(), { fetch: host.fetch }).search();
+  assert.equal(scenes[0].assets.image.href, 'https://data.invalid/naip/0.tif');
+});
+
+test('a relative `self` link and a relative thumbnail resolve against the collection URL, when the item table has no single file', async () => {
+  const url0 = 'https://data.invalid/s2/a.parquet';
+  const host = itemsHost({ [url0]: s2Items([0], { relative: true }) });
+  const profile = { ...s2Profile(), dataset: { ...s2Profile().dataset, source: { kind: 'parquet-set', urls: [url0] } } };
+  const { scenes } = await new ImagerySearch(profile, { fetch: host.fetch }).search();
+  assert.equal(scenes[0].self, 'https://data.invalid/s2/items/s2-0.json');
+  assert.equal(scenes[0].thumbnail, 'https://data.invalid/s2/0/thumb.jpg');
+});
+
 // --- narrowing -----------------------------------------------------------------------
 
 test('area, time and where narrow the result; sort and limit apply', async () => {
@@ -108,6 +128,18 @@ test('an area crossing the antimeridian searches both boxes; no area searches ev
   assert.equal(fiji.crossesAntimeridian, true);
   assert.deepEqual(ids((await search.search({ area: fiji })).scenes).sort(), ['s2-6', 's2-7']);
   assert.equal((await search.search({})).scenes.length, 8);
+});
+
+// Review (S11a): a non-positive or non-finite `limit` means "use the
+// default", not "one scene" -- the same rule `CatalogIndex.search` already
+// applies to ITS `limit`.
+test('a non-positive or non-finite limit falls back to the default, not to one scene', async () => {
+  const host = allHost();
+  for (const limit of [0, -5, NaN, Infinity]) {
+    const search = new ImagerySearch(naipProfile(), { fetch: host.fetch });
+    const { scenes } = await search.search({ limit });
+    assert.equal(scenes.length, 8, `limit ${limit}`);
+  }
 });
 
 test('the read stops at scanLimit, and says the result is partial', async () => {
@@ -237,6 +269,60 @@ test('a failed warm is not remembered: the next search tries again', async () =>
   assert.equal((await search.search()).scenes.length, 8);
 });
 
+// --- warm(window): the footer(s) the first search will need (imagery-first-load fix) ---
+
+test('warm({ time }) prefetches the footer(s) that window needs, so a search with the same window pays for rows only', async () => {
+  const host = allHost();
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await search.warm({ time: window(1, 12) });
+  assert.ok(host.log.length > 0, 'warm actually did something');
+  host.reset();
+  const result = await search.search({ time: window(1, 12) });
+  assert.equal(result.scenes.length, 3);
+  assert.deepEqual(host.overhead(), [], 'listing and footer(s) were already warmed; only row reads remain');
+});
+
+test('warm() with no argument still costs what it always did -- it does not start warming a footer blindly', async () => {
+  const host = allHost();
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await search.warm();
+  const withoutWindow = host.log.length;
+  host.reset();
+  const withWindow = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  await withWindow.warm({ time: window(1, 12) });
+  assert.ok(host.log.length >= withoutWindow, 'warming a window does at least as much work as warming nothing');
+});
+
+test('a search starting while warm({ time }) is still in flight shares its footer load, not duplicating it', async () => {
+  const host = allHost({ delayMs: 5 });
+  const search = new ImagerySearch(s2Profile(), { fetch: host.fetch });
+  const warming = search.warm({ time: window(1, 12) });
+  const result = await search.search({ time: window(1, 12) });
+  await warming; // warm() never rejects just because a search already finished its work
+  assert.deepEqual(ids(result.scenes), ['s2-2', 's2-1', 's2-0']);
+  // Nothing outside an ordinary row read was asked for twice: the search
+  // joined warm's own in-flight listing/footer loads instead of repeating them.
+  const counts = new Map();
+  for (const e of host.overhead()) counts.set(e.url, (counts.get(e.url) ?? 0) + 1);
+  for (const [url, n] of counts) assert.equal(n, 1, `${url} was asked for ${n} times, not shared`);
+});
+
+test('a warm({ time }) that fails to open a footer is not fatal, and does not poison the search that follows', async () => {
+  const host = allHost();
+  let failOnce = true;
+  const flaky = (url, init) => {
+    if (failOnce && String(url) === S2_URLS[0]) {
+      failOnce = false;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return host.fetch(url, init);
+  };
+  const search = new ImagerySearch(s2Profile(), { fetch: flaky });
+  await search.warm({ time: window(1, 12) }); // must not reject
+  const result = await search.search({ time: window(1, 12) });
+  assert.deepEqual(ids(result.scenes), ['s2-2', 's2-1', 's2-0']);
+});
+
 // Phase 2 review, I1: a request that never answers. `search()` awaited the
 // preparation without racing its own cancellation, so Stop did nothing, the
 // search never resolved, and neither did the next one.
@@ -321,6 +407,23 @@ test('with JSON assets, the item link column is read so a scene can be resolved 
   await search.warm();
   assert.ok(search.profile.searchColumns.includes('links'));
   assert.equal(search.profile.searchColumns.includes('assets'), false);
+});
+
+// Review (S10): `item_assets` can name a `thumbnail` asset while the real
+// item table encodes `assets` as JSON (never read by a search, E14) rather
+// than a struct -- so no scene a search returns can ever carry that asset.
+// Settling the profile against the real, single-file schema must drop that
+// promise, not keep it.
+test('a `thumbnail: { asset }` profile is dropped once the file settles to JSON-encoded assets, not struct', async () => {
+  const url = 'https://data.invalid/s2single/items.parquet';
+  const host = itemsHost({ [url]: s2Items([0, 1]) });
+  const base = s2Profile();
+  const profile = { ...base, dataset: { ...base.dataset, source: { kind: 'parquet', url } }, thumbnail: { asset: 'thumbnail' } };
+  const search = new ImagerySearch(profile, { fetch: host.fetch });
+  assert.deepEqual(search.profile.thumbnail, { asset: 'thumbnail' }, 'as given, before settling');
+  await search.warm();
+  assert.equal(search.profile.assets, 'json');
+  assert.equal(search.profile.thumbnail, undefined);
 });
 
 // --- a scene's files (Review Focus 3) ----------------------------------------------------------
@@ -490,4 +593,98 @@ test('sortScenes: newest first by default, nulls last in either direction, ties 
   assert.deepEqual(ids(sortScenes(scenes, { by: 'eo:cloud_cover', order: 'asc' })), ['d', 'a', 'c', 'b']);
   assert.deepEqual(ids(sortScenes(scenes, { by: 'eo:cloud_cover', order: 'desc' })), ['a', 'c', 'd', 'b']);
   assert.deepEqual(ids(scenes), ['a', 'b', 'c', 'd'], 'the input is not reordered');
+});
+
+// --- warm() over parts that publish a cng-pqidx index -------------------------------
+
+test('warm({ time }) over parts with a published index opens the INDEXES, and reads no footer', async () => {
+  const host = await s2IndexedHost();
+  const search = new ImagerySearch(s2IndexedProfile(), { fetch: host.fetch });
+  await search.warm({ time: window(1, 12) });
+  assert.equal(host.indexRequests(), 2, 'one small document per part the window selects');
+  assert.deepEqual(host.parquetOverhead(), [], 'and not one byte of either file was read to plan it');
+});
+
+// A published index's schema is PRUNED to the columns it covers, and
+// `settleProfile()` deletes profile fields whose columns the file does not
+// have. Handed the pruned list it would conclude this file has no
+// `start_datetime`, no `title`, no `links` and a JSON `assets` -- and
+// silently narrow every search. `coverage.file_columns` (design doc §6.3,
+// decision D4) is what stops that, and this is the test of it.
+test('a pruned index never narrows the profile: file_columns, not the covered columns, is what the file holds', async () => {
+  const bytes = oamItems();
+  const url = 'https://data.invalid/oam/items.parquet';
+  const indexUrl = 'https://index.invalid/oam/items.pqidx.json';
+  // The index covers exactly what a search reads -- and NOT start_datetime,
+  // end_datetime, title or oam:platform_type, which the file does have.
+  const covered = ['id', 'datetime', 'bbox', 'geometry', 'gsd', 'assets'];
+  const doc = await pqidxFor(bytes, url, covered);
+  assert.equal(doc.coverage.complete, false);
+  assert.ok(!doc.coverage.columns.includes('start_datetime'));
+  assert.ok(doc.coverage.file_columns.includes('start_datetime'));
+
+  const host = itemsHost({ [url]: bytes, [indexUrl]: doc });
+  const given = {
+    ...oamProfile(),
+    // A profile is a reading of the collection DOCUMENT: it declares a span,
+    // a struct `assets` and a platform-type filter, all of which the pruned
+    // schema is silent about.
+    assets: 'struct',
+    searchColumns: covered,
+    dataset: {
+      spec: 'cng-dataset/1.0',
+      id: 'oam',
+      source: { kind: 'parquet-set', parts: [{ url, indexUrl }] },
+      table: {
+        geometryColumn: 'geometry',
+        geometryEncoding: 'WKB',
+        crs: 'OGC:CRS84',
+        bbox: { kind: 'struct', column: 'bbox' },
+        timeColumn: 'datetime',
+        columns: ['id', 'title', 'datetime', 'start_datetime', 'end_datetime', 'bbox', 'gsd', 'oam:platform_type', 'assets', 'geometry'].map((name) => ({ name, type: 'unknown' })),
+      },
+    },
+  };
+
+  const search = new ImagerySearch(given, { fetch: host.fetch });
+  await search.warm();
+  assert.deepEqual(host.parquetOverhead?.() ?? [], []);
+  assert.equal(host.requestsTo(indexUrl), 1, 'the index was read');
+  assert.deepEqual(host.overhead().filter((e) => e.url === url), [], 'and the file itself was never opened to plan it');
+
+  const settled = search.profile;
+  assert.deepEqual(settled.table.timeInterval, { start: 'start_datetime', end: 'end_datetime' }, 'the span survived');
+  assert.equal(settled.table.timeColumn, 'datetime');
+  assert.equal(settled.assets, 'struct', 'an index says WHICH columns exist, not how they are encoded');
+  assert.deepEqual(settled.filters.map((f) => f.column), ['gsd', 'oam:platform_type'], 'a filter on a column the file has is kept, covered or not');
+  assert.ok(settled.searchColumns.includes('title'), 'and title/links are still read');
+  assert.deepEqual(settled.thumbnail, { asset: 'thumbnail' });
+});
+
+test('a search over parts with a published index plans from the indexes, and finds the same scenes as the footer path', async () => {
+  const indexed = await s2IndexedHost();
+  const plain = allHost();
+  const query = { time: window(1, 20), area: areaOf(square(-5, 25)) };
+
+  const viaIndex = await new ImagerySearch(s2IndexedProfile(), { fetch: indexed.fetch }).search(query);
+  const viaFooter = await new ImagerySearch(s2Profile(), { fetch: plain.fetch }).search(query);
+
+  assert.deepEqual(ids(viaIndex.scenes), ids(viaFooter.scenes));
+  assert.ok(viaIndex.scenes.length > 0);
+  assert.deepEqual(viaIndex.plan.prune, viaFooter.plan.prune);
+  assert.equal(viaIndex.plan.metadataSource, 'index');
+  assert.equal(viaFooter.plan.metadataSource, 'footer');
+  assert.deepEqual(indexed.parquetOverhead(), [], 'not one footer read');
+  assert.equal(indexed.indexRequests(), 2);
+});
+
+test('warm({ time }) then a search with the same window pays for rows only, over indexes', async () => {
+  const host = await s2IndexedHost();
+  const search = new ImagerySearch(s2IndexedProfile(), { fetch: host.fetch });
+  await search.warm({ time: window(1, 12) });
+  host.reset();
+  const result = await search.search({ time: window(1, 12) });
+  assert.equal(result.scenes.length, 3);
+  assert.equal(host.indexRequests(), 0, 'the indexes warm() read are the ones the search plans from');
+  assert.deepEqual(host.overhead(), [], 'and nothing but row reads remains');
 });

@@ -91,7 +91,11 @@ export function layersFromRender(entry) {
   return render.map((r) => {
     let source;
     if (r.kind === 'pmtiles-vector') {
-      source = { url: r.url, ...(Array.isArray(r.layers) && r.layers.length ? { layers: r.layers } : {}), ...(str(r.style) ? { style: { url: r.style } } : {}) };
+      // `source.layers` is required by the LayerSpec validator, even when it
+      // is empty (an archive whose layer names were never declared):
+      // `renderFromLayers` stores `[]` as `null` (a compacter index), so it
+      // must be turned back into an array here, not omitted.
+      source = { url: r.url, layers: Array.isArray(r.layers) ? r.layers : [], ...(str(r.style) ? { style: { url: r.style } } : {}) };
     } else if (r.kind === 'scenes') {
       source = { collectionUrl: entry.href, items: str(r.items) ? { kind: 'parquet', url: r.items } : { kind: 'partitioned' }, ...(str(r.display_asset) ? { displayAsset: r.display_asset } : {}) };
     } else if (r.kind === 'unsupported') {

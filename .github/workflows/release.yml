@@ -153,7 +153,7 @@ jobs:
           done
 
       - name: Report what the registry now holds
-        if: ${{ !inputs.dry-run }}
+        if: ${{ always() && !inputs.dry-run }}
         run: |
           for pkg in packages/*/; do
             name=$(node -p "require('./$pkg/package.json').name")

@@ -280,3 +280,53 @@ test('the engine returns interval rows that overlap the window (it returned none
   // Spans: 1-3, 5-7, 10-12, 15-17, 19-21, 25-27. Window [11, 20).
   assert.deepEqual(ids, ['scene-10', 'scene-15', 'scene-19']);
 });
+
+// --- an EMPTY window matches nothing, interval rows included ---------------
+//
+// `[t, t)` is empty: no instant is both >= t and < t. The single-column test
+// says so by construction; the SPAN test did not -- `hi >= startMs && lo <
+// endMs` is satisfiable with `start === end` -- so a zero-width window
+// (a UI's "from" and "to" set to the same moment, a selection dragged back to
+// where it started) returned every row whose span contained that instant from
+// an interval table while returning nothing from an instant one.
+
+const EMPTY_FORMS = ['[)', '(]', '()'];
+
+test('an empty window matches no interval row, in every form but [t, t]', () => {
+  const t = '2025-06-15T00:00:00Z';
+  for (const closed of EMPTY_FORMS) {
+    const ok = timeSpanPredicate({ start: t, end: t, closed }, COLS);
+    assert.equal(ok(row('2025-06-10T00:00:00Z', '2025-06-20T00:00:00Z')), false, closed);
+    assert.equal(ok(row(null, null, t)), false, `${closed}, an instant exactly at it`);
+    // ...and the single-column test has always agreed:
+    assert.equal(timeRowPredicate({ start: t, end: t, closed })(t), false, `${closed}, instant column`);
+  }
+});
+
+test("'[t, t]' is a single instant, not an empty window", () => {
+  const t = '2025-06-15T00:00:00Z';
+  const ok = timeSpanPredicate({ start: t, end: t, closed: '[]' }, COLS);
+  assert.equal(ok(row('2025-06-10T00:00:00Z', '2025-06-20T00:00:00Z')), true);
+  assert.equal(ok(row(null, null, t)), true);
+  assert.equal(timeRowPredicate({ start: t, end: t, closed: '[]' })(t), true);
+});
+
+test('a start after its end matches nothing either', () => {
+  const ok = timeSpanPredicate({ start: '2025-06-20T00:00:00Z', end: '2025-06-10T00:00:00Z', closed: '[]' }, COLS);
+  assert.equal(ok(row('2025-06-01T00:00:00Z', '2025-07-01T00:00:00Z')), false);
+});
+
+test('row-group pruning drops every group for an empty window', () => {
+  const groups = [
+    group(0, { start_datetime: stat('2025-06-10T00:00:00Z', '2025-06-12T00:00:00Z'), end_datetime: stat('2025-06-14T00:00:00Z', '2025-06-20T00:00:00Z') }),
+    group(1, { start_datetime: stat('2025-07-01T00:00:00Z', '2025-07-02T00:00:00Z'), end_datetime: stat('2025-07-03T00:00:00Z', '2025-07-04T00:00:00Z') }),
+  ];
+  const t = '2025-06-15T00:00:00Z';
+  for (const closed of EMPTY_FORMS) {
+    const { selected } = pruneRowGroupsByTime(groups, null, { start: t, end: t, closed }, { start: 'start_datetime', end: 'end_datetime' });
+    assert.equal(selected.length, 0, closed);
+  }
+  // `[t, t]` still selects the group whose span contains that instant.
+  const { selected } = pruneRowGroupsByTime(groups, null, { start: t, end: t, closed: '[]' }, { start: 'start_datetime', end: 'end_datetime' });
+  assert.deepEqual(selected.map((g) => g.index), [0]);
+});

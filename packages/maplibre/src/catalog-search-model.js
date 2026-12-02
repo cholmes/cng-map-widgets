@@ -114,7 +114,9 @@ export function createCatalogSearchModel(options) {
     added: new Set(),
     /** @type {Set<string>} */
     adding: new Set(),
-    /** @type {{ id: string, tone: 'info'|'error', text: string }|null} What the last add has to say, if anything. */
+    /** @type {{ id: string, title: string, tone: 'info'|'error', text: string }|null} What the last add has to say, if anything.
+     * `title` names the collection: by the time a view paints the note its
+     * result may be off screen, and the words have to say which it is about. */
     addNote: null,
     /** @type {any} */
     error: undefined,
@@ -124,11 +126,32 @@ export function createCatalogSearchModel(options) {
     if (destroyed) return;
     for (const fn of [...listeners]) fn(state);
   };
-  const track = (key, layerId) => {
+  /** result key -> what to call it, for results this model has tried to add. */
+  const titles = new Map();
+  const titleOf = (key) => titles.get(key) ?? key;
+  /**
+   * Remember that this layer id is this result's, without yet calling the
+   * result added: a layer the manager has only started loading is one a
+   * `remove` event may still arrive for (see `addLayer`).
+   */
+  const link = (key, layerId) => {
     keyOfLayer.set(layerId, key);
     if (!layersOfKey.has(key)) layersOfKey.set(key, new Set());
     layersOfKey.get(key).add(layerId);
+  };
+  const track = (key, layerId) => {
+    link(key, layerId);
     state.added.add(key);
+  };
+  /** The reverse: one layer is no longer this result's. A result stays "added" while any of its layers is. */
+  const untrack = (key, layerId) => {
+    keyOfLayer.delete(layerId);
+    const rest = layersOfKey.get(key);
+    rest?.delete(layerId);
+    if (!rest?.size) {
+      layersOfKey.delete(key);
+      state.added.delete(key);
+    }
   };
 
   const offManager = manager?.on?.('change', (event) => {
@@ -136,17 +159,17 @@ export function createCatalogSearchModel(options) {
     const key = keyOfLayer.get(event.id);
     if (event.type !== 'remove' && event.type !== 'error') return;
     // Gone from the map, or failed after it was added: either way it is no
-    // longer one of this result's layers. A result stays "added" while any is.
-    keyOfLayer.delete(event.id);
-    const rest = layersOfKey.get(key);
-    rest?.delete(event.id);
-    if (!rest?.size) {
-      layersOfKey.delete(key);
-      state.added.delete(key);
-    }
-    if (event.type === 'error') state.addNote = { id: key, tone: 'error', text: manager.get?.(event.id)?.error?.message ?? 'A layer could not be drawn.' };
+    // longer one of this result's layers.
+    untrack(key, event.id);
+    if (event.type === 'error') state.addNote = { id: key, title: titleOf(key), tone: 'error', text: manager.get?.(event.id)?.error?.message ?? 'A layer could not be drawn.' };
     emit();
   });
+
+  /**
+   * Is the layer really in the manager? A manager that cannot say (no
+   * `get`) is taken at its word that `add()` resolving means it is there.
+   */
+  const onMap = (layerId) => (typeof manager?.get === 'function' ? Boolean(manager.get(layerId)) : true);
 
   /**
    * One layer onto the map, under an id of its own. Resolves the id it is
@@ -159,7 +182,7 @@ export function createCatalogSearchModel(options) {
    * SOURCE. Otherwise it is another dataset, and this one takes the next
    * name: `<catalog>/<id>`, then one tagged with its own collection.
    */
-  async function addLayer(spec, result) {
+  async function addLayer(spec, result, key) {
     for (const id of idsFor(spec, result)) {
       const there = manager.get?.(id);
       if (there) {
@@ -168,9 +191,21 @@ export function createCatalogSearchModel(options) {
         manager.remove?.(id); // there, but it failed to load: this is "try again"
       }
       try {
+        // Recorded BEFORE the await: `manager.add()` announces the layer
+        // while it is still loading, so a removal from the layer panel
+        // arrives in the middle of this and has to be able to find it. It is
+        // not "added" until it is really there -- the caller tracks it then.
+        link(key, id);
         await manager.add(id === spec.id ? spec : { ...spec, id });
+        // Gone again already: removed from the panel while it loaded. That is
+        // the person's own doing, not a failure, and it is not "added".
+        if (!onMap(id)) {
+          untrack(key, id);
+          return null;
+        }
         return id;
       } catch (error) {
+        untrack(key, id);
         if (!isDuplicate(error)) throw error;
         // Taken after all -- two different ids can be one name on the map,
         // which `get()` cannot see. The next name.
@@ -227,7 +262,12 @@ export function createCatalogSearchModel(options) {
     async run() {
       const mine = ++generation;
       const current = () => mine === generation && !destroyed;
-      Object.assign(state, { status: loaded ? 'searching' : 'loading', error: undefined });
+      // A note from the list that is being replaced goes with it: it is about
+      // a result that may not be in the next one, and the status line would
+      // then carry it (see the view's orphan note) long after it was news.
+      // One that arrives DURING this search is kept -- that is the case the
+      // status line is for.
+      Object.assign(state, { status: loaded ? 'searching' : 'loading', error: undefined, addNote: null });
       emit();
       try {
         if (!loaded) {
@@ -263,28 +303,39 @@ export function createCatalogSearchModel(options) {
     async add(key) {
       const result = state.results.find((r) => r.key === key);
       if (!result || state.added.has(key) || state.adding.has(key)) return;
+      const title = result.title || result.id || key;
+      titles.set(key, title);
       state.adding.add(key);
       if (state.addNote?.id === key) state.addNote = null;
       emit();
+      const note = (tone, text) => (state.addNote = { id: key, title, tone, text });
       try {
         const { drawable, undrawable } = await index.resolve(result);
         const notAdded = undrawable.map((u) => `${u.title} — ${u.reason}`);
         let added = 0;
+        let vanished = 0;
         let failed = false;
         for (const spec of drawable) {
           try {
-            track(key, await addLayer(spec, result));
-            added += 1;
+            const id = await addLayer(spec, result, key);
+            if (id === null) vanished += 1;
+            else {
+              track(key, id);
+              added += 1;
+            }
           } catch (error) {
             failed = true;
             notAdded.push(`${spec.title ?? spec.id} — ${error?.message ?? error}`);
           }
         }
-        if (added === 0 && !failed) state.addNote = { id: key, tone: 'info', text: `Nothing to add. ${undrawable.map((u) => u.reason).join(' ')}`.trim() };
-        else if (added === 0) state.addNote = { id: key, tone: 'error', text: notAdded.join('; ') };
-        else if (notAdded.length) state.addNote = { id: key, tone: failed ? 'error' : 'info', text: `Added ${plural(added, 'layer')}. Not added: ${notAdded.join('; ')}` };
+        // Every layer was removed from the panel while it loaded: the person
+        // asked for that, so there is nothing to report.
+        if (added === 0 && !failed && vanished > 0) state.addNote = null;
+        else if (added === 0 && !failed) note('info', `Nothing to add. ${undrawable.map((u) => u.reason).join(' ')}`.trim());
+        else if (added === 0) note('error', notAdded.join('; '));
+        else if (notAdded.length) note(failed ? 'error' : 'info', `Added ${plural(added, 'layer')}. Not added: ${notAdded.join('; ')}`);
       } catch (error) {
-        state.addNote = { id: key, tone: 'error', text: error?.message ?? String(error) };
+        note('error', error?.message ?? String(error));
       } finally {
         state.adding.delete(key);
       }

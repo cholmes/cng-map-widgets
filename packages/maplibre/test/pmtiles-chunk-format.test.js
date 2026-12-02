@@ -429,3 +429,22 @@ test('ByteLru keeps the most recently used bytes within its budget', () => {
   assert.equal(lru.get('a'), undefined);
   assert.equal(lru.used, 100);
 });
+
+// deck.gl keeps the tiles of two levels loaded right after a zoom change
+// (onTileUnload fires only when its cache overflows). Summing a zoom RANGE
+// then counted one detection twice -- which is why the aggregate path pins
+// one zoom.
+test('the point histogram pins ONE zoom: a point in a parent and a child tile counts once', async () => {
+  const { mount, info } = await mounted();
+  const { onTileLoad } = mount.layers({ visible: true, opacity: 1 })[0].props;
+  const bbox = { west: 0, east: 10, north: 10, south: 0 };
+  assert.deepEqual([info.pointsMinZoom, info.maxZoom], [10, 12]);
+  // The SAME detection, in the z10 parent and in the z11 child.
+  onTileLoad({ id: '10-0-0', index: { z: 10 }, bbox, content: { cells: [], points: [pointFeature(20240102)] } });
+  onTileLoad({ id: '11-0-0', index: { z: 11 }, bbox, content: { cells: [], points: [pointFeature(20240102)] } });
+  const view = [-1, -1, 11, 11];
+  assert.deepEqual(mount.histogram({ bbox: view, zoom: 11.2 }), { 20240102: 1 });
+  assert.deepEqual(mount.histogram({ bbox: view, zoom: 10.4 }), { 20240102: 1 });
+  // Beyond the archive's maxZoom the deepest tiles are still what deck.gl has.
+  assert.deepEqual(mount.histogram({ bbox: view, zoom: 13 }), {});
+});

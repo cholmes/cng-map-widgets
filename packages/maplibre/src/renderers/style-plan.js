@@ -91,7 +91,18 @@ export function planStyle({ slug, styleJson, styleUrl }) {
     }
     layers.push({ ...structuredClone(layer), id: name(layer.id), source: name(layer.source) });
   }
-  return { sources, layers, ...(dropped.length ? { note: `Style layers left out: ${dropped.join('; ')}.` } : {}) };
+  const notes = [];
+  if (dropped.length) notes.push(`Style layers left out: ${dropped.join('; ')}.`);
+  // `sprite` and `glyphs` are the style DOCUMENT's own properties: dropping
+  // its layers into someone else's map leaves them behind, because the host
+  // map has one sprite and one glyph source and they are its basemap's. A
+  // symbol layer then draws without its icons, or without any text at all.
+  // Nothing can be done about it here -- but it is said, rather than silent.
+  const assets = ['sprite', 'glyphs'].filter((key) => styleJson[key]);
+  if (assets.length && layers.some((l) => l.type === 'symbol')) {
+    notes.push(`Its labels and icons may not draw: a published style's ${assets.join(' and ')} cannot be added to this map's basemap.`);
+  }
+  return { sources, layers, ...(notes.length ? { note: notes.join(' ') } : {}) };
 }
 
 const POLYGON = ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false];

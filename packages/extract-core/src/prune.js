@@ -29,6 +29,33 @@ export function coveringPaths(covering) {
   };
 }
 
+/**
+ * Every box a row group's geometry is known to lie in: the boxes a
+ * PUBLISHED INDEX split it into when it has them, else the single
+ * enclosing box `rowGroupBBoxFromStats` reads.
+ *
+ * `geometry.bbox_split` (design doc §6.7, decision D8) is the one thing an
+ * index can say that a parquet footer cannot. Parquet has no way to record
+ * two boxes, so a row group whose footprints cross the antimeridian carries
+ * a single bbox that degenerates to -180 … 180 and prunes nothing --
+ * measured as 15 of the 825 row groups of the live 2025 Sentinel-2 part.
+ * A row group is selected when ANY of its boxes meets the area, so a split
+ * only ever narrows the read; it cannot drop a row group the one enclosing
+ * box would have kept but which really does reach the area.
+ *
+ * @param {import('./parquet-io.js').RowGroupInfo} rg
+ * @param {ReturnType<typeof coveringPaths>} paths
+ * @returns {BBox[]|null}
+ */
+export function rowGroupBBoxesFromStats(rg, paths) {
+  if (paths?.native) {
+    const split = rg.columns.get(paths.native)?.geoStats?.split;
+    if (Array.isArray(split) && split.length > 0) return split;
+  }
+  const one = rowGroupBBoxFromStats(rg, paths);
+  return one ? [one] : null;
+}
+
 /** Read a row group's bbox from its covering-column statistics, or null if any stat is missing. @param {import('./parquet-io.js').RowGroupInfo} rg @param {ReturnType<typeof coveringPaths>} paths @returns {BBox|null} */
 export function rowGroupBBoxFromStats(rg, paths) {
   if (!paths) return null;
@@ -59,7 +86,12 @@ export function rowGroupBBoxFromStats(rg, paths) {
  *   fall back to this column's native GeospatialStatistics if the file has
  *   them. GeoParquet 2.0 writers emit these without any covering column, so a
  *   dataset that looks un-prunable from its metadata often is not.
- * @returns {{ selected: import('./parquet-io.js').RowGroupInfo[], stage: import('./types.js').PruneStage, rowGroupBBoxes: Map<number, BBox|null> }}
+ * @returns {{ selected: import('./parquet-io.js').RowGroupInfo[], stage: import('./types.js').PruneStage, rowGroupBBoxes: Map<number, BBox|null>, coveringUnusable: boolean }}
+ *   `coveringUnusable` is the declared covering's verdict against this file's
+ *   real footer: declared, readable from no row group, and with no native
+ *   statistics standing in for it. `planRequest` downgrades the plan's
+ *   covering on it -- the covering columns would otherwise be believed by the
+ *   row-level test too, where "no bbox" is not an answer but an absence.
  */
 export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryColumn) {
   const before = rowGroups.length;
@@ -81,11 +113,15 @@ export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryCo
   }
   const rowGroupBBoxes = new Map();
 
+  // Only "unusable" once the native fallback has had its chance above.
+  const unusable = coveringUnusable && !viaNative;
+
   if (!areaBBoxes || !paths) {
     for (const rg of rowGroups) rowGroupBBoxes.set(rg.index, paths ? rowGroupBBoxFromStats(rg, paths) : null);
     return {
       selected: rowGroups,
       rowGroupBBoxes,
+      coveringUnusable: unusable,
       stage: {
         stage: 'row-group-bbox',
         before,
@@ -97,19 +133,47 @@ export function pruneRowGroupsByBBox(rowGroups, covering, areaBBoxes, geometryCo
 
   const selected = [];
   for (const rg of rowGroups) {
+    // The map keeps the single ENCLOSING box, which is what the selectivity
+    // heuristic models rows with; the selection test uses every box the
+    // statistics give, which for a published index may be an antimeridian
+    // split (`rowGroupBBoxesFromStats`).
     const bbox = rowGroupBBoxFromStats(rg, paths);
     rowGroupBBoxes.set(rg.index, bbox);
-    if (!bbox) {
+    const boxes = rowGroupBBoxesFromStats(rg, paths);
+    if (!boxes) {
       selected.push(rg); // no statistics for this row group: can't prune it, must read it
       continue;
     }
-    if (areaBBoxes.some((abox) => bboxesIntersect(bbox, abox))) selected.push(rg);
+    if (boxes.some((box) => areaBBoxes.some((abox) => bboxesIntersect(box, abox)))) selected.push(rg);
   }
   return {
     selected,
     rowGroupBBoxes,
-    stage: { stage: 'row-group-bbox', before, after: selected.length, basis: viaNative ? 'native geometry statistics' : 'covering bbox' },
+    coveringUnusable: unusable,
+    stage: {
+      stage: 'row-group-bbox',
+      before,
+      after: selected.length,
+      basis: viaNative ? 'native geometry statistics' : unusable ? 'no covering — full scan' : 'covering bbox',
+    },
   };
+}
+
+/**
+ * Is this window empty -- can no point in time be in it at all?
+ *
+ * `[t, t)`, `(t, t]` and `(t, t)` are empty; `[t, t]` is the single instant
+ * `t`. A start after its end is empty in every form. The single-column tests
+ * get this right by construction (`ms >= t && ms < t` is never true), but the
+ * SPAN tests compare a row's two ends against the window's two ends
+ * independently -- `hi >= startMs && lo < endMs` is satisfiable when
+ * `startMs === endMs` -- so an empty window used to match every interval row
+ * whose span contained that instant while matching no instant row at all.
+ * @param {number} startMs @param {number} endMs @param {string} closed
+ */
+function windowIsEmpty(startMs, endMs, closed) {
+  if (startMs > endMs) return true;
+  return startMs === endMs && closed !== '[]';
 }
 
 /**
@@ -167,7 +231,9 @@ export function timeSpanPredicate(time, columns) {
   const endMs = time.end ? Date.parse(time.end) : Infinity;
   const closed = time.closed ?? '[)';
   const cell = (row, column) => (column ? row?.[column] : undefined) ?? null;
+  const empty = windowIsEmpty(startMs, endMs, closed);
   return (row) => {
+    if (empty) return false;
     const rawStart = cell(row, start) ?? cell(row, instant);
     const rawEnd = cell(row, end) ?? cell(row, instant);
     if (rawStart === null && rawEnd === null) return false;
@@ -208,7 +274,8 @@ function pruneRowGroupsByTimeSpan(rowGroups, timeColumn, time, interval) {
   const endMs = time.end ? Date.parse(time.end) : Infinity;
   const closed = time.closed ?? '[)';
   const columns = [interval.start, interval.end, ...(timeColumn ? [timeColumn] : [])];
-  const selected = rowGroups.filter((rg) => {
+  const empty = windowIsEmpty(startMs, endMs, closed);
+  const selected = empty ? [] : rowGroups.filter((rg) => {
     const stats = columns.map((c) => timeStatsOf(rg, c));
     // One column we cannot read is enough: a row's span may come from it.
     if (stats.includes('unknown')) return true;
@@ -570,20 +637,30 @@ export function avgColumnBytesPerRow(rowGroups, columnName) {
   let bytes = 0;
   let rows = 0;
   let seen = false;
+  // Whether ANY chunk of this column, in any row group, actually declared
+  // an uncompressed size. A published index built without one (finding 3:
+  // `--no-uncompressed`, or statistics a publisher chose to omit) carries
+  // `totalUncompressedSize: null` for every chunk, and reading that as `0`
+  // used to silently model the column as zero bytes -- a real, different,
+  // wrong answer, not "unknown". `null` here propagates that same honesty.
+  let sawUncompressed = false;
   for (const rg of rowGroups) {
     let rgBytes = 0;
     let found = false;
     for (const [path, col] of rg.columns ?? []) {
       if (path.split('.')[0] !== columnName) continue;
       found = true;
-      rgBytes += col.totalUncompressedSize || 0;
+      if (col.totalUncompressedSize !== null) {
+        sawUncompressed = true;
+        rgBytes += col.totalUncompressedSize || 0;
+      }
     }
     if (!found) continue;
     seen = true;
     bytes += rgBytes;
     rows += rg.numRows;
   }
-  if (!seen || rows === 0) return null;
+  if (!seen || rows === 0 || !sawUncompressed) return null;
   return bytes / rows;
 }
 

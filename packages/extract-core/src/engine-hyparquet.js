@@ -4,7 +4,7 @@
 
 import { CancelledError } from '@cngeo/spec';
 import { planRequest, schemaColumns } from './estimate.js';
-import { readRows, isFileChanged } from './parquet-io.js';
+import { readRows, isFileChanged, isSchemaError } from './parquet-io.js';
 import { rowMatchesArea } from './spatial.js';
 import { evaluateWhere } from './predicate.js';
 import { coveringPaths, timeRowPredicate, timeSpanPredicate } from './prune.js';
@@ -170,9 +170,33 @@ function latch() {
  * reports the row groups that actually contributed to the output and ends
  * on exactly the totals the sequential implementation reported.
  *
+ * **`ctx.deliveryOrder: 'completion'`** (default: `'file'`) is the one
+ * deliberate exception to "delivery stays ordered" above, added for a
+ * caller that reads rows to SEARCH them (`queryRows`, `ImagerySearch`)
+ * rather than to write them out in a stable order (a download: AGENTS.md
+ * pitfall 9 is exactly why `'file'` stays the default there). It changes
+ * only where the single delivery loop takes its next slot from -- a FIFO
+ * queue workers push a row group's result onto as soon as THAT read
+ * finishes, instead of the indexed `results[delivered]` slot whose turn
+ * it strictly is -- so a slow early row group no longer holds up `onBatch`
+ * for every later one that already finished. Everything else in this
+ * function (the worker pool, the read-ahead bound, `limit`'s truncation
+ * and stop, cancellation, pause, and every progress counter) is the exact
+ * same code, run unconditionally, because `delivered` still counts
+ * deliveries made (not a file position) in both modes.
+ *
+ * One real consequence, not an oversight: **`limit`'s cutoff is then by
+ * COMPLETION order, not file order** -- "the first `limit` matching rows,
+ * in whichever order their row groups finished" rather than "...in the
+ * dataset's own order". For `queryRows`/`ImagerySearch`, where `limit` is
+ * a scan ceiling (`scanLimit`, a soft safety valve almost never actually
+ * reached by a real search) rather than a promise about which page of a
+ * dataset you get, that trade is the right one; a consumer that needs a
+ * stable, file-order-first prefix keeps the default.
+ *
  * @param {{ dataset: any, area: import('@cngeo/spec').Area|null, filter: any, plan: Awaited<ReturnType<typeof planRequest>> }} enginePlan
  * @param {(batch: import('./types.js').FeatureBatch) => Promise<void>} onBatch
- * @param {{ signal?: AbortSignal, onProgress?: (p: object) => void|Promise<void>, limit?: number, maxConcurrentRequests?: number }} ctx
+ * @param {{ signal?: AbortSignal, onProgress?: (p: object) => void|Promise<void>, limit?: number, maxConcurrentRequests?: number, deliveryOrder?: 'file'|'completion' }} ctx
  */
 async function runHyparquetPlan(enginePlan, onBatch, ctx) {
   const { area, filter, plan } = enginePlan;
@@ -189,6 +213,17 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
 
   const concurrency = Math.max(1, Math.trunc(ctx.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS));
 
+  // `ctx.deliveryOrder`: 'file' (the default -- unset, or anything else,
+  // is treated as 'file') delivers `onBatch` in row-group order, same as
+  // always. 'completion' delivers each row group's batch the moment ITS
+  // OWN read finishes, so a slow early row group no longer holds up every
+  // later one that already finished (see module doc comment above). Only
+  // the SOURCE `deliverInOrder` pulls the next slot from differs between
+  // the two modes -- everything else (limit handling, cancellation,
+  // backpressure, error propagation, progress counts) is the exact same
+  // code, unconditionally.
+  const completionOrder = ctx.deliveryOrder === 'completion';
+
   let rows = 0;
   let readBytes = 0;
   let requests = 0;
@@ -196,9 +231,11 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
   let rowsScannedTotal = 0;
 
   /** @type {({ matched: object[], scanned: number, bytes: number }|undefined)[]} */
-  const results = new Array(tasks.length);
+  const results = new Array(tasks.length); // 'file' mode: indexed by task/row-group number
+  /** @type {{ matched: object[], scanned: number, bytes: number }[]} */
+  const completionQueue = []; // 'completion' mode: in the order each task's read actually finished
   let cursor = 0; // next task index a worker will claim
-  let delivered = 0; // next task index the delivery loop will hand to onBatch
+  let delivered = 0; // count of slots the delivery loop has handed to onBatch so far (either mode)
   let stopReads = false;
   let workersActive = 0;
   /** @type {unknown} */
@@ -276,9 +313,11 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
    * scene already found. A row-group read is idempotent, so it is made
    * again (`ctx.readRetries` times, default once) before the run gives up.
    *
-   * Not retried: a cancellation, and a file that changed under a kept
-   * footer (parquet-io.js) -- reading that again cannot help; it has to be
-   * re-planned.
+   * Not retried: a cancellation; a file that changed under a kept footer
+   * (parquet-io.js) -- reading that again cannot help; it has to be
+   * re-planned; and a column the file does not have (`isSchemaError`), which
+   * is deterministic and was costing every such failure a second attempt and
+   * its backoff.
    */
   const readRetries = Math.max(0, Math.trunc(ctx.readRetries ?? DEFAULT_READ_RETRIES));
   async function readRowGroup(handle, range) {
@@ -286,7 +325,7 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
       try {
         return await readRows(handle, range);
       } catch (err) {
-        if (attempt >= readRetries || signal?.aborted || stopReads || err?.code === 'CANCELLED' || isFileChanged(err)) throw err;
+        if (attempt >= readRetries || signal?.aborted || stopReads || err?.code === 'CANCELLED' || isFileChanged(err) || isSchemaError(err)) throw err;
         // Not at once: a host that just failed a request (seen live: HTTP
         // 520, then 520 again on the immediate retry) needs a moment.
         // 250 ms, then 750 ms, then 2.25 s ... and the wait ends the instant
@@ -346,11 +385,13 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
         cursor = i + 1;
         const { handle, rg } = tasks[i];
         const decoded = await readRowGroup(handle, { rowStart: rg.rowStart, rowEnd: rg.rowEnd, columns: readColumns });
-        results[i] = {
+        const result = {
           matched: matchRows(decoded),
           scanned: decoded.length,
           bytes: rg.columns && readColumns ? sumColumnBytes(rg, readColumns) : 0,
         };
+        if (completionOrder) completionQueue.push(result);
+        else results[i] = result;
         ready.notify();
       }
     } catch (err) {
@@ -392,11 +433,20 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
     await barrier;
   }
 
+  /** The next slot to deliver, or `undefined` when none is ready yet. `'file'` mode reads it off the
+   * indexed `results` array (so it blocks on exactly the row group whose TURN it is); `'completion'`
+   * mode pops the next one off the queue workers push to as their reads finish, whatever row group
+   * that happens to be. */
+  function takeNext() {
+    if (completionOrder) return completionQueue.length > 0 ? completionQueue.shift() : undefined;
+    return results[delivered];
+  }
+
   async function deliverInOrder() {
     while (delivered < tasks.length) {
       if (signal?.aborted) throw new CancelledError();
       if (firstError) return;
-      const slot = results[delivered];
+      const slot = takeNext();
       if (slot === undefined) {
         // Nothing to hand over yet. If no worker is left to produce it,
         // the run is over (cancelled, or a worker failed).
@@ -404,7 +454,7 @@ async function runHyparquetPlan(enginePlan, onBatch, ctx) {
         await ready.wait();
         continue;
       }
-      results[delivered] = undefined; // free the held rows before awaiting anything
+      if (!completionOrder) results[delivered] = undefined; // free the held rows before awaiting anything
       delivered += 1;
       room.notify();
 

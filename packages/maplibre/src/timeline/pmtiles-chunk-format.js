@@ -368,7 +368,13 @@ export function pmtilesChunkFormat(options = {}) {
           if (destroyed || !Array.isArray(box)) return {};
           const view = { w: box[0], s: box[1], e: box[2], n: box[3] };
           const z = tileZoom(viewport.zoom ?? 0);
-          if (z >= info.pointsMinZoom) return cache.pointHistogram(info.pointsMinZoom, info.maxZoom, view, info.unit).buckets;
+          // ONE zoom, as the aggregate path below pins one: deck.gl keeps the
+          // tiles of two levels loaded right after a zoom change, and a point
+          // present in both the parent and the child tile counted twice.
+          if (z >= info.pointsMinZoom) {
+            const at = Math.min(Math.max(z, info.pointsMinZoom), info.maxZoom);
+            return cache.pointHistogram(at, at, view, info.unit).buckets;
+          }
           const at = Math.min(Math.max(z, info.aggregateZooms[0]), info.aggregateZooms[1]);
           return cache.histogram(at, at, view).buckets;
         },

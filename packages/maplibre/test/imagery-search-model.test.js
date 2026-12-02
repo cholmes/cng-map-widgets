@@ -27,11 +27,15 @@ const specOf = (s) => ({ spec: 'cng-layer/1.0', id: `s2:${s.id}`, title: s.id, k
 /** An ImagerySearch stand-in. Each `search()` is held until the test lets it go. */
 function stubSearch(overrides = {}) {
   const calls = [];
+  const warmCalls = [];
   const stub = {
     profile: PROFILE,
     calls,
+    warmCalls,
     cancelled: 0,
-    warm: async () => {},
+    warm: async (window) => {
+      warmCalls.push(window);
+    },
     search(query) {
       let release;
       const call = { query, superseded: false };
@@ -84,6 +88,24 @@ function stubManager() {
 }
 
 const AREA = { type: 'Area', name: 'somewhere', bboxes: [[0, 0, 1, 1]] };
+
+// --- warm(window): forwarded to the injected search, for recipe 7's "warm()
+// reads the footer for the window the first search will use" ----------------
+
+test('warm(window) forwards the window to search.warm() as-is', async () => {
+  const search = stubSearch();
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager: stubManager() });
+  const window = { time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } };
+  await model.warm(window);
+  assert.deepEqual(search.warmCalls, [window]);
+});
+
+test('warm() with no argument forwards undefined, not an empty object -- the search tells the difference', async () => {
+  const search = stubSearch();
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager: stubManager() });
+  await model.warm();
+  assert.deepEqual(search.warmCalls, [undefined]);
+});
 
 // --- what a run sends -------------------------------------------------------------------
 
@@ -301,7 +323,9 @@ test('a failed add records the error on the model and leaves `added` unchanged',
   assert.deepEqual(manager.added, []);
   assert.equal(model.state.added.size, 0);
   assert.equal(model.state.adding.size, 0);
-  assert.deepEqual(model.state.addError, { id: 'a', error: failure });
+  // The title travels with the error: by the time a view paints it the scene
+  // may no longer be a card on screen (C2), and the message has to name it.
+  assert.deepEqual(model.state.addError, { id: 'a', title: 'a', error: failure });
   assert.equal(model.state.status, 'done', 'the results are still good');
 });
 
@@ -354,7 +378,64 @@ test('a layer that fails after it was added stops being "added", and its card sa
   manager.get = () => ({ id: 's2:a', status: 'error', error: failure });
   manager.emit({ type: 'error', id: 's2:a' });
   assert.equal(model.state.added.size, 0);
-  assert.deepEqual(model.state.addError, { id: 'a', error: failure });
+  assert.deepEqual(model.state.addError, { id: 'a', title: 'a', error: failure });
+});
+
+// C2: an add that fails while the result list has moved on. The error is one
+// slot keyed by scene id, and a view paints it by looping over the cards on
+// screen -- so a scene that is no longer a card needs its title on the error
+// to be named anywhere at all.
+test('an add error for a scene that is no longer in the results keeps its title', async () => {
+  const search = stubSearch({ layerSpecFor: async () => Promise.reject(new Error('the collection could not be fetched')) });
+  const manager = stubManager();
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager });
+  const first = model.run();
+  search.calls[0].finish([scene('a', { properties: { title: 'Scene A' } })]);
+  await first;
+  const adding = model.add('a');
+  const second = model.run(); // a `moveend` re-ran the search under it
+  search.calls[1].finish([scene('b')]);
+  await Promise.all([adding, second]);
+  assert.deepEqual(model.state.scenes.map((s) => s.id), ['b']);
+  assert.equal(model.state.addError.id, 'a');
+  assert.equal(model.state.addError.title, 'Scene A');
+});
+
+// Review (release 0.4), C1. `LayerManager.add()` emits `change {type:'add'}`
+// synchronously, so the row is in the layer panel while the layer is still
+// loading, and removing it there is supported ("removed while loading: not a
+// failure", so the in-flight add resolves normally). The model recorded the
+// layer id only AFTER the await, so the remove event arrived while `layerIds`
+// was empty and was ignored: the card then said "Added", greyed out, with
+// nothing on the map and no way back short of a new search.
+test('a layer removed from the panel while it is still loading is not called added, and can be added again', async () => {
+  const { manager, model } = await modelWith([scene('a')]);
+  const entries = new Map();
+  manager.get = (id) => entries.get(id) ?? null;
+  manager.remove = (id) => {
+    entries.delete(id);
+    manager.emit({ type: 'remove', id });
+  };
+  manager.add = async (spec) => {
+    entries.set(spec.id, { id: spec.id, status: 'loading' });
+    manager.emit({ type: 'add', id: spec.id });
+    await new Promise((r) => setTimeout(r, 5));
+    // Removed while loading: the real manager resolves normally and the
+    // layer is simply not there.
+    if (!entries.has(spec.id)) return null;
+    entries.set(spec.id, { id: spec.id, status: 'ready' });
+    return entries.get(spec.id);
+  };
+  const adding = model.add('a');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(model.state.adding.has('a'), true);
+  manager.remove('s2:a'); // the person removes the loading row from the layer panel
+  await adding;
+  assert.equal(model.state.added.has('a'), false, 'nothing is on the map, so nothing is "added"');
+  assert.equal(model.state.adding.size, 0);
+  await model.add('a');
+  assert.deepEqual([...model.state.added], ['a'], 'a second click adds it for real');
+  assert.equal(entries.get('s2:a').status, 'ready');
 });
 
 // --- changing the order ----------------------------------------------------------------------------

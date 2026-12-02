@@ -125,6 +125,8 @@ export function bucketKeyOfDay(dayKey, unit) {
 }
 
 const ZONELESS = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
+/** A date, or a date-time with or without a zone. Nothing else is read. */
+const ISO = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
 /**
  * A date-time that names no zone, made explicit as UTC. `Date.parse` reads
  * `2024-01-01T00:00:00` in the MACHINE's zone, so the same file would give
@@ -136,10 +138,20 @@ const asUtc = (text) => (ZONELESS.test(text) ? `${text.replace(' ', 'T')}Z` : te
  * The UTC calendar day of a date, as a day key: from an ISO string, a `Date`,
  * or a day key (returned as it is). A date-time with no zone is taken as UTC.
  * Null when it is not a date.
+ *
+ * A string that is neither a day key nor ISO 8601 is REFUSED
+ * (`TIMELINE_INVALID`) rather than handed to `Date.parse`, whose
+ * implementation-defined fallback reads `'2024/01/01'` in the machine's zone
+ * -- 20231231 for a reader in Auckland, 20240101 for one in London, from the
+ * same descriptor. A wrong day is worse than a refused one.
+ * @throws {CngError} `TIMELINE_INVALID`
  */
 export function dayKeyOfDate(value) {
   if (value === null || value === undefined) return null;
-  if (typeof value === 'string' && /^\d{8}$/.test(value)) return value;
+  if (typeof value === 'string') {
+    if (/^\d{8}$/.test(value)) return value;
+    if (!ISO.test(value)) throw invalid(`${JSON.stringify(value)} is not a date: a day key (YYYYMMDD) or ISO 8601 (2024-01-01, 2024-01-01T12:00:00Z)`, { value });
+  }
   const ms = value instanceof Date ? value.getTime() : typeof value === 'string' ? Date.parse(asUtc(value)) : NaN;
   if (!Number.isFinite(ms)) return null;
   const d = new Date(ms);

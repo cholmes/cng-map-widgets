@@ -101,6 +101,17 @@ export function setDeckModules(mods) {
       { retryable: false, context: { reason: 'already-loading' } },
     );
   }
+  // The same reason applies to a set already injected: a caller may be
+  // holding it, and two sets are two class identities. Handing the SAME
+  // object in again is a no-op (a host that initialises twice).
+  if (injected && mods !== injected) {
+    throw new CngError(
+      'setDeckModules() has already been given another deck.gl module set, which some caller may be holding. ' +
+        'Call clearDeckModules() first if you really mean to replace it.',
+      'DECK_MODULES_INVALID',
+      { retryable: false, context: { reason: 'already-injected' } },
+    );
+  }
   injected = assertDeckModules(mods, 'setDeckModules()');
 }
 

@@ -135,7 +135,8 @@ handle.state;       // 'planning'  -- the handle exists before any await
 const result = await handle.result;
 result.rows;        // 769
 result.bytes;       // 938135
-result.requests;    // 1   -- one coalesced range read for the surviving row group
+result.requests;    // 1   -- the one range read the surviving row group needs
+                    //       (its three projected chunks are adjacent)
 result.readBytes;   // 204945
 result.truncated;   // false
 result.attribution[0].license;   // 'CC-BY-4.0'
@@ -176,9 +177,21 @@ decoding geometry:
 | `{ kind: 'columns', xmin, ymin, xmax, ymax }` | Four top-level columns. |
 | `{ kind: 'none' }` | No covering. Pruning cannot narrow the read, and the estimate says so (`no-covering`). |
 
+**A covering the files cannot be read from is downgraded, not believed.** Once
+the first footer is in, a declared `struct`/`columns` covering that yields no
+bbox for any row group — a renamed field, or STAC-GeoParquet's `bbox`, which is
+a LIST of four doubles and not a struct at all — falls back to the geometry
+column's native statistics if the file has them, and otherwise becomes
+`{ kind: 'none' }`: the `row-group-bbox` stage says `no covering — full scan`,
+`no-covering` fires, and the row-level test reads the geometry instead. It has
+to: a row whose bbox is *unknowable* is not a row outside the area, and
+treating it as one returned zero rows for a `dropGeometry` or `mode: 'bbox'`
+request against such a file. The output projection is unchanged by the
+downgrade — the column is still a column of the file.
+
 Omit `table` entirely and it is inferred from the first file's parquet schema —
-`geometry` if present, a `bbox` struct if present, and STAC's time columns by
-name **and type**: `datetime` becomes the `timeColumn`, and a
+`geometry` if present, a plain `bbox` **struct** if present (a LIST named
+`bbox` is not one), and STAC's time columns by name **and type**: `datetime` becomes the `timeColumn`, and a
 `start_datetime` / `end_datetime` pair becomes `timeInterval` (below), when
 the column is a timestamp, a date or a string. A bare integer of that name is
 left alone — seconds, milliseconds or a year cannot be told apart, and a
@@ -217,6 +230,21 @@ before 0.3.0 that was all that ran, so a download carried every row of any
 group that merely overlapped it. A row whose time is null is in no window.
 With no declared `timeColumn` there is nothing to test per row; the
 estimate says so with `no-statistics`.
+
+**A declared time column is checked against the file.** `timeColumn` and
+`timeInterval` are derived from a collection's `table:columns` by name, and
+that list can describe another file or an older one — read literally, every
+row-group read then failed with `parquet column not found: start_datetime`.
+Planning now reconciles both against the first file's real footer and drops
+what it cannot answer for: a column the file lacks, or whose type cannot hold
+a time (an INT64 of epoch *seconds* read as epoch milliseconds prunes against
+a window a thousand years off). `no-statistics` then says which columns, in
+`warning.columns`, and the time filter is simply not applied to them. An
+interval is dropped whole when either side fails, since both the span
+predicate and the span prune need both columns.
+
+An **empty** window matches nothing, per row and per row group: `[t, t)`,
+`(t, t]` and `(t, t)` are empty, while `[t, t]` is the single instant `t`.
 
 **Interval data.** A table whose rows cover a span declares
 `table.timeInterval: { start, end }` beside `timeColumn` (found by name, as
@@ -260,10 +288,12 @@ statistics. **It never reads a data page.**
 | `outputBytes` | `Bounded` | A bytes-per-row model, **never exact**. Standalone `estimate()` uses a generic, format-agnostic one (it has no `OutputRequest`, so it cannot know the format — treat it as order-of-magnitude only); `download()` recomputes it from the real format's `estimateBytes`, including the geometry term below, and *that* is the number its ceiling checks. |
 | `files` | `{ total, selected }` | |
 | `rowGroups` | `{ total, selected } \| null` | |
-| `requests` | `number` | HTTP requests the download will issue. Surfaced because on this path request *depth* is the latency, not bytes. |
+| `requests` | `number` | Range requests the download will issue: one per RUN of nearby column chunks in each selected row group, plus planning requests not already cached (a part's footer counts as the one request the model has always called it, though it is three). Surfaced because on this path request *depth* is the latency, not bytes. Through 0.4.0 this was one per row group, which measured about **4x too low** on Sentinel-2's item table — the projected chunks are not adjacent. |
+| `coalesce` | `object \| null` | `null` unless `options.coalesce` asked for coalescing; then the policy in force plus `wasteBytes` (the bytes it will read and discard) and `requestsWithout` (what the same plan costs without it). Additive: `readBytes` keeps its exact, column-chunk meaning, and the ceiling still gates on that. |
 | `prune` | `PruneStage[]` | `{ stage, before, after, basis }` per stage, in order. This is the narration a UI should show. |
 | `columns` | `string[]` | The output projection. |
 | `warnings` | `EstimateWarning[]` | |
+| `metadataSource` | `'footer' \| 'index' \| 'mixed'` | Whether the plan was built from the files' own footers or from published `cng-pqidx/1.0` indexes (below). Additive; ignoring it is correct. **Absent** on a raw-passthrough estimate (`output.format: 'parquet-raw'`): that path opens neither a footer nor an index, so there is no "which kind" to report. |
 | `ceiling` | `{ exceeded, limits, breaches }` | |
 | `elapsedMs` | `number` | |
 
@@ -275,7 +305,18 @@ Warning codes: `no-covering`, `no-statistics`, `single-row-group`,
 `share-alike`, `large-download` (`{ bytes, estimatedSeconds }`, fires over
 `largeDownloadBytes`, 1 GiB by default), `slow-download` (`{ estimatedSeconds
 }`, fires over `SLOW_DOWNLOAD_SECONDS`, 120 s, at an assumed
-`DEFAULT_THROUGHPUT_BYTES_PER_SECOND`, 10 MB/s) — nine codes so far.
+`DEFAULT_THROUGHPUT_BYTES_PER_SECOND`, 10 MB/s), `index-unusable`
+(`{ indexUrl, reason }`, `reason` one of `'spec'` / `'invalid'` /
+`'fetch-failed'` / `'stale'`), `index-partial` (`{ indexUrl, missing }`) and
+`data-asset-skipped` (`{ url, assets }` — a `data`-role, plainly-parquet
+asset of the same STAC item or collection-mirror row was passed over
+because another asset already qualified as the slice; FIRMS'
+`aggregate-r5`/`aggregate-r8` beside `data` raise this correctly) — twelve
+codes so far. `index-unusable`/`index-partial` are about a part's published
+`cng-pqidx/1.0` index (below): it was found and not used, the footer was read
+instead, and the answer is unchanged. All three of these are informational —
+a UI should not show them to an end user — and the index pair is the only way
+to tell a 0.25 MB plan from a 7.9 MB one after the fact.
 
 Raw passthrough (`output.format: 'parquet-raw'`, below) adds three more:
 `raw-passthrough-unfiltered` (`{ dropped }` — which
@@ -295,8 +336,8 @@ others passed only because they declare none, neither this warning nor any
 other signal fires for the second group — a known gap, not a correctness
 bug.
 
-**All twelve codes above — the nine first, plus these three raw-only ones —
-are FLAT on the warning object**: `w.bytes`, never `w.context.bytes`.
+**All fourteen codes above — the eleven first, plus these three raw-only ones
+— are FLAT on the warning object**: `w.bytes`, never `w.context.bytes`.
 
 Prune stages, in order: `partition` (explicit `filter.partitions`), `part-time`,
 `part-bbox`, `row-group-bbox`, `row-group-stats` (the time column),
@@ -358,6 +399,7 @@ be cancelled during planning, which is exactly when a user changes their mind.
 | `fetch` | `globalThis.fetch` | |
 | `signal` | — | Aborts reads; see the cancel gotcha below. |
 | `maxConcurrentRequests` | `12` | Parallel row-group reads, with ordered delivery. Lower it for a file with very large row groups (up to this many decoded groups are live at once); `1` is the old sequential behaviour. |
+| `coalesce` | off | Merge the column-chunk ranges of each row-group read that sit close together, trading bytes for requests. `true` for the defaults (gap 64 KiB, waste ≤ 1 MiB **and** ≤ 50% of the bytes the run wants, merged span ≤ 8 MiB), or an object overriding any of those; `false`/`{ gapBytes: 0 }` is off. **Measured** live on the Sentinel-2 item table: 87 range requests → 47 for +2.1 MB (+26% of the row bytes), identical rows — and *no* faster at `maxConcurrentRequests: 12` (slower in 5 paired runs of 5), marginally faster at 4. Off by default for exactly that reason; turn it on where the request count binds, such as a browser capped at 6 connections per host, and measure. |
 | `readRetries` | `1` | How many times a row-group read that **fails** is made again before the run fails. A run is many range requests and one dropped connection used to fail all of it; a read is idempotent, so it is tried again — after a short wait (250 ms, then three times as long each time), because a host that just failed a request tends to fail the next one too. Never retried: a cancellation, or a file that changed since it was planned. `0` is the behaviour before 0.4.0. |
 
 `DownloadHandle`:
@@ -563,9 +605,10 @@ plan.rowGroups;     // { total: 825, selected: 27 }
 - `filter.limit` is honoured and `truncated` reports it. There is **no
   ceiling** here — there is no output file to size — so bound a query with
   `limit`, and read `plan.rowGroups.selected` before deciding it is worth
-  the wait. (`plan.requests` is the same model `estimate()` reports: one
-  request per row group. The reader issues one per column chunk, measured at
-  about four per row group on Sentinel-2's item table.)
+  the wait. (`plan.requests` is what `estimate()`
+  reports, and it is now the real range count -- one per run of nearby column
+  chunks, about four per row group on Sentinel-2's item table -- not one per
+  row group.)
 - Cancelling rejects with `CANCELLED`.
 - **With no area, a row with no geometry is returned like any other.** There
   is no spatial filter then, and an index of mixed things — a catalog index
@@ -577,6 +620,17 @@ plan.rowGroups;     // { total: 825, selected: 27 }
   and deliberately not offered as a default for downloads: the limit covers
   the whole response, so a large read on a slow connection would trip it.
   Set it when the reads are known to be small, as a search's are.
+- `options.deliveryOrder: 'completion'` (default `'file'`) hands each row
+  group's batch to `onRows`/`onProgress` the moment ITS OWN read finishes,
+  instead of holding it for a strictly-earlier row group that is still
+  being read — the fix behind `ImagerySearch`'s "first scenes" latency,
+  which sets it. A search sorts its own results and has no use for file
+  order; a download keeps `'file'`, the default, because a written file's
+  row order has to be stable (AGENTS.md pitfall 9). One real consequence:
+  with `'completion'`, `filter.limit`'s cutoff is by *completion* order —
+  "the first `limit` matches found, in whichever order their row groups
+  finished" — not file order. See `engine-hyparquet.js`'s module doc
+  comment for the full reasoning.
 
 ### `describeDataset(dataset, options?) => Promise<{ dataset, parts, columns, table }>`
 
@@ -591,6 +645,131 @@ A partitioned dataset's footers are per part and can be megabytes each, so
 `columns` is `null` there unless `options.schema: true` asks for the first
 part's. `options.schema: false` never reads a footer.
 
+With `options.columns` — what the queries this is preparing for will ask for
+— the one metadata read may be the part's [published
+index](#a-published-index-of-a-parquet-footer-cng-pqidx10) rather than its
+footer. **This needs a descriptor that declares `table.columns`**: without
+one, `projectionFor` has nothing to derive a projection from and returns
+`null`, so an index is never even considered and the footer is read exactly
+as if `options.columns` had been omitted -- true today of every single-file
+`@cngeo/stac` imagery profile, whose dataset declares no `table` at all.
+`columns` then describes what the FILE holds, from the index's
+`coverage.file_columns`, never the index's pruned schema; those entries carry
+a `name` and no `struct`, because an index says which columns exist and not
+how they are encoded. **Treat a missing `struct` as "not known", never as
+`false`.**
+
+### `warmParts(dataset, window?, options?) => Promise<{ parts, warmed }>`
+
+`describeDataset` lists a partitioned dataset's parts without reading any of
+their footers — blindly opening every one of Sentinel-2's twelve years would
+cost more than the thing it is meant to save. Once the WINDOW a query will
+actually use is known (a search panel's date fields, say), `warmParts` opens
+just the footer(s) that window selects, so a later `queryRows()`/`estimate()`/
+`download()` call with that exact window finds them already in
+`options.cache` and pays for row reads only.
+
+```js
+const cache = createPlanCache();
+await warmParts(dataset, { time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } }, { fetch, cache });
+// later, with the SAME cache and the SAME window:
+const result = await queryRows(dataset, area, filter, { fetch, cache });   // pays for rows only
+```
+
+- With no `window` (or one with neither `area` nor `time`), nothing beyond
+  the listing itself is opened — this is the "do not warm every part
+  blindly" guarantee, not an oversight.
+- A dataset of one part needs no warming: its footer is read by the first
+  real query regardless.
+- A part whose footer fails to open here (a timeout, a transient 5xx) is not
+  fatal and is not retried by this function — it simply is not in the cache
+  afterwards, so the query that actually needs it reads the footer itself.
+  Nothing `warmParts` does ever rejects.
+- Without `options.cache`, calling this is wasted work: nothing it opens is
+  kept for anything to reuse.
+- `options.columns` — the columns the query this is warming for will ask for
+  — is what lets it open a part's [published
+  index](#a-published-index-of-a-parquet-footer-cng-pqidx10) instead of its
+  footer when one covers that projection. Omit it and footers are warmed, as
+  they always were.
+
+### A published index of a parquet footer (`cng-pqidx/1.0`)
+
+A wide parquet file's footer is disproportionately large, and nothing a
+client does can overlap reading it: the 2025 Sentinel-2 part is 6.31 GB with
+a **7,915,056-byte footer**, read as three sequential requests. A publisher
+can instead publish a small JSON document beside the file carrying just the
+slice of that footer a range-reading client needs — the column-chunk byte
+ranges and the per-row-group statistics that decide which row groups to read
+at all. The format is `spec-draft/parquet-sidecar.md`; the real index for the
+nine columns an imagery search reads is **403,399 bytes**, one request.
+
+Nothing is guessed and nothing is speculative: a part uses an index only
+where one is declared (see [Partition enumeration](#partition-enumeration)),
+and a dataset that declares none makes exactly the requests it always made.
+
+The invariant, and the thing the tests defend: **with an index, the ROWS
+returned are always identical to the footer path's.** `prune`, `rows`,
+`readBytes`, `rowGroups` and `columns` are identical too only when the
+index carries the same statistics as the footer for the columns the query
+actually uses — a publisher may narrow `--stats` to fewer columns, in which
+case pruning through the index is correspondingly weaker (more row groups
+read, a `no-statistics` warning the footer path would not raise), and
+`readBytes`/`rows` could trip a ceiling the footer path would pass.
+`metadataSource` and the request log are what differ when nothing was
+narrowed.
+
+```js
+const est = await estimate(dataset, area, filter, { fetch, cache });
+est.metadataSource;   // 'index'
+est.warnings;         // 'index-unusable' / 'index-partial' when one was found and NOT used
+```
+
+What it costs you to know:
+
+- **An index is used only when the plan's projection is already known** —
+  that is, when the descriptor declares `table.columns`. Without that, the
+  table itself is inferred from the file's schema, and inferring it from an
+  index's *pruned* schema could change the answer. An index makes a known
+  plan cheaper; it never decides what the plan is.
+- **An index that does not cover every column the plan reads is not used.**
+  The footer is read and `index-partial` names the missing columns. A mixed
+  workload against one part (a 9-column search, then a download of all 57)
+  therefore pays the index once and the footer once.
+- **A missing statistic degrades pruning, never correctness, and never
+  triggers a footer read.** A `where` or time filter on a column the index
+  carries no statistics for keeps every row group it cannot decide and
+  raises the existing `no-statistics`: reading 7.9 MB to prune better is the
+  wrong trade, and the publisher expressed a preference by not carrying it.
+- **An index may be served from another host than the file** — its offsets
+  are absolute — which is what makes it testable before a publisher
+  republishes anything.
+- **`est.readBytes` stays `exact: true` either way.** It is the summed
+  `total_compressed_size` (column-chunk byte ranges), which every index
+  carries regardless of `coverage.statistics` or the `uncompressed` field.
+  What an index built without `uncompressed` (`--no-uncompressed`) degrades
+  is `est.outputBytes`'s MODEL: with no per-row uncompressed-geometry figure
+  to go on, a format's `estimateBytes` falls back to its generic per-row
+  constant — the same fallback used when a dataset's geometry column has no
+  chunks at all — rather than (as a past bug here did) reading the missing
+  figure as zero and modelling an empty geometry.
+- **`est.requests` is unchanged**: one metadata request per part either way.
+  The win is bytes and latency, not request depth.
+- **An index is bound to the file it describes** by the byte length and
+  `Last-Modified` it declares, and every range read checks that binding for
+  free, exactly as a kept footer's is checked. A file rewritten since the
+  index was generated fails the first row read as a retryable
+  `DATASET_UNRESOLVED` with `context.reason: 'index-stale'` and the index's
+  URL — and the index is then distrusted for the rest of the cache's window,
+  so the retry takes the footer path rather than rebuilding the same wrong
+  plan. **An `estimate()` reads no rows, so it never reaches that check**: an
+  index-built estimate is as trustworthy as its index, which is what
+  `metadataSource` is there to tell you.
+- `describeDataset` and `warmParts` take `options.columns` — what the queries
+  they are preparing for will ask for — and open whichever of index or footer
+  those queries will actually use. Warming the other one is worse than not
+  warming: the query pays for its own anyway.
+
 ### `createPlanCache(options?) => PlanCache`
 
 Planning learns which files a dataset is made of and what is in each file's
@@ -600,13 +779,24 @@ row. Pass one cache as `options.cache` to `queryRows()` and `estimate()` and
 both are kept. With none, nothing changes.
 
 ```js
-const cache = createPlanCache({ maxAgeMs: 600_000, loadTimeoutMs: 120_000 });   // the defaults
-cache.stats();        // { partListings, footers, hits, misses }
-cache.evict(url);     // forget one file's footer
+const cache = createPlanCache({ maxAgeMs: 600_000, loadTimeoutMs: 120_000, maxEntries: 64 });   // the defaults
+cache.stats();          // { partListings, footers, hits, misses }
+cache.evict(url);       // forget one file's footer
+cache.evictParts(key);  // forget one part listing (`plan.partsKey`, from partListingKey())
 cache.clear();
 ```
 
 - It holds metadata only — part lists and decoded footers — never rows.
+- **It is bounded** (`maxEntries`, `PLAN_CACHE_MAX_ENTRIES` = 64 each for part
+  listings and footers; `0` for no bound). An age alone frees nothing: an
+  entry nobody asks for again is held until someone does, and one decoded
+  Sentinel-2 footer is ~8 MB. Past the bound the least recently *used* entry
+  goes (a hit counts as a use), expired entries first, and never one whose
+  load is still in flight — that one is shared, and dropping it would send
+  the next caller to the network for something already on its way. 64 is well
+  above the parts of the dataset in front of a user (FIRMS: 27 files;
+  Sentinel-2: 12) plus a few datasets they moved through, so the hit rate is
+  unaffected.
 - Concurrent plans share one load. A failed load is not kept.
 - A cached footer costs **no** request, not even a `HEAD`.
 - A load runs without the caller's abort signal: a search superseded
@@ -630,10 +820,15 @@ cache.clear();
     (`Access-Control-Expose-Headers`: source.coop sends `*`, GitHub Pages
     sends nothing).
   - Where a host shows neither, nothing can tell. So a `queryRows()` that
-    fails while reading also drops the footers it used: the next query
-    re-reads them, instead of every query failing until `maxAgeMs`.
+    fails while reading also drops the footers it used **and the part listing
+    they came from**: a file rewritten under a kept footer is exactly when a
+    dataset's set of parts may have changed too, and re-planning from the
+    same kept list would plan over the old files again.
 - A source that lists its own `parts` is never cached: it costs nothing to
-  enumerate and has nothing to key on.
+  enumerate and has nothing to key on. Neither is one whose identity cannot
+  be stated — `partListingKey()` is `null` for a source with no `url`, no
+  `urls`, no `glob` and no `enumeration`, and an entry no key can tell from
+  another dataset's is worse than no entry.
 
 ### `resolveDataset(descriptor, options?) => Promise<DatasetDescriptor>`
 
@@ -667,6 +862,19 @@ asset, as OpenAerialMap does — resolves to that file,
 0.4.0 such a collection was reported unsupported. A collection with a `data`
 parquet resolves to that, mirror or no mirror, as it always did.
 
+**`options.collectionDocument`**, when given, is used instead of fetching
+`descriptor.source.url` — the seam for a caller that already has the
+collection JSON in memory (it's what `@cngeo/stac`'s `imageryProfile()` reads
+to build a profile, so `ImagerySearch` passes it straight through instead of
+fetching it again). When it is *not* given and `resolveDataset` has to fetch
+one, the fetched document is written back onto `options.collectionDocument`,
+so `planRequest`/`describeDataset` (both of which resolve the dataset and
+then enumerate its parts in the same call) forward that same document to a
+`stac-items` enumeration instead of fetching the collection a second time.
+Before this, a cold search of a hive/`stac-items` collection fetched its
+`collection.json` three times over: once by the page, once here, and once
+more inside `enumeratePartitions`.
+
 ### `descriptorFromCollection(collection, options?)` / `collectionDownloadSupport(collection, options?)`
 
 The same derivation, **synchronous**, on a collection JSON you already have.
@@ -696,7 +904,7 @@ learn the partition values:
 | kind | cost |
 |---|---|
 | `collection-mirror` | **Preferred** — one small STAC-GeoParquet fetch gives every partition's url, bbox, row count and interval. 1 request. |
-| `stac-items` | N requests (concurrency 8, hard cap 200 items), one per `item` link. Hrefs are resolved relative to the collection, and asset hrefs relative to the item. |
+| `stac-items` | N requests (concurrency 8, hard cap 200 items), one per `item` link. Hrefs are resolved relative to the collection, and asset hrefs relative to the item. **One item can be several parts**: every asset that is plainly and only data (`roles` is exactly `['data']`) and plainly parquet is a slice of the same table, each with its own `start_datetime`/`end_datetime` when it declares them. Sentinel-2's current year publishes its archive plus a rolling file per month that way, and they hold different scenes. An asset with a further role (`['data', 'aggregate']`) is a different product, not a slice; where nothing qualifies, the first data asset is used, as before. |
 | `values` | One JSON array of partition-value tuples. 1 request. |
 | `declared` | `PartitionKey.values` inline; the glob is filled by cross product. 0 requests. |
 | `bucket-listing` | `?list-type=2&prefix=` against an S3-compatible endpoint. Opt-in; many hosts refuse. |
@@ -704,6 +912,24 @@ learn the partition values:
 `enumeratePartitions(source, options?)` and
 `partitionPruneCascade(parts, areaBBoxes, time, explicitPartitions)` are
 exported for direct use.
+
+Each enumerated part may also carry `indexUrl`: the [published index of its
+footer](#a-published-index-of-a-parquet-footer-cng-pqidx10). How a part gets
+one, in precedence order — nothing here is ever a speculative request, and
+nothing is guessed unless a descriptor opts in:
+
+| where | notes |
+|---|---|
+| `parts[].indexUrl` | Explicit, and `null` means "there is none, do not look". Enumeration writes it from a STAC item's index asset; you can also write it by hand on a `parquet-set` part. |
+| a STAC item asset | `roles` containing `index` (`metadata` beside it keeps other STAC clients off it), bound to its data asset by **`cng:indexes: '<data asset key>'`**, optionally declaring `cng:index_spec: 'cng-pqidx/1.0'`. **Zero extra requests**: the item document is fetched to find the data asset anyway. The binding is required, not inferred from the key — the live 2026 Sentinel-2 item has five assets with `roles: ['data']` and an index beside only one of them. A `collection-mirror` row's `assets` (struct or JSON string) is read the same way. |
+| `source.indexes` | `{ '<part url>': '<index url>' }`. The escape hatch for a partitioned source, whose parts you never write yourself, and the way to use the feature against a catalog that declares no indexes yet. |
+| `source.indexUrl` | The sibling form, for `kind: 'parquet'` only. Ambiguous for a part set, so ignored there rather than quietly applied to the first part. |
+| `source.indexNaming` | An opt-in template filled from the part's URL: `{stem}` (the URL minus its extension), `{name}` (the basename minus its extension), `{parent}` (the last directory segment). **The one mechanism that can 404** — a miss reads the footer and raises `index-unusable` — which is why it is never a default. |
+
+A collection-level `cng:index_spec` is deliberately **not** read as
+discovery: a collection cannot say that every part has an index. These
+fields live on the source YOU hand in, and `resolveDataset` carries them
+onto the source it derives from a `portolan-collection`.
 
 ### Formats
 
@@ -1029,6 +1255,7 @@ passed through unchecked.
 `boundedExact`, `boundedRange`, `addBounded`, `sumBounded`, `scaleBounded`,
 `capBounded`, `isEstimateWide`, `enumeratePartitions`,
 `partitionPruneCascade`, `pruneRowGroupsByBBox`, `pruneRowGroupsByTime`,
+`partListingKey`, `PLAN_CACHE_MAX_ENTRIES`,
 `CDN`, `loadHyparquet`, `loadHyparquetWriter`, `setHyparquetModules`,
 `clearHyparquetModules`, `CngError`, `CancelledError`,
 `CeilingExceededError`, `isCngError`, `VERSION`.
@@ -1047,7 +1274,7 @@ be reworded.**
 
 | code | retryable | what the UI should say / do |
 |---|---|---|
-| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. |
+| `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. Two sub-cases carry a `context.reason` and are **not** retryable in the usual sense: `'file-changed'` (retryable, but only after a re-plan — see `createPlanCache`) and `'schema'` (`retryable: false`, `context.column`) for a read of a column the file does not have, which no second attempt can fix and which the engine therefore does not retry. |
 | `DATASET_UNSUPPORTED` | no | Design call #8's graceful refusal. "Downloads aren't supported for raster/zarr data." Names what was found. |
 | `DATASET_NO_GEOMETRY_COLUMN` | no | "This table has no geometry column." |
 | `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. |
@@ -1110,6 +1337,11 @@ restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.33.0`,
 Inside a bundler this is not optional hygiene: `import(CDN.hyparquet)` is a
 runtime-computed specifier no bundler can rewrite, so without injection a
 bundled app that already has hyparquet runs a second copy off the network.
+
+On the CDN path, a **failed** load is not remembered: it rejects with a
+retryable `CngError` (`NETWORK`, the import failure as `cause`) and the next
+`estimate()`/`download()` tries again. It used to keep the rejection, so one
+CDN hiccup made every later call fail until the page was reloaded.
 
 ---
 

@@ -367,9 +367,9 @@ truth; the map is made to agree with it.
 | member | notes |
 |---|---|
 | `add(spec, { visible?, opacity?, index? })` | `Promise<LayerEntry>`. Rejects `LAYER_INVALID` (bad spec; an id already in the stack, or one that becomes the same map id, e.g. `"a b"` and `"a/b"`) or `LAYER_UNSUPPORTED` (a `table`, an `unsupported` layer, a kind with no renderer, a PMTiles archive of raster tiles). A load failure rejects with `LAYER_LOAD_FAILED`, and the layer **stays in the list** with `status: 'error'`. Called before the map's style has loaded, it waits for it. |
-| `remove(id)` | Safe while the layer is still loading. |
+| `remove(id)` | Safe while the layer is still loading: the `add()` promise then resolves as removed (it does not reject), a renderer with a request in flight is told to `cancel()` it, and an add parked on the map's style is released rather than left pending. |
 | `setVisible(id, bool)` / `setOpacity(id, 0..1)` | Opacity is clamped, and always scaled from what the layer's style defined. |
-| `move(id, toIndex)` | Index in the bottom-first list. |
+| `move(id, toIndex)` | Index in the bottom-first list, clamped. A non-finite index (`undefined`, `'top'`, `NaN`) is ignored: no reorder, no event. |
 | `list()` / `get(id)` | Copies: `{ id, title, kind, visible, opacity, status, error?, note?, bbox?, attribution, spec }`. |
 | `on('change' \| 'error', fn)` | Returns an unsubscribe. `change`: `{ type, id }`, type one of `add ready remove move visible opacity note error`. `error`: `{ id, error }`. |
 | `attribution({ deckOnly? })` | What must be credited for the layers currently shown: each credit with its layer's `id` and `title`. |
@@ -400,17 +400,40 @@ layers have no source, so their credits appear in a second small box in the
 same corner. The text is escaped and a credit links only to an `http(s)` URL
 (`attributionHtml()` is exported for a host that wants to render credits itself).
 
-Not yet handled: a 16-bit image shows nothing in a browser without
-`EXT_texture_norm16` and nothing reports it (`deckSupport()` tells you
-whether the browser has it). Stretches and band composites are imagery work
+A published style may credit its own source instead, and MapLibre's
+convention is that such a string is HTML (`<a href="…">© OpenStreetMap</a>`).
+That one is **sanitised**, not escaped whole and not passed through: its text
+survives (escaped, with `&copy;`-style entities intact) and so do `<a>`
+elements whose `href` is `http(s)`, re-emitted with `target="_blank"
+rel="noopener noreferrer"`; every other tag and attribute is dropped, with
+the contents of `<script>`/`<style>`. If nothing of it survives, the layer's
+own credit is used after all. `sanitizeAttributionHtml()` is exported.
+
+A browser with no WebGL2 at all cannot draw anything deck.gl draws, so a
+`cog` or timeline layer there is refused with `LAYER_UNSUPPORTED` rather
+than reported `ready` over an empty map. Not yet handled: a 16-bit image
+shows nothing in a browser without `EXT_texture_norm16` and nothing reports
+it (`deckSupport()` tells you whether the browser has either). Stretches and band composites are imagery work
 for a later phase.
 
-**What draws what.** `pmtiles-vector` and `geojson` are MapLibre style layers.
+**What draws what.** `pmtiles-vector` and `geojson` are MapLibre style
+layers. A `geojson` layer given a `source.url` is **fetched by the renderer**
+and the parsed document becomes the source's `data`: handed to MapLibre as a
+URL, a 404 or an HTML error page is reported only as a map `error` event, and
+the layer sat in the list as `ready` with nothing drawn. A bad response or a
+body that is not a GeoJSON document is `LAYER_LOAD_FAILED`.
 `cog` is drawn by Development Seed's deck.gl-raster in one shared, interleaved
 deck.gl overlay, so a raster can sit *between* two vector layers. deck.gl
 arrives as one prebuilt module the first time a raster is added (446 KB gzip;
 see [`vendor/README.md`](vendor/README.md)); a page with only vector layers
-never loads it. `registerLayerRenderer(kind, factory)` adds or replaces a renderer.
+never loads it. `registerLayerRenderer(kind, factory)` adds or replaces a
+renderer. A renderer is `{ add, remove, setVisible, setOpacity }` plus,
+optionally, `styleLayerIds()`, `deckLayers(state, beforeId)`, `handle()` and
+`cancel()` — the last called in place of `remove()` when the layer is removed
+while its `add()` is still in flight, to abort a request nobody wants any
+more. Declare `styleLayerIds()` for anything that owns MapLibre ids: it is
+also how the manager decides which ids a replacement layer of the same id has
+taken over, when an abandoned `add()` lands after a remove-then-re-add.
 
 After `map.setStyle()`, which drops every added layer, the stack is put back
 in the same order and state.
@@ -449,10 +472,41 @@ the same `--cng-*` tokens as the geocoder, with dark mode; it is
 keyboard-operable (Alt+↑/↓ on a row's checkbox reorders it; the menu takes
 arrow keys, Enter and Escape); and it has an **Add** button.
 
+A keyboard move rebuilds the panel's rows, so focus is put back on the row it
+was on. That request is dropped the moment it is honoured, or the moment the
+person clicks or focuses something else — a click into another control's text
+box keeps the caret it was given.
+
 `addProviders` are what the Add button offers.
 `urlAddProvider({ layersFromCollection })` accepts a `collection.json`,
 `.pmtiles`, `.tif` or `.geojson` URL. Reading a STAC collection is passed in
 because this package does not import `@cngeo/stac`.
+
+#### Theming the panels
+
+Every panel here declares the whole `--cng-*` set on **its own root
+element**, so a token has to be overridden *there* — not on an ancestor. A
+custom property declared on an element always wins over one it would
+inherit, so a `:root { --cng-focus: … }` never reaches a panel:
+
+```css
+/* Each panel's own class. The defaults are declared inside `:where(...)`,
+   which has zero specificity, so these win whatever order the stylesheets
+   load in. */
+.layer-control-panel, .layer-control-context-menu,
+.cng-imagery-search, .cng-catalog-search, .cng-timeline {
+  --cng-focus: #c92a2a;
+  --cng-on-focus: #fff;
+}
+```
+
+`TOKENS_LIGHT` / `TOKENS_DARK` (`layer-control-theme.js`) are the defaults,
+and each panel follows `prefers-color-scheme`. `TimelineControl`'s
+`theme: 'light' | 'dark'` overrides that for its own panel, because its track
+is a canvas and cannot follow a media query — and it is a real two-class
+rule (`.cng-timeline.is-dark`), so it also beats the one-class host rule
+above. To re-colour a timeline that asks for a theme, say so as precisely:
+`.cng-timeline.is-dark { --cng-bg: … }`.
 
 ### `new ImagerySearchControl({ search, manager, area?, time?, limit?, collapsed? })`
 
@@ -494,14 +548,27 @@ that one. The host owns it: call `search.close()` when you are done with it.
   The status line says what is shown out of what matched, and unfolds into
   how the search ran: the files and row groups read out of how many, and
   each pruning stage.
-- **Add to map** hands the scene to the `LayerManager` as a `cog` layer in
-  the collection's group. A scene that cannot be added says why on its card.
+- **Add to map** hands the scene to the `LayerManager` as a `cog` layer. A
+  scene that cannot be added says why on its card
+  — or, when the list has moved on and it is no longer a card, in the
+  panel's status line, named. Removing a still-loading layer from the layer
+  panel is not a failure, and leaves the card addable again rather than
+  "Added" over an empty map.
 - **Footprints** are one GeoJSON source and two style layers
   (`cng-layer-imagery-footprints--fill` / `--line`), kept just above the
   layer stack and below the labels — so they stay visible over an image you
   add. Hovering a card highlights its footprint, and the reverse. Only the
   hovered footprint is filled: scenes overlap, and a faint fill on each
-  stacks into solid colour.
+  stacks into solid colour. The ids above are the **first** panel's: a second
+  `ImagerySearchControl` on one map derives its own
+  (`cng-layer-imagery-footprints-2`…) so the two do not share one source,
+  one pair of layers and one `setTopLayers` owner.
+- **The cards keep their elements.** A batch arriving, or another search,
+  reconciles the list by scene id rather than replacing it, so focus stays
+  on the button a keyboard user is on. Each "Add to map" is named after its
+  scene (`aria-label`), and while a scene is being added or is added its
+  button is `aria-disabled` — still focusable, so clicking it does not throw
+  focus to `<body>` — and the model refuses a second add anyway.
 
 `control.search()` runs a search programmatically; `control.model` is the
 state. The control survives `map.setStyle()` (its footprints are put back)
@@ -531,7 +598,9 @@ matters. deck.gl puts an image's layer group *directly* under whatever it is
 slotted beneath and moves it back there on every update, so a layer you
 merely insert under the labels ends up beneath the next image added. Declared,
 the stack is slotted under your layers instead. Declare again after
-`map.setStyle()`; `setTopLayers([])` lets go.
+`map.setStyle()`; `setTopLayers([])` lets go — and an owner that lets go
+keeps its place in the order, so declaring again does not put it above
+someone who declared later.
 
 ### `new CatalogSearchControl({ index, manager, limit?, collapsed?, useView?, title? })`
 
@@ -565,7 +634,16 @@ its `load()`, `search()` and `resolve()`.
   be drawn. A collection that is a table, an imagery archive, or something
   nothing here draws **says so on its card** instead of adding nothing in
   silence; one that is partly drawable adds what it can and names the rest.
-- A result whose layers are removed from the map can be added again.
+  When the result is no longer a card — another keystroke, or a `moveend`
+  re-ran the search while the collection JSON was being fetched — that
+  message is said in the panel's status line instead, with the collection's
+  title, rather than dropped.
+- A result whose layers are removed from the map can be added again — a
+  layer removed from the layer panel *while it is still loading* included.
+- **The cards keep their elements** across searches (reconciled by result
+  key), each "Add to map" is named after its collection (`aria-label`), and
+  a button for something being added or added is `aria-disabled` rather than
+  `disabled`, so clicking it does not throw focus to `<body>`.
 - **Collection ids repeat across catalogs** (the registry has 23 shared by
   drawable collections: two `place`, two `land_use`…), and a layer is named
   after its collection. So a layer already on the map counts as "this one"
@@ -585,7 +663,10 @@ checked in a browser by `examples/catalog-search/verify.mjs` rather than in
 
 **Two search panels on one map** each keep layers of their own above the
 stack (footprints, an extent). `LayerManager.setTopLayers(ids, owner)` is per
-owner for that reason: one declaring does not undo the other.
+owner for that reason: one declaring does not undo the other. Two panels of
+the *same kind* do not collide either: the first keeps the documented ids
+(`cng-layer-catalog-extent`…) and each later one derives its own with a
+numeric suffix, which is also what it owns its top layers under.
 
 ### A timeline layer, and `new TimelineControl({ manager, layer, metricLabel?, autoplay?, speed?, loop?, theme? })`
 
@@ -680,13 +761,38 @@ again and it changes back. What is not loaded is hatched, not drawn as zero,
 and the status line says how much of the selection that is.
 
 - `layer` is the id of a timeline layer already in the manager, or a spec to
-  add. Removing the control leaves the layer.
+  add. **Removing the control leaves the layer** — including a layer the
+  control added itself from a spec: it stays in the manager, as a row in the
+  layer panel, and is the host's to `manager.remove(id)`. `onRemove` undoes
+  only what the control put on the page.
+- **When its layer goes** (removed from the layer panel, say) the transport
+  comes to rest: the button reads "Play" with `aria-pressed="false"`, and it,
+  the step buttons, the spans, the zoom buttons and the date inputs are
+  disabled — none of them has anything to drive — while the status line says
+  the layer is not on the map. Putting the layer back re-enables them.
 - Playback holds while the next chunk is loading. With
   `prefers-reduced-motion` nothing plays by itself and nothing runs faster
   than a step a second.
 - `control.ready`, `control.session`, `control.play()`, `control.pause()`.
 - It survives `map.setStyle()` and being removed and added again. Its DOM is
   checked in a browser by `examples/timeline-firms/verify.mjs`.
+
+**Without the panel.** `createTimelineModel({ session, metricLabel? })` is the
+same state with no DOM: `{ state, on('change', fn), destroy() }`, where
+`state` is `{ status, presets, inputs, unit }` and only fires `'change'` when
+one of those is actually different (deep-compared, not every session event).
+`session` is a timeline layer's `manager.handle(id)`, or anything with its
+`timeline`, `state` and `on('change', fn)`. The pieces it is built from are
+exported too, each pure and independently usable against a session's `state`
+and `@cngeo/timeline`'s own exports (passed as `timeline` below):
+
+| | |
+|---|---|
+| `timelineStatusOf(state, { timeline, metricLabel?, tiles? })` | `{ tone: 'info'\|'error', line }` — the status line, from the *selection*, not the view, so panning says nothing new. `tiles` (`{ selected, loaded }`) adds a tile count while loading. |
+| `presetsFor(axis, timeline)` | The preset spans shorter than the axis (`'7d'`, `'30d'`… on a daily axis; `'1y'`, `'5y'`… on a monthly one), plus always `{ id: 'all', label: 'All', buckets: null }`. `[]` with no axis. |
+| `inputsFor(state, timeline)` | What the two date inputs hold: `{ type: 'date'\|'month', from, to, min, max }`, ISO strings bounded by the axis. `null` with no axis or selection. |
+| `selectionTotal(state, timeline)` | What the bars inside the selection add up to, from `state.histogram`. `0` with no axis or selection. |
+| `notLoadedBuckets(state, timeline)` | How many buckets of the selection fall inside `state.gaps` — what the "N days not loaded" part of the status line counts. |
 
 **Another chunk format.** `pmtiles` is built in. `registerChunkFormat(name,
 factory)` adds one for `chunk.format: name`: a `ChunkFormat` from
@@ -697,7 +803,12 @@ layers). `pmtilesChunkFormat()` is exported as the example.
 
 Three third-party modules load lazily, each from an exact pinned URL, each
 with an injection seam for a bundled host: `setDeckModules()`,
-`setPmtilesModules()`, `setLayerControlModules()`. `@cngeo/timeline` loads
+`setPmtilesModules()`, `setLayerControlModules()`. A failed load rejects with
+a coded error — `DECK_LOAD_FAILED` for the deck.gl bundle, `NETWORK` for the
+other two — and is not remembered, so the next call tries again.
+`setDeckModules()` is refused (`DECK_MODULES_INVALID`) once a load has begun
+*or* once another set has been injected, because some caller may be holding
+it; the same object again is a no-op, and `clearDeckModules()` resets. `@cngeo/timeline` loads
 the same way, the first time a timeline layer is added, by the bare
 specifier the page's import map resolves: `setTimelineModules()`.
 

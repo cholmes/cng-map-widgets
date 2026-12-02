@@ -11,7 +11,11 @@
 // listing and footer requests, and that "Add to map" ends in pixels.
 // Requires network access and serve.py on the given port.
 //
-// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam]
+// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam|pqidx]
+//
+// `pqidx` is a mode of its own, not a collection: the same page and the same
+// default query, planned from a published index of the 2025 part's footer
+// served from this repo rather than from the footer itself. See `runPqidx`.
 //
 // Checks look at the page and the map, not at what the library believes:
 // MapLibre's own source data and layer order, pixels, the DOM, and the
@@ -301,6 +305,57 @@ async function runCase(key, expect, page) {
       `oldest first: ${oldest?.scenes.length} scenes, ${oldest?.status}${oldest?.error ? ` (${oldest.error})` : ''}, in date order: ${oldestOk}; ${cloud === null ? 'no cloud cover to order by' : `least cloudy first: ${cloud.scenes.slice(0, 4).map((s) => s.cloud?.toFixed(1)).join(', ')}… (${cloud.status}${cloud.error ? `: ${cloud.error}` : ''})`}; ${asked} requests made`);
   }
 
+  // --- 6c. Cards are kept, not rebuilt, as batches arrive (review, C6) ---------------------
+  // Every arriving batch used to replace the whole list. A keyboard user on
+  // the third card's button was thrown to <body>, and a card that is a new
+  // element never gets `mouseenter` under a motionless pointer, so the
+  // highlighted footprint went stale. A card whose scene is still a result
+  // must be the SAME element at the end of the search as when it appeared.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const list = document.querySelector('.cng-is-results');
+      const run = D.control.search();
+      const until = Date.now() + 120_000;
+      while (list.children.length === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      // Mark the elements of the first batch, as elements.
+      const early = [...list.children].map((card) => {
+        card.dataset.probe = '1';
+        return card.dataset.sceneId;
+      });
+      await run;
+      const cards = [...list.children];
+      return { early, ids: cards.map((c) => c.dataset.sceneId), marked: cards.filter((c) => c.dataset.probe === '1').map((c) => c.dataset.sceneId) };
+    });
+    const survivors = out.early.filter((id) => out.ids.includes(id));
+    check(key, 'a card whose scene is still a result survives the batches that follow', survivors.length > 0 && survivors.every((id) => out.marked.includes(id)),
+      `${out.early.length} cards in the first batch, ${out.ids.length} at the end; ${survivors.length} of those first scenes are still results and ${survivors.filter((id) => out.marked.includes(id)).length} of them are still the same element`);
+  }
+
+  // --- 6d. A settled profile does not rebuild the form under the typist (review, C5) --------
+  // `warm()` replaces `state.profile` with a settled object whose filters are
+  // the same ones already on screen. The panel rebuilt the whole filter grid
+  // and Order menu for it: values survived, focus and the caret did not.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const field = document.querySelector('.cng-is-filters input[type="number"]') ?? document.querySelector('.cng-is-form select');
+      if (!field) return null;
+      const which = field.dataset.cngField;
+      field.focus();
+      // Exactly what warm() does: the same filters, as a new object.
+      const profile = D.model.state.profile;
+      D.model.state.profile = { ...profile, filters: (profile.filters ?? []).map((f) => ({ ...f })) };
+      D.model.hover('\u0000none'); // a change, to make the panel render
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      const active = document.activeElement;
+      return { which, same: active === field, stillThere: document.body.contains(field), field: active?.dataset?.cngField ?? null, tag: active?.tagName ?? null };
+    });
+    check(key, 'a settled profile with the same filters leaves the form, and the focus in it, alone', out === null || (out.same && out.stillThere && out.field === out.which),
+      out === null ? 'this collection offers no filters and no order to type in' : `focus was in "${out.which}" and is in "${out.field}" (${out.tag}); the same element: ${out.same}`);
+  }
+
   // --- 7. "Add to map" ends in a ready layer and in pixels --------------------------------
   {
     const firstScene = await page.evaluate(() => {
@@ -325,6 +380,34 @@ async function runCase(key, expect, page) {
     const ok = added.list.length === 1 && layer.kind === 'cog' && layer.status === 'ready' && layer.group === info.id && added.added.includes(firstScene.id) && added.button === 'Added';
     check(key, '"Add to map" adds the scene as a ready cog layer in the collection\'s group', ok,
       layer ? `${layer.id}: ${layer.kind}, ${layer.status}, group ${layer.group}; button reads "${added.button}"${layer.error ? `; error: ${layer.error}` : ''}${layer.note ? `; note: ${layer.note}` : ''}` : `nothing was added; ${added.addError}`);
+
+    // Review C8/C9: every button is named after its own scene, and the one
+    // just clicked keeps focus -- `disabled` on the button under the
+    // person's hand threw focus to <body> -- while still refusing a second add.
+    {
+      const layersBefore = await page.evaluate(() => window.DEMO.manager.list().length);
+      const buttons = await page.evaluate(() => {
+        const first = document.querySelector('.cng-is-card [data-role="add"]');
+        return {
+          focused: document.activeElement === first,
+          label: first?.getAttribute('aria-label') ?? null,
+          title: document.querySelector('.cng-is-card .cng-is-title')?.textContent ?? '',
+          aria: first?.getAttribute('aria-disabled') ?? null,
+          disabled: first?.disabled ?? null,
+          names: [...document.querySelectorAll('.cng-is-card [data-role="add"]')].map((b) => b.getAttribute('aria-label')),
+        };
+      });
+      // A second click on the same (aria-disabled) button must do nothing.
+      // Dispatched, because Playwright's own `click()` refuses an
+      // aria-disabled button -- browser behaviour we are not relying on.
+      await page.evaluate(() => document.querySelector('.cng-is-card [data-role="add"]').click());
+      await page.waitForTimeout(400);
+      const layersAfter = await page.evaluate(() => window.DEMO.manager.list().length);
+      const distinct = new Set(buttons.names).size === buttons.names.length;
+      check(key, 'each "Add to map" button is named after its scene, keeps focus when clicked, and refuses a second add',
+        buttons.focused && buttons.aria === 'true' && buttons.disabled === false && buttons.label === `Added ${buttons.title}` && distinct && layersAfter === layersBefore,
+        `${buttons.names.length} buttons, ${new Set(buttons.names).size} distinct names, e.g. "${buttons.names[1] ?? buttons.names[0]}"; the clicked one reads "${buttons.label}" (aria-disabled=${buttons.aria}, disabled=${buttons.disabled}), still focused: ${buttons.focused}; layers ${layersBefore} -> ${layersAfter}`);
+    }
 
     // Pixels: the part of the scene that is in view, with the layer shown and
     // hidden. Polled, because tiles arrive after the layer is "ready".
@@ -420,8 +503,9 @@ async function runCase(key, expect, page) {
       observer.observe(live, { childList: true, characterData: true, subtree: true });
       const cards = [...document.querySelectorAll('.cng-is-card')];
       for (const card of cards.slice(0, 3)) {
-        card.dispatchEvent(new MouseEvent('mouseenter'));
-        card.dispatchEvent(new MouseEvent('mouseleave'));
+        // Hover is delegated to the list now, so these have to bubble.
+        card.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        card.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
       }
       await new Promise((r) => setTimeout(r, 50));
       observer.disconnect();
@@ -429,6 +513,32 @@ async function runCase(key, expect, page) {
     });
     check(key, 'hovering does not close the plan narration or re-announce the status', out.open && !out.hidden && out.stages > 0 && out.mutations === 0 && out.live === 'polite',
       `narration open after three hovers: ${out.open} (${out.stages} stages); ${out.mutations} changes to the live region ("${out.text}")`);
+  }
+
+  // --- 9b2. An add error for a scene that is off screen (review, C2) --------------------------
+  // `addError` is one slot keyed by scene id, painted by a loop over the
+  // cards on screen. When the list has moved on -- another keystroke, or a
+  // `moveend` re-ran the search while the scene's assets were being read --
+  // there is no card to paint it on, and the message was simply dropped.
+  {
+    const out = await page.evaluate(async () => {
+      const D = window.DEMO;
+      const line = document.querySelector('.cng-is-status-line');
+      const before = line.textContent;
+      D.model.state.addError = { id: 'a-scene-that-is-not-a-result', title: 'Scene of Somewhere', error: new Error('its files could not be worked out') };
+      D.model.hover('\u0000none'); // a change, to make the panel render
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      const said = { text: line.textContent, error: document.querySelector('.cng-is-status').classList.contains('is-error'), cards: [...document.querySelectorAll('.cng-is-card-error')].map((n) => n.textContent).filter(Boolean) };
+      D.model.state.addError = undefined;
+      D.model.hover('\u0000none');
+      D.model.hover(null);
+      await new Promise((r) => setTimeout(r, 0));
+      return { before, said, after: line.textContent };
+    });
+    check(key, 'an add error for a scene that is off screen is said in the status line, named',
+      out.said.text.includes('Scene of Somewhere') && out.said.text.includes('could not be worked out') && out.said.error && out.said.cards.length === 0 && out.after === out.before,
+      `the status line said "${out.said.text}" (error tone: ${out.said.error}); ${out.said.cards.length} card errors; back to "${out.after}" afterwards`);
   }
 
   // --- 9c. `map.setStyle()` (Phase 2 review, I3) -------------------------------------------------
@@ -505,6 +615,165 @@ async function runCase(key, expect, page) {
     const excused = errors.length - own.length;
     check(key, 'no console errors', own.length === 0,
       `${own.length ? own.join(' | ').slice(0, 600) : 'none of the page\'s own'}${excused ? `; ${excused} from the data host or network (5xx or a dropped request), each retried${dropped.length ? `: ${dropped.join(' | ').slice(0, 200)}` : ''}` : ''}`);
+  }
+}
+
+/**
+ * `pqidx`: the same page, the same default query, planned from a PUBLISHED
+ * INDEX of the 2025 part's footer instead of the footer itself
+ * (spec-draft/parquet-sidecar.md §12's "validating the client end to end").
+ *
+ * Nothing on the data host changes: an index's offsets are absolute, so it
+ * may be served from anywhere, and here it is served from this repo's own
+ * `serve.py` while the 6.31 GB parquet is read live from source.coop. That is
+ * the whole point of the mode -- the feature can be proved before any
+ * publisher republishes.
+ *
+ * The index itself is generated, never committed (400 KB), by:
+ *
+ *   node tools/make-parquet-index.mjs \
+ *     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+ *     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+ *     --stats datetime,eo:cloud_cover \
+ *     --out examples/imagery-search/.pqidx/'year=2025.items.pqidx.json'
+ *
+ * `.pqidx/` is gitignored. Set PQIDX_DIR to serve one from elsewhere.
+ */
+async function runPqidx(page) {
+  const key = 'pqidx';
+  const { existsSync, readdirSync, statSync } = await import('node:fs');
+  const dir = process.env.PQIDX_DIR ?? new URL('./.pqidx/', import.meta.url).pathname;
+  const file = 'year=2025.items.pqidx.json';
+  if (!existsSync(`${dir}${file}`)) {
+    check(key, 'the generated index is there to serve', false,
+      `${dir}${file} is missing -- generate it with tools/make-parquet-index.mjs (see this file's comment)${existsSync(dir) ? `; the directory holds ${readdirSync(dir).join(', ') || '(nothing)'}` : ''}`);
+    return;
+  }
+  const indexBytes = statSync(`${dir}${file}`).size;
+  // The template is filled from each part's URL: `{parent}` is its last
+  // directory segment (`year=2025`), `{name}` the file's basename. Only the
+  // part a June 2025 window selects is ever asked for; every other part's
+  // index would 404 and fall back to the footer, which is why `indexNaming`
+  // is opt-in.
+  const template = `http://localhost:${port}/examples/imagery-search/.pqidx/{parent}.{name}.pqidx.json`;
+
+  /** Load the page once and run the default search, logging every request. */
+  const run = async (usePqidx) => {
+    const requests = [];
+    const errors = [];
+    const t0 = Date.now();
+    // The index's own path, NOT the page URL -- which carries the template in
+    // its query string and so matches a naive `includes('.pqidx.json')`.
+    const isIndex = (url) => /\.pqidx\.json$/.test(url.split('?')[0]);
+    const onResponse = (res) => {
+      const url = res.request().url();
+      if (url.startsWith(`http://localhost:${port}/`) && !isIndex(url)) return;
+      const range = /bytes (\d+)-(\d+)\/(\d+)/.exec(res.headers()['content-range'] ?? '');
+      const bytes = Number(res.headers()['content-length'] ?? 0);
+      requests.push({
+        url,
+        at: Date.now() - t0,
+        bytes: Number.isFinite(bytes) ? bytes : 0,
+        // A footer read is the one that runs to the END of the file.
+        footer: Boolean(range) && Number(range[2]) === Number(range[3]) - 1,
+        index: isIndex(url),
+        parquet: /\.parquet(\?|$)/.test(url),
+      });
+    };
+    const onError = (m) => { if (m.type() === 'error') errors.push(m.text()); };
+    page.on('response', onResponse);
+    page.on('console', onError);
+    try {
+      const started = Date.now();
+      const url = `${base}?collection=s2&verify=1${usePqidx ? `&pqidx=${encodeURIComponent(template)}` : ''}`;
+      await page.goto(url, { waitUntil: 'load' });
+      await page.waitForFunction(() => /^(ready|error):/.test(document.getElementById('status')?.textContent ?? ''), undefined, { timeout: 120_000 });
+      const warmed = Date.now() - started;
+      const out = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const t0 = performance.now();
+        let firstSceneAt = null;
+        const off = D.model.on('change', (s) => { if (firstSceneAt === null && s.scenes.length > 0) firstSceneAt = performance.now() - t0; });
+        await D.control.search();
+        off();
+        const s = D.model.state;
+        return {
+          elapsed: performance.now() - t0,
+          firstSceneAt,
+          status: s.status,
+          error: s.error?.message ?? null,
+          scenes: s.scenes.map((x) => x.id),
+          plan: s.plan ? { prune: s.plan.prune, files: s.plan.files, rowGroups: s.plan.rowGroups, requests: s.plan.requests, metadataSource: s.plan.metadataSource, warnings: s.plan.warnings.map((w) => w.code) } : null,
+        };
+      });
+      return { ...out, warmed, requests, errors };
+    } finally {
+      page.off('response', onResponse);
+      page.off('console', onError);
+    }
+  };
+
+  const viaIndex = await run(true);
+  const viaFooter = await run(false);
+  if (!viaIndex.plan || !viaFooter.plan) {
+    check(key, 'both runs searched', false, `index run: ${viaIndex.status} ${viaIndex.error ?? ''}; footer run: ${viaFooter.status} ${viaFooter.error ?? ''}`);
+    return;
+  }
+
+  const of = (run, pred) => run.requests.filter(pred);
+  const bytes = (rows) => rows.reduce((n, r) => n + r.bytes, 0);
+  const items2025 = (r) => r.parquet && r.url.includes('year=2025/items.parquet');
+
+  // 1. The footer of the 6.31 GB file was never touched.
+  const footerReads = of(viaIndex, (r) => items2025(r) && r.footer);
+  const indexReads = of(viaIndex, (r) => r.index);
+  check(key, 'the index replaced the footer: no footer-range request to items.parquet', footerReads.length === 0 && indexReads.length === 1,
+    `${footerReads.length} footer reads of items.parquet (the footer path made ${of(viaFooter, (r) => items2025(r) && r.footer).length}); ${indexReads.length} index fetch of ${(indexBytes / 1e3).toFixed(0)} KB, at ${indexReads.map((r) => `${r.at}ms`).join(', ')} -- the warm's, which the search then found in the plan cache`);
+
+  // 2. metadataSource says so, and nothing was warned about.
+  check(key, "the plan says metadataSource: 'index'", viaIndex.plan.metadataSource === 'index' && viaFooter.plan.metadataSource === 'footer',
+    `index run: ${viaIndex.plan.metadataSource}, warnings ${JSON.stringify(viaIndex.plan.warnings)}; footer run: ${viaFooter.plan.metadataSource}`);
+
+  // 3. The pruning narration is identical, stage for stage, basis included.
+  const same = JSON.stringify(viaIndex.plan.prune) === JSON.stringify(viaFooter.plan.prune);
+  const rg = viaIndex.plan.prune.find((s) => s.stage === 'row-group-bbox');
+  check(key, 'est.prune is identical to the footer path, down to the basis', same && rg?.before > 100 && rg.after < rg.before / 5,
+    `row-group-bbox ${rg?.before} -> ${rg?.after} by '${rg?.basis}'; every stage equal: ${same}${same ? '' : `\n  index:  ${JSON.stringify(viaIndex.plan.prune)}\n  footer: ${JSON.stringify(viaFooter.plan.prune)}`}`);
+
+  // 4. The answer itself.
+  check(key, 'the scene list is identical to the footer path\'s', viaIndex.scenes.length > 0 && viaIndex.scenes.join('|') === viaFooter.scenes.join('|'),
+    `${viaIndex.scenes.length} scenes either way; files ${JSON.stringify(viaIndex.plan.files)} vs ${JSON.stringify(viaFooter.plan.files)}; rowGroups ${JSON.stringify(viaIndex.plan.rowGroups)} vs ${JSON.stringify(viaFooter.plan.rowGroups)}`);
+
+  // 5. And what it cost, both ways. Reported, not asserted: every request to
+  //    this host varies by seconds run to run, so a threshold here would be
+  //    a coin toss (AGENTS.md recipe 7 says the same of the cold footer).
+  // The split between "metadata" and "rows" cannot be read off the request
+  // log alone: hyparquet's footer read is a 64 KiB tail to the end of the
+  // file AND a second range for the rest of the footer, and that second one
+  // looks exactly like a row read. So the parquet total is reported whole,
+  // and the difference between the two runs IS the footer.
+  const summary = (run, label) => {
+    // STAC documents and the index -- not the basemap's tiles and styles.
+    const docs = run.requests.filter((r) => r.index || /\.json$/.test(r.url.split('?')[0]));
+    const parquet = run.requests.filter((r) => r.parquet);
+    return `${label}: page+warm ${ms(run.warmed)}, first scene ${run.firstSceneAt === null ? 'n/a' : ms(run.firstSceneAt)}, search ${ms(run.elapsed)}; documents ${docs.length} / ${(bytes(docs) / 1e3).toFixed(0)} KB; parquet ${parquet.length} requests / ${(bytes(parquet) / 1e6).toFixed(2)} MB`;
+  };
+  console.log(`      ${summary(viaIndex, 'index ')}`);
+  console.log(`      ${summary(viaFooter, 'footer')}`);
+  timings[key] = { first: viaIndex.elapsed, firstRequests: null, repeat: viaFooter.elapsed, repeatRequests: null };
+
+  const own = [...viaIndex.errors, ...viaFooter.errors].filter((e) => !/Failed to load resource: (net::ERR_|the server responded with a status of 5\d\d)/.test(e));
+  check(key, 'no console errors in either run', own.length === 0, own.length ? own.join(' | ').slice(0, 400) : 'none');
+}
+
+if (only === 'pqidx') {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  try {
+    await runPqidx(page);
+  } catch (err) {
+    check('pqidx', 'the run got to the end', false, String(err?.message ?? err).split('\n')[0].slice(0, 300));
+  } finally {
+    await page.close();
   }
 }
 

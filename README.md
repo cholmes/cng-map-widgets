@@ -47,7 +47,9 @@ consumes one. The widgets that show data have a second one, the
 [`LayerSpec`](packages/spec/README.md#layers): how to draw one thing, as plain
 JSON. Nothing else couples.
 
-> **Status: experimental.** The packages are on npm as `@cngeo/*`. The APIs
+> **Status: experimental.** The packages are published to npm as `@cngeo/*`;
+> `npm view @cngeo/<name> version` shows what is released (two of the
+> thirteen are first published with this release). The APIs
 > work and are verified against live data, but they are not frozen, and this
 > is a research repo graduating toward a public widgets library. See
 > [Installing](#installing), and [Status](#status) and

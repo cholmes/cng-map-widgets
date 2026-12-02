@@ -6,6 +6,8 @@
 // resolves with no import map. It is not shared with deck.gl or any other
 // @cngeo package, so a second copy cannot cause an identity problem.
 
+import { CngError } from '@cngeo/spec';
+
 export const PMTILES_CDN = 'https://cdn.jsdelivr.net/npm/pmtiles@4.5.0/+esm';
 
 /** @type {{ PMTiles: any, Protocol: any }|null} */
@@ -33,9 +35,15 @@ export function clearPmtilesModules() {
 export async function loadPmtiles() {
   if (injected) return injected;
   if (!loading) {
-    loading = import(/* @vite-ignore */ PMTILES_CDN);
-    loading.catch(() => {
-      loading = null;
+    // A raw `import()` rejection reaches a caller as a bare TypeError, which
+    // the documented `isCngError(err)` handling cannot read. `NETWORK` is
+    // what a failed CDN fetch is, and it is retryable.
+    const pending = import(/* @vite-ignore */ PMTILES_CDN).catch((cause) => {
+      throw new CngError(`Couldn't load the pmtiles module: ${PMTILES_CDN}`, 'NETWORK', { cause, context: { module: 'pmtiles', url: PMTILES_CDN } });
+    });
+    loading = pending;
+    pending.catch(() => {
+      if (loading === pending) loading = null;
     });
   }
   return loading;
