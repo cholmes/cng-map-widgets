@@ -172,6 +172,13 @@ function link(worker) {
           reject(failure);
           return;
         }
+        // One request at a time is the protocol (opfs-worker-source.js's
+        // module doc). Overwriting a live waiter would drop a promise
+        // nobody ever settles, so say so rather than hang.
+        if (waiter) {
+          reject(new Error(`@cngeo/format-gpkg: a "${waiter.t}" request is still outstanding; cannot send "${t}".`));
+          return;
+        }
         waiter = { t, resolve, reject };
       });
     },
@@ -193,6 +200,8 @@ function link(worker) {
     terminate() {
       worker.onmessage = null;
       worker.onerror = null;
+      worker.onmessageerror = null;
+      chunkHandler = null;
       worker.terminate();
     },
   };

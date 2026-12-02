@@ -99,11 +99,14 @@ let probePromise = null;
 export function probeGpkgPath(options = {}) {
   if (options.force) probePromise = null;
   if (!probePromise) {
-    probePromise = probeOpfsSahPool(options).then((res) => {
+    // Captured so a probe superseded by `force: true` cannot write its
+    // (stale) answer onto the descriptor after the newer one landed.
+    const mine = probeOpfsSahPool(options).then((res) => {
       const decided = res.ok ? { path: /** @type {const} */ ('opfs'), reason: null } : { path: /** @type {const} */ ('sqljs'), reason: res.reason };
-      applyProbe(decided);
+      if (probePromise === mine) applyProbe(decided);
       return decided;
     });
+    probePromise = mine;
   }
   return probePromise;
 }

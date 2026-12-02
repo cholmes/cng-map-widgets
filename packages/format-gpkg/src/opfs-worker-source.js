@@ -111,6 +111,8 @@ function gpkgOpfsWorkerBody() {
       return { ok: false, reason: 'no-sync-access-handle' };
     }
     const root = await navigator.storage.getDirectory();
+    // Shares the sweep's prefix on purpose: a removal that fails below
+    // would otherwise leak a file nothing collects (see `sweep`).
     const name = '.cng-gpkg-probe-' + Math.random().toString(36).slice(2);
     try {
       const handle = await root.getFileHandle(name, { create: true });
@@ -198,10 +200,32 @@ function gpkgOpfsWorkerBody() {
     try {
       const root = await navigator.storage.getDirectory();
       const names = [];
+      /** Probe leftovers: `probe()` creates a FILE in the OPFS root and
+       *  removes it in a `finally`, but a removal that fails leaks it
+       *  where nothing used to collect it (this loop only ever looked at
+       *  directories). */
+      const files = [];
       for await (const entry of root.values()) {
-        if (entry.kind !== 'directory' || !entry.name.startsWith(prefix)) continue;
+        if (!entry.name.startsWith(prefix)) continue;
+        if (entry.kind === 'file') {
+          files.push(entry.name);
+          continue;
+        }
+        if (entry.kind !== 'directory') continue;
         if (entry.name === vfsDir) continue; // our own, just claimed
         names.push(entry.name);
+      }
+      for (const name of files) {
+        // A probe file in use is held by a sync access handle, same test
+        // as a claim.
+        try {
+          const file = await root.getFileHandle(name);
+          await closeHandle(await file.createSyncAccessHandle());
+          await root.removeEntry(name);
+          removed.push(name);
+        } catch {
+          skipped.push({ name, reason: 'in-use' });
+        }
       }
       for (const name of names) {
         let taken = null;
