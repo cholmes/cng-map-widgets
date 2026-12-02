@@ -20,7 +20,7 @@ export class FakeOpfsWorker {
    *   probeOk?: boolean, probeReason?: string|null,
    *   failOn?: 'open'|'rows'|'finish'|null, failMessage?: string, failCode?: string|null,
    *   via?: 'slice'|'export',
-   *   chunkCount?: number, chunkFill?: number,
+   *   chunkCount?: number, chunkFill?: number, chunkDelayMs?: number,
    *   swept?: string[],
    *   dropFinishReply?: boolean,
    * }} [opts]
@@ -37,6 +37,10 @@ export class FakeOpfsWorker {
     this.rows = [];
     /** Resolves after each chunk's ack, so a test can assert ordering. */
     this.chunkAcks = [];
+    /** Chunks the host told it to stop on (its sink failed). */
+    this.chunkAborts = [];
+    /** True once a `chunk-abort` cut the stream short. */
+    this.aborted = false;
     this.openMessage = null;
     this.cleanupCount = 0;
     this.listeners = new Map();
@@ -99,25 +103,39 @@ export class FakeOpfsWorker {
       const count = o.chunkCount ?? 2;
       let total = 0;
       for (let i = 0; i < count; i++) {
+        // A real worker does I/O between chunks, so a slow-but-alive
+        // stream is a shape the host has to tolerate: its finish deadline
+        // must reset on each chunk rather than bound the whole stream.
+        if (o.chunkDelayMs) await new Promise((r) => setTimeout(r, o.chunkDelayMs));
         const bytes = new Uint8Array(16).fill((o.chunkFill ?? 1) + i);
         total += bytes.byteLength;
         // The real worker sends ONE chunk and waits for its ack before
         // reading the next; this does the same, so a host that forgets to
         // ack hangs here exactly as it would in a browser.
-        await new Promise((resolve) => {
+        const keepGoing = await new Promise((resolve) => {
           this.pendingChunkAck = { seq: i + 1, resolve };
           this.#emit({ t: 'chunk', seq: i + 1, bytes }, [bytes.buffer]);
         });
+        // `chunk-abort` instead of `chunk-ack`: the host's sink failed, so
+        // the real worker stops reading rather than transferring the rest
+        // of a file nothing is writing. It still answers `finish`.
+        if (keepGoing === false) {
+          this.aborted = true;
+          if (o.dropFinishReply) return;
+          this.#emit({ t: 'finish', bytes: total, via: o.via ?? 'slice', aborted: true });
+          return;
+        }
       }
       if (o.dropFinishReply) return;
       this.#emit({ t: 'finish', bytes: total, via: o.via ?? 'slice' });
       return;
     }
-    if (m.t === 'chunk-ack') {
-      this.chunkAcks.push(m.seq);
+    if (m.t === 'chunk-ack' || m.t === 'chunk-abort') {
+      if (m.t === 'chunk-ack') this.chunkAcks.push(m.seq);
+      else this.chunkAborts.push(m.seq);
       const pending = this.pendingChunkAck;
       this.pendingChunkAck = null;
-      pending?.resolve();
+      pending?.resolve(m.t === 'chunk-ack');
       return;
     }
     if (m.t === 'abort') {

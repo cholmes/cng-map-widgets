@@ -40,10 +40,18 @@
 //   -> { t: 'finish', updates, pragmas, chunkSize }
 //   <- { t: 'chunk', seq, bytes }                     transferred out
 //   -> { t: 'chunk-ack', seq }                        backpressure
-//   <- { t: 'finish', bytes, via: 'slice'|'export' }  after cleanup
+//   -> { t: 'chunk-abort', seq }                      the host's sink failed
+//   <- { t: 'finish', bytes, via: 'slice'|'export', aborted? }  after cleanup
 //   -> { t: 'abort' }
 //   <- { t: 'abort', ok: true }
 //   <- { t: 'error', for, seq, message, code }        any step may fail
+//   <- { t: 'hello' }                                 once, on evaluation
+//
+// `chunk-abort` is `chunk-ack`'s twin: it releases the same wait, but the
+// worker stops reading instead of continuing, so a failed sink does not
+// make it slice and transfer every remaining chunk of a file nothing is
+// writing. It still replies to `finish` (with `aborted: true`) so the host
+// never hangs waiting for it.
 //
 // `code` is `'FORMAT_QUOTA_EXCEEDED'` when the failure was OPFS running
 // out of room (SQLite reports that as a bare `SQLITE_IOERR`, so the
@@ -209,6 +217,8 @@ function gpkgOpfsWorkerBody() {
     return null;
   }
 
+  /** Resolves to true when the host acked, false when it said to stop
+   *  (its sink failed; see `chunk-abort` in the protocol table). */
   function sendChunk(bytes, buffer) {
     const seq = ++chunkSeq;
     const acked = new Promise((resolve) => chunkAcks.set(seq, resolve));
@@ -241,7 +251,13 @@ function gpkgOpfsWorkerBody() {
           .arrayBuffer();
         sent += buf.byteLength;
         if (buf.byteLength === 0) break;
-        await sendChunk(new Uint8Array(buf), buf);
+        // `false` means the host's sink failed: stop reading rather than
+        // slicing, allocating and transferring the rest of a file nothing
+        // is writing. The host raises its own sink error; this reply is
+        // only here so nothing hangs waiting for it.
+        if ((await sendChunk(new Uint8Array(buf), buf)) === false) {
+          return { bytes: sent, via: 'slice', aborted: true };
+        }
       }
       return { bytes: sent, via: 'slice' };
     }
@@ -306,10 +322,10 @@ function gpkgOpfsWorkerBody() {
       } else if (m.t === 'rows') {
         insertRows(m.values, m.rowWidth);
         post({ t: 'rows', seq: m.seq });
-      } else if (m.t === 'chunk-ack') {
+      } else if (m.t === 'chunk-ack' || m.t === 'chunk-abort') {
         const resolve = chunkAcks.get(m.seq);
         chunkAcks.delete(m.seq);
-        if (resolve) resolve();
+        if (resolve) resolve(m.t === 'chunk-ack');
       } else if (m.t === 'finish') {
         const res = await finish(m);
         await cleanup();

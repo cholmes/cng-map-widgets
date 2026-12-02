@@ -167,6 +167,13 @@ function link(worker) {
     onChunk(fn) {
       chunkHandler = fn;
     },
+    /** Drop the outstanding waiter without failing the link. Called when a
+     *  request's deadline expires: leaving it in place would let a late
+     *  reply resolve a promise nobody holds, or -- worse -- let one
+     *  request's answer settle the next request's waiter. */
+    abandon() {
+      waiter = null;
+    },
     terminate() {
       worker.onmessage = null;
       worker.onerror = null;
@@ -175,14 +182,82 @@ function link(worker) {
   };
 }
 
-function withTimeout(promise, ms, what) {
-  let timer;
-  return Promise.race([
-    promise.finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`@cngeo/format-gpkg: ${what} did not answer within ${ms}ms`)), ms);
-    }),
-  ]);
+/**
+ * The error every expired deadline raises. `FORMAT_WORKER_TIMEOUT` is
+ * retryable by default (`@cngeo/spec`'s taxonomy): a retry spawns a fresh
+ * worker, which is exactly the thing that might work.
+ *
+ * @param {string} what
+ * @param {number} ms
+ * @param {string} step - the protocol message type, for `context.step`.
+ */
+function timeoutError(what, ms, step) {
+  return new CngError(
+    `@cngeo/format-gpkg: ${what} did not answer within ${ms}ms. The OPFS worker is gone or wedged; the GeoPackage was not written.`,
+    'FORMAT_WORKER_TIMEOUT',
+    { context: { step, timeoutMs: ms } },
+  );
+}
+
+/**
+ * `promise` under a deadline that `touch()` pushes forward.
+ *
+ * Why a *resettable* deadline and not a flat timeout: a browser that kills
+ * a dedicated worker under memory pressure fires no `error` event in
+ * Chromium, so a request can go unanswered forever with nothing to notice
+ * it -- but a legitimate `finish` of a 1 GB database also takes far longer
+ * than any per-message budget. Bounding the gap between signs of life
+ * covers both: `close()` touches the deadline on every chunk that arrives,
+ * so the stream may take as long as it likes provided it is still moving.
+ *
+ * `onExpire` runs before the rejection, to let the caller drop whatever it
+ * had outstanding.
+ *
+ * @returns {{ promise: Promise<any>, touch: () => void }}
+ */
+function withDeadline(promise, ms, what, step, onExpire) {
+  let timer = null;
+  let settled = false;
+  /** @type {(err: unknown) => void} */
+  let fail = () => {};
+  const expire = () => {
+    if (settled) return;
+    settled = true;
+    onExpire?.();
+    fail(timeoutError(what, ms, step));
+  };
+  const stop = () => {
+    settled = true;
+    clearTimeout(timer);
+  };
+  const guard = new Promise((_, reject) => {
+    fail = reject;
+    timer = setTimeout(expire, ms);
+  });
+  return {
+    touch() {
+      if (settled) return;
+      clearTimeout(timer);
+      timer = setTimeout(expire, ms);
+    },
+    promise: Promise.race([
+      promise.then(
+        (v) => {
+          stop();
+          return v;
+        },
+        (err) => {
+          stop();
+          throw err;
+        },
+      ),
+      guard,
+    ]),
+  };
+}
+
+function withTimeout(promise, ms, what, step, onExpire) {
+  return withDeadline(promise, ms, what, step, onExpire).promise;
 }
 
 /**
@@ -219,7 +294,7 @@ export async function probeOpfsSahPool(options = {}) {
   }
   const conn = link(worker);
   try {
-    const reply = await withTimeout(conn.request({ t: 'probe' }), options.timeoutMs ?? 10_000, 'the OPFS probe worker');
+    const reply = await withTimeout(conn.request({ t: 'probe' }), options.timeoutMs ?? 10_000, 'the OPFS probe worker', 'probe', () => conn.abandon());
     return { ok: !!reply.ok, reason: reply.reason ?? null };
   } catch (err) {
     return { ok: false, reason: `probe-failed: ${err?.message ?? err}` };
@@ -234,7 +309,7 @@ export async function probeOpfsSahPool(options = {}) {
  * doc); `options.sqliteUrl` overrides the pinned CDN URL for a host that
  * self-hosts sqlite-wasm.
  *
- * @param {{ spawnWorker?: () => Worker, sqliteUrl?: string, chunkBytes?: number, initialCapacity?: number, openTimeoutMs?: number, cleanupTimeoutMs?: number }} [options]
+ * @param {{ spawnWorker?: () => Worker, sqliteUrl?: string, chunkBytes?: number, initialCapacity?: number, openTimeoutMs?: number, batchTimeoutMs?: number, finishTimeoutMs?: number, cleanupTimeoutMs?: number }} [options]
  * @returns {import('./types.js').FormatPlugin}
  */
 export function createGpkgOpfsFormat(options = {}) {
@@ -245,6 +320,17 @@ export function createGpkgOpfsFormat(options = {}) {
   // possibly slow link. Lowered by this package's tests, which fetch
   // nothing.
   const openTimeoutMs = options.openTimeoutMs ?? 60_000;
+  // Every request has a deadline, because a worker the browser kills under
+  // memory pressure fires no `error` event in Chromium and an outstanding
+  // request would otherwise never settle -- and `download()` awaits
+  // `writeBatch` inside the engine's `onBatch`, so a `handle.cancel()`
+  // cannot reach it. One batch is one transaction over one row group, so
+  // the budget is per batch, not per row.
+  const batchTimeoutMs = options.batchTimeoutMs ?? 120_000;
+  // The finish deadline bounds the gap between signs of life, not the
+  // whole stream: `close()` pushes it forward on every chunk, so a 1 GB
+  // database may take as long as it needs provided it is still moving.
+  const finishTimeoutMs = options.finishTimeoutMs ?? 120_000;
   // A wedged worker must not hold a download's teardown (or the page's
   // beforeunload) open indefinitely; its directory is swept by the next
   // download instead.
@@ -274,7 +360,7 @@ export function createGpkgOpfsFormat(options = {}) {
         if (finished) return;
         finished = true;
         try {
-          await withTimeout(conn.request({ t: 'abort' }), cleanupTimeoutMs, 'the OPFS worker cleanup');
+          await withTimeout(conn.request({ t: 'abort' }), cleanupTimeoutMs, 'the OPFS worker cleanup', 'abort', () => conn.abandon());
         } catch {
           // The worker is wedged or already gone. Its OPFS directory is
           // then swept by the next download's `open()` -- which is the
@@ -299,6 +385,8 @@ export function createGpkgOpfsFormat(options = {}) {
           }),
           openTimeoutMs,
           'the OPFS worker (loading sqlite-wasm)',
+          'open',
+          () => conn.abandon(),
         );
       } catch (err) {
         await teardown();
@@ -309,7 +397,13 @@ export function createGpkgOpfsFormat(options = {}) {
         async writeBatch(batch) {
           const { values, transfers } = encodeBatch(batch, plan, state);
           try {
-            await conn.request({ t: 'rows', seq: ++seq, values, rowWidth: plan.rowWidth }, transfers);
+            await withTimeout(
+              conn.request({ t: 'rows', seq: ++seq, values, rowWidth: plan.rowWidth }, transfers),
+              batchTimeoutMs,
+              'the OPFS worker (inserting a batch)',
+              'rows',
+              () => conn.abandon(),
+            );
           } catch (err) {
             await teardown();
             throw err;
@@ -320,28 +414,70 @@ export function createGpkgOpfsFormat(options = {}) {
           let bytes = 0;
           /** @type {Error|null} */
           let sinkError = null;
-          conn.onChunk(async (m) => {
-            try {
-              await ctx.writer.write(m.bytes);
-              bytes += m.bytes.byteLength;
-            } catch (err) {
-              // Remembered, not thrown: this runs from an event handler,
-              // so there is nobody to throw to. The ack is still sent so
-              // the worker finishes and cleans up, and the error is
-              // raised below instead of hanging the download.
-              sinkError = sinkError ?? err;
-            }
-            conn.send({ t: 'chunk-ack', seq: m.seq });
+          /** Pushed forward by every chunk; assigned once the request below
+           *  exists, so a chunk that somehow precedes it is harmless. */
+          let touchDeadline = () => {};
+          conn.onChunk((m) => {
+            // Each chunk is a sign of life, so it resets the finish
+            // deadline rather than counting against it.
+            touchDeadline();
+            // Not awaited by anyone, so it must not be allowed to reject:
+            // an unhandled rejection here would surface as a page error
+            // with no connection to the download.
+            void (async () => {
+              let aborting = false;
+              try {
+                await ctx.writer.write(m.bytes);
+                bytes += m.bytes.byteLength;
+              } catch (err) {
+                // Remembered, not thrown: this runs from an event handler,
+                // so there is nobody to throw to. The error is raised below
+                // instead of hanging the download.
+                sinkError = sinkError ?? err;
+                aborting = true;
+              }
+              try {
+                // `chunk-abort` rather than an ack once the sink has
+                // failed: acking would make the worker read, allocate and
+                // transfer every remaining chunk of a file nothing is
+                // writing -- gigabytes of pure waste before the error
+                // surfaces. The worker stops its loop and cleans up, and
+                // still answers `finish`, so nothing hangs.
+                conn.send({ t: aborting ? 'chunk-abort' : 'chunk-ack', seq: m.seq });
+              } catch {
+                // The worker is already gone; the deadline below settles it.
+              }
+            })();
           });
 
           try {
-            const reply = await conn.request({
-              t: 'finish',
-              updates: finish.updates,
-              pragmas: finish.pragmas,
-              chunkSize: chunkBytes,
-            });
+            const guarded = withDeadline(
+              conn.request({
+                t: 'finish',
+                updates: finish.updates,
+                pragmas: finish.pragmas,
+                chunkSize: chunkBytes,
+              }),
+              finishTimeoutMs,
+              'the OPFS worker (finishing the GeoPackage)',
+              'finish',
+              () => conn.abandon(),
+            );
+            touchDeadline = guarded.touch;
+            const reply = await guarded.promise;
             if (sinkError) throw sinkError;
+            // The worker says how many bytes it read out of OPFS; `bytes`
+            // is how many the sink took. A disagreement means a chunk was
+            // dropped somewhere between them, which would be a corrupt
+            // GeoPackage reported as a success -- so it fails instead of
+            // trusting either number.
+            if (reply.bytes !== bytes) {
+              throw new CngError(
+                `@cngeo/format-gpkg: the OPFS worker reported ${reply.bytes} bytes but the sink received ${bytes}.`,
+                'INTERNAL',
+                { context: { workerBytes: reply.bytes, sinkBytes: bytes, via: reply.via } },
+              );
+            }
             finished = true;
             conn.terminate();
             /** @type {{ code: string, [k: string]: unknown }[]} */
@@ -359,7 +495,7 @@ export function createGpkgOpfsFormat(options = {}) {
                 bytes: reply.bytes,
               });
             }
-            return { rows: state.rows, bytes: reply.bytes, warnings };
+            return { rows: state.rows, bytes, warnings };
           } catch (err) {
             // extract-core calls `abort()` when the ENGINE fails, but not
             // when `close()` does, so this is the only chance to not leak

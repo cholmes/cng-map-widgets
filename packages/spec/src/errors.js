@@ -15,7 +15,7 @@
  *   'DATASET_CRS_UNSUPPORTED'|'FILTER_UNKNOWN_COLUMN'|
  *   'FILTER_UNSUPPORTED_PREDICATE'|'FILTER_REQUIRES_ENGINE'|
  *   'CEILING_EXCEEDED'|'FORMAT_UNAVAILABLE'|'FORMAT_CAPABILITY'|
- *   'FORMAT_LOAD_FAILED'|'FORMAT_QUOTA_EXCEEDED'|
+ *   'FORMAT_LOAD_FAILED'|'FORMAT_QUOTA_EXCEEDED'|'FORMAT_WORKER_TIMEOUT'|
  *   'DECK_LOAD_FAILED'|'DECK_MODULES_INVALID'|
  *   'LAYER_INVALID'|'LAYER_UNSUPPORTED'|'LAYER_LOAD_FAILED'|
  *   'SCENE_ASSETS_UNAVAILABLE'|'CATALOG_INDEX_INVALID'|'TIMELINE_INVALID'|
@@ -43,6 +43,12 @@ const RETRYABLE_DEFAULTS = new Set([
   // (LAYER_INVALID and LAYER_UNSUPPORTED describe the layer itself and
   // are not retryable.)
   'LAYER_LOAD_FAILED',
+  // A format plugin's own worker stopped answering -- @cngeo/format-gpkg's
+  // OPFS writer is the only one today. Retryable because a retry spawns a
+  // fresh worker, which is exactly the thing that might work: the usual
+  // cause is the browser killing the worker under memory pressure, which
+  // fires no `error` event at all in Chromium.
+  'FORMAT_WORKER_TIMEOUT',
 ]);
 
 export class CngError extends Error {

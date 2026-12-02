@@ -179,8 +179,8 @@ test('a whole-file export fallback is reported as a warning, not hidden', async 
 });
 
 test('a sink that throws mid-stream fails the download and still cleans up', async () => {
-  const { worker, spawnWorker } = fakeWorkerFactory({ chunkCount: 3 });
-  const { ctx } = makeCtx({
+  const { worker, spawnWorker } = fakeWorkerFactory({ chunkCount: 8 });
+  const { ctx, written } = makeCtx({
     onWrite: async (buf) => {
       if (buf[0] === 2) throw new Error('disk full');
     },
@@ -191,6 +191,13 @@ test('a sink that throws mid-stream fails the download and still cleans up', asy
   await assert.rejects(() => writer.close(), /disk full/);
   assert.ok(worker.cleanupCount >= 1, 'the worker was told to delete its database');
   assert.equal(worker.terminated, true);
+  // And it stopped THERE. Acking a chunk the sink refused would make the
+  // worker read, allocate and transfer the remaining seven -- gigabytes of
+  // pure waste on a real file -- before the error ever surfaced.
+  assert.deepEqual(worker.chunkAborts, [2], 'the failing chunk was aborted, not acked');
+  assert.deepEqual(worker.chunkAcks, [1], 'and no chunk after it was asked for');
+  assert.equal(written.length, 1);
+  assert.equal(worker.aborted, true);
 });
 
 test('a worker failure during a batch rejects writeBatch and deletes the database', async () => {
@@ -262,6 +269,100 @@ test('abort() before any batch still tells the worker to remove its VFS', async 
   const writer = await createGpkgOpfsFormat({ spawnWorker }).open(ctx);
   await writer.abort();
   assert.equal(worker.cleanupCount, 1);
+  assert.equal(worker.terminated, true);
+});
+
+// --- a worker that stops answering -------------------------------------
+//
+// A dedicated worker killed by the browser under memory pressure fires NO
+// `error` event in Chromium, so nothing marks the link as failed and an
+// outstanding request would never settle. `download()` awaits
+// `writeBatch` inside the engine's `onBatch`, so `handle.cancel()` cannot
+// interrupt it either: the whole download hangs with no state change and
+// no error. Every request therefore has a deadline.
+
+/** Wedges the worker the writer is already talking to. */
+function goSilent(worker) {
+  worker.postMessage = () => {};
+}
+
+test('writeBatch gives up on a worker that stops answering, with a coded error', async () => {
+  const { worker, spawnWorker } = fakeWorkerFactory();
+  const { ctx } = makeCtx();
+  const writer = await createGpkgOpfsFormat({ spawnWorker, batchTimeoutMs: 60, cleanupTimeoutMs: 30 }).open(ctx);
+  goSilent(worker);
+
+  const t0 = Date.now();
+  await assert.rejects(
+    () => writer.writeBatch(pointBatch(['a'])),
+    (err) => {
+      assert.equal(err.code, 'FORMAT_WORKER_TIMEOUT');
+      assert.equal(err.retryable, true, 'a retry spawns a fresh worker, so it is worth offering');
+      assert.equal(err.context.step, 'rows');
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 5_000, `writeBatch took ${Date.now() - t0}ms`);
+  assert.equal(worker.terminated, true, 'and the worker is stopped rather than left running');
+});
+
+test('close() gives up on a worker that stops answering, with a coded error', async () => {
+  const { worker, spawnWorker } = fakeWorkerFactory();
+  const { ctx } = makeCtx();
+  const writer = await createGpkgOpfsFormat({ spawnWorker, finishTimeoutMs: 60, cleanupTimeoutMs: 30 }).open(ctx);
+  await writer.writeBatch(pointBatch(['a']));
+  goSilent(worker);
+
+  const t0 = Date.now();
+  await assert.rejects(
+    () => writer.close(),
+    (err) => {
+      assert.equal(err.code, 'FORMAT_WORKER_TIMEOUT');
+      assert.equal(err.context.step, 'finish');
+      return true;
+    },
+  );
+  assert.ok(Date.now() - t0 < 5_000, `close() took ${Date.now() - t0}ms`);
+  assert.equal(worker.terminated, true);
+});
+
+test('the finish deadline resets on every chunk, so a slow stream is not a timeout', async () => {
+  // Eight chunks, 40ms apart: ~320ms of streaming under a 120ms budget.
+  // A deadline that bounded the whole `finish` would fail this; one that
+  // resets per chunk must not.
+  const { spawnWorker } = fakeWorkerFactory({ chunkCount: 8, chunkDelayMs: 40 });
+  const { ctx, written } = makeCtx();
+  const writer = await createGpkgOpfsFormat({ spawnWorker, finishTimeoutMs: 120 }).open(ctx);
+  await writer.writeBatch(pointBatch(['a']));
+  const result = await writer.close();
+  assert.equal(written.length, 8);
+  assert.equal(result.bytes, 128);
+});
+
+test('a worker that goes silent PART WAY through the chunk stream still times out', async () => {
+  const { worker, spawnWorker } = fakeWorkerFactory({ chunkCount: 5, chunkDelayMs: 10 });
+  const { ctx } = makeCtx({ onWrite: (buf) => { if (buf[0] === 3) goSilent(worker); } });
+  const writer = await createGpkgOpfsFormat({ spawnWorker, finishTimeoutMs: 80, cleanupTimeoutMs: 30 }).open(ctx);
+  await writer.writeBatch(pointBatch(['a']));
+  await assert.rejects(() => writer.close(), (err) => err.code === 'FORMAT_WORKER_TIMEOUT');
+});
+
+test('a timeout clears the waiter, so a late reply cannot resolve a dead request', async () => {
+  const { worker, spawnWorker } = fakeWorkerFactory();
+  const { ctx } = makeCtx();
+  const writer = await createGpkgOpfsFormat({ spawnWorker, batchTimeoutMs: 50, cleanupTimeoutMs: 20 }).open(ctx);
+  // Hold the reply back past the deadline, then deliver it anyway.
+  const real = worker.postMessage.bind(worker);
+  worker.postMessage = (msg, transfer) => {
+    if (msg.t === 'rows') setTimeout(() => real(msg, transfer), 150);
+    else real(msg, transfer);
+  };
+  await assert.rejects(() => writer.writeBatch(pointBatch(['a'])), (err) => err.code === 'FORMAT_WORKER_TIMEOUT');
+  // The late `rows` reply now arrives. Nothing is waiting for it, and the
+  // process must not be left with an unsettled promise or a stray
+  // resolution -- a dropped waiter is how one request's answer resolves
+  // the next one's.
+  await new Promise((r) => setTimeout(r, 200));
   assert.equal(worker.terminated, true);
 });
 
