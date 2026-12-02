@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { initializedSqlJs } from './helpers/sqljs-setup.js';
 import { createGpkgFormat } from '../src/gpkg-writer.js';
+import { encodeRows, encodeBatch, newGpkgState, gpkgPlan } from '../src/gpkg-schema.js';
 import { geojsonToWkb } from '../src/wkb.js';
 
 function makeCtx(schema, options = {}) {
@@ -55,6 +56,26 @@ function lineBatch(count) {
 
 async function openDbFromBytes(SQL, bytes) {
   return new SQL.Database(bytes);
+}
+
+/**
+ * A batch whose geometry is read through getters, each of which calls
+ * `onRead(i)` first. That is how a test can see how much of a batch had
+ * been encoded at the moment a given row was reached -- the difference
+ * between encoding lazily and collecting the whole batch up front.
+ */
+function observedPointBatch(ids, onRead) {
+  const geometry = [];
+  ids.forEach((_, i) => {
+    Object.defineProperty(geometry, i, {
+      enumerable: true,
+      get() {
+        onRead(i);
+        return geojsonToWkb({ type: 'Point', coordinates: [i, i] });
+      },
+    });
+  });
+  return { rows: ids.length, columns: { id: ids }, geometry };
 }
 
 const schema = [{ name: 'id', type: 'string' }, { name: 'geometry', type: 'geometry' }];
@@ -165,4 +186,70 @@ test('abort() called twice is a no-op the second time', async () => {
   await writer.abort();
 
   await assert.doesNotReject(() => writer.abort());
+});
+
+// --- the fallback path must not buffer a batch of blobs ------------------
+//
+// `gpkg-schema.js` is shared by both writers so their output cannot drift
+// apart, but it offers TWO shapes and only one of them belongs here.
+// `encodeBatch` collects a whole batch's GeoPackage blobs into one flat
+// array, which the OPFS path needs in order to cross `postMessage` as a
+// single message; this path has to bind each row as it is encoded, because
+// a batch is one row group and a row group of complex boundaries is
+// hundreds of MB of geometry -- memory that `memoryFactor: 2.9` does not
+// model, and the copy GitHub issue #3 step 1 had just removed.
+
+test('encodeRows is lazy: it encodes and yields one row at a time', async () => {
+  const plan = await gpkgPlan({ schema, geometryColumn: 'geometry', crs: 'EPSG:4326', options: {} });
+  const state = newGpkgState();
+  const it = encodeRows(pointBatch(['a', 'b', 'c', 'd']), plan, state);
+
+  assert.equal(state.rows, 0, 'nothing is encoded before the first pull');
+  assert.equal(it.next().done, false);
+  assert.equal(state.rows, 1, 'one row encoded so far, not four');
+  it.next();
+  assert.equal(state.rows, 2);
+  for (const _row of it) void _row; // drain
+  assert.equal(state.rows, 4, 'and drained it has seen the whole batch');
+});
+
+test('encodeRows and encodeBatch accumulate identical state and identical values', async () => {
+  const plan = await gpkgPlan({ schema, geometryColumn: 'geometry', crs: 'EPSG:4326', options: {} });
+  const batch = pointBatch(['a', 'b', 'c']);
+
+  const lazyState = newGpkgState();
+  const lazyValues = [];
+  for (const row of encodeRows(batch, plan, lazyState)) lazyValues.push(...row.map((v) => (v instanceof Uint8Array ? [...v] : v)));
+
+  const flatState = newGpkgState();
+  const { values } = encodeBatch(pointBatch(['a', 'b', 'c']), plan, flatState);
+  const flatValues = values.map((v) => (v instanceof Uint8Array ? [...v] : v));
+
+  assert.deepEqual(lazyValues, flatValues);
+  assert.equal(lazyState.rows, flatState.rows);
+  assert.deepEqual(lazyState.bbox, flatState.bbox);
+  assert.deepEqual([...lazyState.geometryTypeCodes], [...flatState.geometryTypeCodes]);
+});
+
+test('the sql.js writer binds each row as it is encoded, holding no batch of blobs', async () => {
+  const SQL = await initializedSqlJs;
+  const { ctx } = makeCtx(schema);
+  const writer = await createGpkgFormat(SQL).open(ctx);
+
+  // Each geometry getter asks the live database how many rows are already
+  // in it. Encoding lazily means row i is read with i rows already bound;
+  // collecting the batch first would read every geometry with 0 rows in
+  // the table. (The insert runs inside a transaction, but these reads
+  // happen on the same connection, so they see it.)
+  const rowsAtRead = [];
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+  const batch = observedPointBatch(ids, () => {
+    rowsAtRead.push(writer._db.exec('SELECT count(*) FROM "features"')[0].values[0][0]);
+  });
+
+  await writer.writeBatch(batch);
+
+  assert.equal(rowsAtRead.length, ids.length, 'each geometry was read exactly once');
+  assert.deepEqual(rowsAtRead, [0, 1, 2, 3, 4, 5, 6, 7], `rows already bound when each geometry was reached: ${rowsAtRead}`);
+  await writer.abort();
 });

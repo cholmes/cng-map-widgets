@@ -182,9 +182,9 @@ test('gpkg declares the measured memoryFactor: 2.9 on both its lazy descriptor a
   // OPFS path (GitHub issue #3 step 2) declares 0 instead, but only
   // after `probeGpkgPath()` has found OPFS -- see
   // test/gpkg-path-choice.test.js.
-  assert.equal(memoryFactorOf(gpkgFormatDescriptor), 2.9);
+  assert.equal(memoryFactorOf(gpkgFormatDescriptor), 3.0);
   const SQL = await initializedSqlJs;
-  assert.equal(memoryFactorOf(createGpkgFormat(SQL)), 2.9);
+  assert.equal(memoryFactorOf(createGpkgFormat(SQL)), 3.0);
 });
 
 test('(environment check) ogrinfo and duckdb are both available, so the assertions above actually ran', () => {

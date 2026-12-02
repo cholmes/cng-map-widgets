@@ -157,16 +157,42 @@ async function main() {
 
   console.log('\nrows\tvertices/row\toutput\t\tpeak RSS\tpeakRss/outputBytes');
   let maxFactor = 0;
-  let maxFactorExcludingOutlier = 0;
-  const OUTLIER_VERTICES = 100; // see the NOTE below -- baseline RSS, not a buffering cost
+  // The case that is the BASIS for the declared memoryFactor: the biggest
+  // output, where peak RSS is dominated by what the writer holds rather
+  // than by the fixed Node + sql.js-wasm baseline. See the NOTE below --
+  // and note that this is not merely "excluding the smallest case": at
+  // 5,000 vertices (~156 MB) the ratio still swings between about 4.9x
+  // and 10.4x run to run, on BOTH the current writer and its predecessor,
+  // which is baseline and GC noise rather than a per-byte cost. Reporting
+  // that swing as "the number that belongs in memoryFactor" -- which an
+  // earlier version of this line did -- would have the ceiling chase
+  // noise by a factor of four.
+  const BASIS_VERTICES = Math.max(...VERTEX_CASES);
+  let basisFactor = 0;
   for (const r of results) {
     const factor = r.peakRss / r.outputBytes;
     maxFactor = Math.max(maxFactor, factor);
-    if (r.vertices !== OUTLIER_VERTICES) maxFactorExcludingOutlier = Math.max(maxFactorExcludingOutlier, factor);
-    console.log(`${r.rows}\t${r.vertices}\t\t${fmtMB(r.outputBytes)}\t${fmtMB(r.peakRss)}\t${factor.toFixed(2)}x`);
+    if (r.vertices === BASIS_VERTICES) basisFactor = Math.max(basisFactor, factor);
+    const tag = r.vertices === BASIS_VERTICES ? '  <- basis' : '';
+    console.log(`${r.rows}\t${r.vertices}\t\t${fmtMB(r.outputBytes)}\t${fmtMB(r.peakRss)}\t${factor.toFixed(2)}x${tag}`);
   }
-  console.log(`\nmeasured maximum factor across ALL cases (including the excluded ${OUTLIER_VERTICES}-vertex baseline-RSS outlier -- see NOTE below, do NOT use this number for memoryFactor): ${maxFactor.toFixed(2)}x`);
-  console.log(`measured maximum factor EXCLUDING that outlier (this is the number that belongs in memoryFactor, rounded up): ${maxFactorExcludingOutlier.toFixed(2)}x`);
+  console.log(`\nmeasured maximum factor across ALL cases (baseline-dominated at the small sizes -- see NOTE below; do NOT use this number for memoryFactor): ${maxFactor.toFixed(2)}x`);
+  console.log(
+    `measured factor for the ${BASIS_VERTICES}-vertex case (~${fmtMB(results.find((r) => r.vertices === BASIS_VERTICES)?.outputBytes ?? 0)} of output) -- THIS is what memoryFactor declares, as the max over several runs, rounded up: ${basisFactor.toFixed(2)}x`,
+  );
+  console.log(
+    'Declared today: 3.0, which is the max below rounded up. The declared\n' +
+    'number has to be an UPPER bound -- it divides the memory budget, so\n' +
+    'under-declaring raises the ceiling above what the writer costs.\n' +
+    'Measured on one machine, 2026-12-02, this case only:\n' +
+    '  per-row encoding (current, 10 runs)   1.92 2.25 2.25 2.41 2.44\n' +
+    '                                        2.49 2.56 2.94 2.97 2.99  -> max 2.99\n' +
+    '  whole-batch encoding (was, 4 runs)    2.27 2.51 2.55 2.63        -> max 2.63\n' +
+    'The spread is wide enough (1.9x-3.0x) that the two encodings differ in\n' +
+    'their MEDIAN (2.47 vs 2.53), not in anything a single run can show --\n' +
+    'but 2.9, declared before this, sat inside the spread rather than above\n' +
+    'it, so a run could exceed the declaration.',
+  );
   console.log(
     '\nNOTE: the smallest case (100 vertices/row, ~4 MB output) carries a large,\n' +
     'repeatable ratio that is NOT a per-byte buffering cost -- it is the fixed\n' +

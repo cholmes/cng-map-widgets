@@ -8,10 +8,18 @@
 // This is now the FALLBACK path: where OPFS is available (a dedicated
 // worker + `FileSystemSyncAccessHandle`), `gpkgFormatDescriptor.load()`
 // resolves `opfs-writer.js` instead, which streams and is bounded by the
-// sink rather than by memory (GitHub issue #3 step 2). Everything below
-// is unchanged in behavior; the SQL and the row encoding it uses now come
-// from gpkg-schema.js, shared with that writer so the two paths cannot
-// drift apart.
+// sink rather than by memory (GitHub issue #3 step 2). The SQL and the row
+// encoding this path uses now come from gpkg-schema.js, shared with that
+// writer so the two paths cannot drift apart -- but via `encodeRows`, the
+// LAZY half of that module, not `encodeBatch`. The distinction is the
+// whole point: `encodeBatch` collects a batch's GeoPackage blobs into one
+// flat array because the OPFS path has to cross `postMessage` in a single
+// message, and this path must not, since a batch is one row group and a
+// row group of complex boundaries is hundreds of MB of geometry that
+// `memoryFactor: 2.9` does not model. (An earlier draft of the extraction
+// had this path call `encodeBatch` and claimed "everything below is
+// unchanged in behavior"; it was not -- it reintroduced batch-sized
+// buffering, which is the copy GitHub issue #3 step 1 had just removed.)
 //
 // NOT streaming (`streaming: false`, same reason as extract-core's own
 // `geoparquet` plugin): rows ARE inserted into the open sql.js database
@@ -51,15 +59,26 @@
 // bbox-pruned slice" sizes this system targets.
 
 
-import { gpkgPlan, encodeBatch, newGpkgState, gpkgFinishSql, estimateGpkgBytes } from './gpkg-schema.js';
+import { gpkgPlan, encodeRows, newGpkgState, gpkgFinishSql, estimateGpkgBytes } from './gpkg-schema.js';
 
 export { estimateGpkgBytes };
 
-/** `capabilities` for the in-memory path. `memoryFactor: 2.9` is measured
- *  (test/memory-factor.verify.mjs), down from 3.5 after the per-batch
- *  insert restructure; the OPFS path declares 0 instead, and
+/** `capabilities` for the in-memory path.
+ *
+ *  `memoryFactor: 3.0` is measured (test/memory-factor.verify.mjs), and
+ *  the number a declaration like this has to be is an UPPER bound: it
+ *  divides the memory budget, so declaring too little raises the ceiling
+ *  above what the writer actually costs. Ten runs on one machine
+ *  (2026-12-02) of the ~611 MB case put peak RSS per output byte between
+ *  1.92x and 2.99x -- so the 2.9 declared before this was inside the
+ *  spread rather than above it, and a run could exceed it. 3.0 is that
+ *  max rounded up. It is also what an undeclared `streaming: false`
+ *  format would default to; the declaration stays because it is measured
+ *  rather than assumed, and because the figure it replaced (3.5, before
+ *  the per-batch-insert restructure of GitHub issue #3 step 1) is part of
+ *  the record. The OPFS path declares 0 instead, and
  *  `gpkgFormatDescriptor` reports whichever one the probe picked. */
-export const SQLJS_CAPABILITIES = { nestedColumns: false, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'], memoryFactor: 2.9 };
+export const SQLJS_CAPABILITIES = { nestedColumns: false, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'], memoryFactor: 3.0 };
 
 /**
  * @param {{ Database: new () => any }} SQL - sql.js's `initSqlJs()` result.
@@ -102,12 +121,19 @@ export function createGpkgFormat(SQL) {
         // writeBatch calls, before close() runs.
         _db: db,
         async writeBatch(batch) {
-          const { values } = encodeBatch(batch, plan, state);
           db.run('BEGIN TRANSACTION');
           try {
-            for (let at = 0; at < values.length; at += plan.rowWidth) {
-              insertStmt.run(values.slice(at, at + plan.rowWidth));
-            }
+            // One row at a time, from the encoder both writers share
+            // (`encodeRows`), and bound immediately. Not `encodeBatch`:
+            // that collects the whole batch into one flat array, which is
+            // what the OPFS path needs to cross `postMessage` in a single
+            // message and what this path must NOT do -- a batch is one row
+            // group, and a row group of complex boundaries is hundreds of
+            // MB of GeoPackage blobs that `memoryFactor: 2.9` does not
+            // model. `encodeRows` reuses the array it yields, so there is
+            // no per-row allocation here either; `run()` binds
+            // synchronously, which is what makes that safe.
+            for (const row of encodeRows(batch, plan, state)) insertStmt.run(row);
             db.run('COMMIT');
           } catch (err) {
             db.run('ROLLBACK');

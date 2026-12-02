@@ -157,20 +157,69 @@ export function newGpkgState() {
   return { geometryTypeCodes: new Set(), bbox: /** @type {number[]|null} */ (null), rows: 0 };
 }
 
+/** One row's GeoPackage geometry blob, or null for a null geometry, with
+ *  the type code and bbox folded into `state` on the way past. */
+function encodeGeometry(geomValue, plan, state) {
+  if (geomValue == null) return null;
+  let wkbBytes;
+  if (isDecodedGeometry(geomValue)) {
+    wkbBytes = geojsonToWkb(geomValue);
+    state.bbox = unionBbox(state.bbox, bboxOf(geomValue));
+  } else {
+    // Already WKB (the common case: a GeoParquet-1.x/CGAZ/FTW source's
+    // bytes pass straight through, no decode+re-encode).
+    wkbBytes = geomValue instanceof Uint8Array ? geomValue : new Uint8Array(/** @type {ArrayBuffer} */ (geomValue));
+    // Still need a bbox for gpkg_contents; `bboxOfWkb` walks the raw
+    // bytes directly (no decode to GeoJSON objects).
+    state.bbox = unionBbox(state.bbox, bboxOfWkb(wkbBytes));
+  }
+  state.geometryTypeCodes.add(peekWkbType(wkbBytes));
+  return gpkgGeometryBlob(wkbBytes, plan.srsId);
+}
+
 /**
- * Encodes one engine batch into a FLAT array of SQLite-bindable values --
- * `plan.rowWidth` values per row, geometry blob first -- and accumulates
- * the geometry types and bbox into `state`.
+ * The encoder BOTH writers share, one row at a time: yields an array of
+ * `plan.rowWidth` SQLite-bindable values, geometry blob first, and folds
+ * the geometry types and bbox into `state` as it goes.
  *
- * Flat rather than an array of arrays because this is what crosses
- * `postMessage` to the OPFS worker: one array, and `transfers` lists each
- * geometry blob's `ArrayBuffer` so the bytes move rather than being
- * cloned. `gpkgGeometryBlob` allocates an exactly-sized buffer per row, so
- * transferring one never detaches anything the caller still holds.
+ * Lazy on purpose. A writer that binds each row as it arrives (the sql.js
+ * path) must not be made to hold a whole batch of GeoPackage blobs first:
+ * a batch is one row group, and a row group of complex boundaries is
+ * hundreds of MB of geometry -- which is memory this plugin's declared
+ * `memoryFactor` does not model and the reason `bufferedRows` was removed
+ * in the first place (GitHub issue #3 step 1).
+ *
+ * **The yielded array is REUSED between rows.** Read or copy it before
+ * asking for the next one. That is what keeps this allocation-free per
+ * row, and it is safe for a consumer that binds synchronously, which both
+ * of this package's writers do.
  *
  * @param {{ rows: number, columns: Record<string, readonly unknown[]>, geometry: readonly unknown[] }} batch
  * @param {{ attrColumns: readonly { sourceName: string }[], rowWidth: number, srsId: number }} plan
  * @param {{ geometryTypeCodes: Set<number>, bbox: number[]|null, rows: number }} state
+ */
+export function* encodeRows(batch, plan, state) {
+  const row = new Array(plan.rowWidth);
+  const cols = plan.attrColumns;
+  for (let i = 0; i < batch.rows; i++) {
+    row[0] = encodeGeometry(batch.geometry[i], plan, state);
+    for (let c = 0; c < cols.length; c++) row[c + 1] = sqliteValue(batch.columns[cols[c].sourceName]?.[i]);
+    state.rows++;
+    yield row;
+  }
+}
+
+/**
+ * The same encoding, collected into ONE flat array of
+ * `batch.rows * plan.rowWidth` values, with `transfers` listing each
+ * geometry blob's `ArrayBuffer`.
+ *
+ * This shape exists for the OPFS path and only for it: the batch crosses
+ * `postMessage` as a single message, so it has to be one value, and the
+ * buffers are transferred rather than cloned. `gpkgGeometryBlob` allocates
+ * an exactly-sized buffer per row, so transferring one never detaches
+ * anything the caller still holds.
+ *
  * @returns {{ values: unknown[], transfers: ArrayBuffer[] }}
  */
 export function encodeBatch(batch, plan, state) {
@@ -178,30 +227,10 @@ export function encodeBatch(batch, plan, state) {
   /** @type {ArrayBuffer[]} */
   const transfers = [];
   let at = 0;
-  for (let i = 0; i < batch.rows; i++) {
-    const geomValue = batch.geometry[i];
-    let blob = null;
-    if (geomValue != null) {
-      let wkbBytes;
-      if (isDecodedGeometry(geomValue)) {
-        wkbBytes = geojsonToWkb(geomValue);
-        state.bbox = unionBbox(state.bbox, bboxOf(geomValue));
-      } else {
-        // Already WKB (the common case: a GeoParquet-1.x/CGAZ/FTW source's
-        // bytes pass straight through, no decode+re-encode).
-        wkbBytes = geomValue instanceof Uint8Array ? geomValue : new Uint8Array(/** @type {ArrayBuffer} */ (geomValue));
-        // Still need a bbox for gpkg_contents; `bboxOfWkb` walks the raw
-        // bytes directly (no decode to GeoJSON objects).
-        state.bbox = unionBbox(state.bbox, bboxOfWkb(wkbBytes));
-      }
-      state.geometryTypeCodes.add(peekWkbType(wkbBytes));
-      blob = gpkgGeometryBlob(wkbBytes, plan.srsId);
-      transfers.push(blob.buffer);
-    }
-    values[at++] = blob;
-    for (const c of plan.attrColumns) values[at++] = sqliteValue(batch.columns[c.sourceName]?.[i]);
+  for (const row of encodeRows(batch, plan, state)) {
+    if (row[0] !== null) transfers.push(/** @type {Uint8Array} */ (row[0]).buffer);
+    for (let c = 0; c < plan.rowWidth; c++) values[at++] = row[c];
   }
-  state.rows += batch.rows;
   return { values, transfers };
 }
 
