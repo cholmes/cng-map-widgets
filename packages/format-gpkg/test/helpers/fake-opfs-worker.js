@@ -18,7 +18,7 @@ export class FakeOpfsWorker {
   /**
    * @param {{
    *   probeOk?: boolean, probeReason?: string|null,
-   *   failOn?: 'open'|'rows'|'finish'|null, failMessage?: string, failCode?: string|null,
+   *   failOn?: 'load'|'open'|'rows'|'finish'|null, failMessage?: string, failCode?: string|null,
    *   via?: 'slice'|'export',
    *   chunkCount?: number, chunkFill?: number, chunkDelayMs?: number,
    *   swept?: string[],
@@ -85,6 +85,15 @@ export class FakeOpfsWorker {
       this.#emit({ t: 'probe', ok: o.probeOk !== false, reason: o.probeReason ?? null });
       return;
     }
+    if (m.t === 'load') {
+      // `gpkgFormatDescriptor.load()`'s pre-flight: can a worker here
+      // actually import sqlite-wasm? `failOn: 'load'` is the page that
+      // passes the capability probe and then cannot fetch the module.
+      this.loadMessage = m;
+      if (o.failOn === 'load') return this.#fail('load', o.failMessage ?? 'failed to fetch the module');
+      this.#emit({ t: 'load', ok: true, sqliteVersion: '3.54.1' });
+      return;
+    }
     if (m.t === 'open') {
       this.openMessage = m;
       if (o.failOn === 'open') return this.#fail('open', o.failMessage ?? 'open failed');
@@ -147,8 +156,31 @@ export class FakeOpfsWorker {
 }
 
 /** A `spawnWorker` factory that hands the same instance back, so a test
- *  can inspect it after the writer is done with it. */
+ *  can inspect it after the writer is done with it.
+ *
+ *  Only for a test that spawns ONCE. A terminated FakeOpfsWorker stays
+ *  terminated and silently drops every later message, exactly as a real
+ *  one would -- so a flow that spawns twice (`probeGpkgPath()` and then
+ *  `load()`'s sqlite-wasm pre-flight, each with its own short-lived
+ *  worker) needs `fakeWorkerPool`. */
 export function fakeWorkerFactory(opts) {
   const worker = new FakeOpfsWorker(opts);
   return { worker, spawnWorker: () => worker };
+}
+
+/** A `spawnWorker` factory that makes a FRESH worker per call, the way the
+ *  real one does, and keeps them all for inspection. `last()` is the most
+ *  recently spawned. */
+export function fakeWorkerPool(opts) {
+  /** @type {FakeOpfsWorker[]} */
+  const workers = [];
+  return {
+    workers,
+    last: () => workers[workers.length - 1],
+    spawnWorker: () => {
+      const w = new FakeOpfsWorker(opts);
+      workers.push(w);
+      return w;
+    },
+  };
 }

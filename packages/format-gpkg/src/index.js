@@ -60,15 +60,20 @@ export {
   loadSqlJs,
   setSqlJsModule,
   clearSqlJsModule,
+  setSqliteWasmModules,
+  clearSqliteWasmModules,
+  resolveSqliteUrl,
 } from './cdn.js';
 export { geojsonToWkb, gpkgGeometryBlob, wkbTypeName } from './wkb.js';
 export {
   createGpkgOpfsFormat,
   probeOpfsSahPool,
   spawnBlobWorker,
+  verifySqliteWasmLoads,
   OPFS_CAPABILITIES,
   VFS_DIR_PREFIX,
   DEFAULT_CHUNK_BYTES,
+  EXPORT_FALLBACK_MAX_BYTES,
 } from './opfs-writer.js';
 export { gpkgOpfsWorkerSource } from './opfs-worker-source.js';
 export { SAH_HEADER_OFFSET_DATA, SQLITE_HEADER_BYTES, sahHeaderName, isSqliteHeader, sqliteDbSize } from './sah-file.js';
@@ -76,7 +81,7 @@ export { SAH_HEADER_OFFSET_DATA, SQLITE_HEADER_BYTES, sahHeaderName, isSqliteHea
 import { createGpkgFormat, SQLJS_CAPABILITIES } from './gpkg-writer.js';
 import { estimateGpkgBytes } from './gpkg-schema.js';
 import { loadSqlJs, APPROX_BYTES, APPROX_BYTES_OPFS, APPROX_BYTES_UNPROBED } from './cdn.js';
-import { createGpkgOpfsFormat, probeOpfsSahPool, OPFS_CAPABILITIES } from './opfs-writer.js';
+import { createGpkgOpfsFormat, probeOpfsSahPool, verifySqliteWasmLoads, OPFS_CAPABILITIES } from './opfs-writer.js';
 
 /** @type {Promise<{ path: 'opfs'|'sqljs', reason: string|null }>|null} */
 let probePromise = null;
@@ -147,7 +152,28 @@ export const gpkgFormatDescriptor = {
   estimateBytes: estimateGpkgBytes,
   async load() {
     const decided = await probeGpkgPath();
-    if (decided.path === 'opfs') return createGpkgOpfsFormat();
+    if (decided.path === 'opfs') {
+      // The capability probe loads no wasm -- its answer is what decides
+      // which wasm to fetch -- so "a worker can open a sync access
+      // handle" and "a worker can import sqlite-wasm" are two different
+      // questions, and a page can answer yes to the first and no to the
+      // second: a CSP that allows `worker-src blob:` while blocking the
+      // CDN, or a CDN that is down.
+      //
+      // That gap has to close HERE rather than at `open()`. extract-core
+      // derives the ceiling from the capabilities of the plugin `load()`
+      // resolved (download.js: `resolveFormat` first, `effectiveCeiling`
+      // after), so returning the streaming plugin and failing later would
+      // let a download past a gate that would have refused it -- an
+      // over-promise collected at the worst moment. Falling back before
+      // returning cannot: whatever this resolves is what the gate reads.
+      const loadable = await verifySqliteWasmLoads();
+      if (loadable.ok) return createGpkgOpfsFormat();
+      // Record the demotion on the descriptor too, so a UI that showed
+      // the streaming ceiling stops doing so.
+      applyProbe({ path: 'sqljs', reason: loadable.reason });
+      probePromise = Promise.resolve({ path: 'sqljs', reason: loadable.reason });
+    }
     const SQL = await loadSqlJs();
     return createGpkgFormat(SQL);
   },

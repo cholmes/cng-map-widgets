@@ -45,7 +45,7 @@
 import { CngError } from '@cngeo/spec';
 import { gpkgPlan, encodeBatch, newGpkgState, gpkgFinishSql, estimateGpkgBytes } from './gpkg-schema.js';
 import { gpkgOpfsWorkerSource } from './opfs-worker-source.js';
-import { CDN } from './cdn.js';
+import { resolveSqliteUrl, resolveWorkerFactory } from './cdn.js';
 
 /** Prefix of every VFS directory this writer creates, and what a later
  *  session's sweep looks for. The leading dot keeps it out of the way of
@@ -56,6 +56,22 @@ export const VFS_DIR_PREFIX = '.cng-gpkg-';
  *  enough that a 1 GB file is ~128 round trips, small enough that the
  *  working set stays flat. */
 export const DEFAULT_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The largest database the whole-file `exportFile()` fallback will
+ * attempt, when the chunked read cannot recognize the pool layout.
+ *
+ * It is the in-memory path's own ceiling -- `MEMORY_BUDGET_DEFAULT /
+ * memoryFactor`, the 1 GiB budget over the sql.js writer's measured 3.0,
+ * about 341 MiB -- because that fallback has exactly the sql.js path's
+ * memory profile and so deserves exactly its limit. Above it the honest
+ * answer is `FORMAT_CAPABILITY`, not gigabytes allocated in a worker on a
+ * download the streaming ceiling waved through. Hard-coded rather than
+ * imported: `@cngeo/format-gpkg` does not depend on `@cngeo/extract-core`
+ * (the registry seam goes the other way), and the worker could not import
+ * it in any case.
+ */
+export const EXPORT_FALLBACK_MAX_BYTES = Math.floor(1024 ** 3 / 3.0);
 
 /** `capabilities` for the OPFS path: disk-bound, so no memory factor. */
 export const OPFS_CAPABILITIES = { nestedColumns: false, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'], memoryFactor: 0 };
@@ -272,20 +288,21 @@ function withTimeout(promise, ms, what, step, onExpire) {
  * @returns {Promise<{ ok: boolean, reason: string|null }>}
  */
 export async function probeOpfsSahPool(options = {}) {
-  // The environment checks are skipped when a caller supplies its own
-  // worker factory: they exist to avoid spawning a blob worker that
-  // cannot possibly work, and a host that brings its own worker (a
-  // bundler-built one, or this package's fake in `node --test`) knows
-  // better than they do. The worker's own answer is authoritative either
-  // way -- it is the only context that can actually open a sync access
-  // handle.
-  if (!options.spawnWorker) {
+  // The environment checks are skipped when a worker factory was supplied
+  // -- as an argument, or through `setSqliteWasmModules` -- because they
+  // exist to avoid spawning a blob worker that cannot possibly work, and
+  // a host that brings its own worker (a bundler-built one, or this
+  // package's fake in `node --test`) knows better than they do. The
+  // worker's own answer is authoritative either way: it is the only
+  // context that can actually open a sync access handle.
+  const injected = options.spawnWorker ?? resolveWorkerFactory();
+  if (!injected) {
     if (typeof Worker === 'undefined') return { ok: false, reason: 'no-worker' };
     if (typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return { ok: false, reason: 'no-blob-url' };
     if (typeof navigator === 'undefined' || !navigator.storage || !navigator.storage.getDirectory) return { ok: false, reason: 'no-opfs' };
   }
 
-  const spawn = options.spawnWorker ?? spawnBlobWorker;
+  const spawn = injected ?? spawnBlobWorker;
   let worker;
   try {
     worker = spawn();
@@ -304,18 +321,69 @@ export async function probeOpfsSahPool(options = {}) {
 }
 
 /**
+ * Can a worker on this page actually LOAD sqlite-wasm? One short-lived
+ * worker that `import()`s the module and checks it can host a SAHPool
+ * VFS, then goes away.
+ *
+ * Separate from `probeOpfsSahPool` on purpose, and run after it: that
+ * probe deliberately loads no wasm, because its answer is what decides
+ * *which* wasm to fetch. The gap between the two is real -- a page whose
+ * CSP allows `worker-src blob:` but blocks the CDN, or a CDN that is
+ * simply down, passes the capability probe and fails the import -- and
+ * `gpkgFormatDescriptor.load()` closes it by calling this before it
+ * resolves the OPFS plugin. Falling back any later would be an
+ * over-promise: extract-core reads the RESOLVED plugin's capabilities to
+ * derive the ceiling, so a plugin that says `streaming: true` and then
+ * throws at `open()` has already let a download past a gate that would
+ * have refused it.
+ *
+ * The module it loads is not thrown away so much as warmed: the browser's
+ * HTTP cache serves the real `open()`'s import of the same pinned URL.
+ *
+ * Never throws; a refusal is a `reason`.
+ *
+ * @param {{ sqliteUrl?: string, spawnWorker?: () => Worker, timeoutMs?: number }} [options]
+ * @returns {Promise<{ ok: boolean, reason: string|null }>}
+ */
+export async function verifySqliteWasmLoads(options = {}) {
+  const spawn = options.spawnWorker ?? resolveWorkerFactory() ?? spawnBlobWorker;
+  let worker;
+  try {
+    worker = spawn();
+  } catch (err) {
+    return { ok: false, reason: `worker-refused: ${err?.message ?? err}` };
+  }
+  const conn = link(worker);
+  try {
+    const reply = await withTimeout(
+      conn.request({ t: 'load', sqliteUrl: options.sqliteUrl ?? resolveSqliteUrl() }),
+      options.timeoutMs ?? 60_000,
+      'the OPFS worker (loading sqlite-wasm)',
+      'load',
+      () => conn.abandon(),
+    );
+    return { ok: !!reply.ok, reason: null };
+  } catch (err) {
+    return { ok: false, reason: `sqlite-wasm-load-failed: ${err?.message ?? err}` };
+  } finally {
+    conn.terminate();
+  }
+}
+
+/**
  * The streaming `gpkg` plugin. `options.spawnWorker` is the test seam
  * (a fake worker speaking the protocol in opfs-worker-source.js's module
  * doc); `options.sqliteUrl` overrides the pinned CDN URL for a host that
  * self-hosts sqlite-wasm.
  *
- * @param {{ spawnWorker?: () => Worker, sqliteUrl?: string, chunkBytes?: number, initialCapacity?: number, openTimeoutMs?: number, batchTimeoutMs?: number, finishTimeoutMs?: number, cleanupTimeoutMs?: number }} [options]
+ * @param {{ spawnWorker?: () => Worker, sqliteUrl?: string, chunkBytes?: number, initialCapacity?: number, maxExportBytes?: number, openTimeoutMs?: number, batchTimeoutMs?: number, finishTimeoutMs?: number, cleanupTimeoutMs?: number }} [options]
  * @returns {import('./types.js').FormatPlugin}
  */
 export function createGpkgOpfsFormat(options = {}) {
-  const spawn = options.spawnWorker ?? spawnBlobWorker;
-  const sqliteUrl = options.sqliteUrl ?? CDN.sqliteWasm;
+  const spawn = options.spawnWorker ?? resolveWorkerFactory() ?? spawnBlobWorker;
+  const sqliteUrl = options.sqliteUrl ?? resolveSqliteUrl();
   const chunkBytes = options.chunkBytes ?? DEFAULT_CHUNK_BYTES;
+  const maxExportBytes = options.maxExportBytes ?? EXPORT_FALLBACK_MAX_BYTES;
   // Generous: `open()` includes fetching ~586KB of sqlite-wasm over a
   // possibly slow link. Lowered by this package's tests, which fetch
   // nothing.
@@ -457,6 +525,7 @@ export function createGpkgOpfsFormat(options = {}) {
                 updates: finish.updates,
                 pragmas: finish.pragmas,
                 chunkSize: chunkBytes,
+                maxExportBytes,
               }),
               finishTimeoutMs,
               'the OPFS worker (finishing the GeoPackage)',

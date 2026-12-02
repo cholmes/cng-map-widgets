@@ -45,6 +45,51 @@ export const APPROX_BYTES_OPFS = { min: 580_000, max: 600_000, estimate: 586_000
  *  the common case). */
 export const APPROX_BYTES_UNPROBED = { min: APPROX_BYTES.min, max: APPROX_BYTES_OPFS.max, estimate: APPROX_BYTES_OPFS.estimate };
 
+/** @type {{ sqliteUrl?: string, spawnWorker?: (() => Worker)|null }} */
+let opfsOverrides = {};
+
+/**
+ * Point the OPFS path at your own sqlite-wasm, or at your own worker.
+ *
+ * The seam every other lazily-loaded dependency in this repo has (design
+ * doc §4.2; `setSqlJsModule` below, extract-core's `setHyparquetModules`,
+ * `@cngeo/stac`'s `setMinisearchModules`, `@cngeo/maplibre`'s
+ * `setDeckModules`/`setPmtilesModules`). Without it the OPFS path's CDN
+ * URL was reachable only by constructing `createGpkgOpfsFormat({
+ * sqliteUrl })` by hand and registering it eagerly -- so a host that
+ * self-hosts sqlite-wasm, or a page whose CSP allows only same-origin
+ * scripts, could not use the lazy descriptor at all.
+ *
+ * It cannot take a *module* the way `setSqlJsModule` does: sqlite-wasm
+ * has to be instantiated inside the worker that owns the sync access
+ * handles, and a module object cannot cross `postMessage`. A URL the
+ * worker will `import()` is the closest equivalent; `spawnWorker`
+ * replaces the blob shim outright, for a host that builds its own worker.
+ *
+ * Call it before the first `probeGpkgPath()`/`load()`. Both honour it, as
+ * does `createGpkgOpfsFormat()`'s own default.
+ *
+ * @param {{ sqliteUrl?: string, spawnWorker?: (() => Worker)|null }} [modules]
+ */
+export function setSqliteWasmModules(modules = {}) {
+  opfsOverrides = { ...opfsOverrides, ...modules };
+}
+
+export function clearSqliteWasmModules() {
+  opfsOverrides = {};
+}
+
+/** The sqlite-wasm URL the OPFS worker should import: an injected one, or
+ *  the pinned CDN default. */
+export function resolveSqliteUrl() {
+  return opfsOverrides.sqliteUrl ?? CDN.sqliteWasm;
+}
+
+/** An injected worker factory, or null to use the blob shim. */
+export function resolveWorkerFactory() {
+  return opfsOverrides.spawnWorker ?? null;
+}
+
 /** @type {any} */
 let testOverride = null;
 

@@ -456,7 +456,7 @@ async function main() {
 
     const plugins = await page.evaluate(() => window.__plugins());
     check(plugins.opfs.memoryFactor === 0 && plugins.opfs.streaming === true, 'the OPFS plugin declares streaming/0');
-    check(plugins.sqljs.memoryFactor === 2.9 && plugins.sqljs.streaming === false, 'the sql.js plugin still declares non-streaming/2.9');
+    check(plugins.sqljs.memoryFactor === 3.0 && plugins.sqljs.streaming === false, 'the sql.js plugin still declares non-streaming/3.0');
 
     // --- 2. a real GeoPackage, written through the real SAHPool --------
     const small = { batches: 8, rowsPerBatch: 50, vertices: 40 };
