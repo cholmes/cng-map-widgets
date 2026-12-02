@@ -53,7 +53,7 @@
 // Every reply reuses the request's `t`, so the host can wait on one
 // message type per request without a correlation table.
 
-import { SAH_HEADER_OFFSET_DATA, sahHeaderName, isSqliteHeader, sqliteDbSize } from './sah-file.js';
+import { SAH_HEADER_OFFSET_DATA, SQLITE_HEADER_BYTES, sahHeaderName, isSqliteHeader, sqliteDbSize } from './sah-file.js';
 
 /**
  * The worker body. Self-contained by necessity (see module doc); the
@@ -195,7 +195,7 @@ function gpkgOpfsWorkerBody() {
         if (entry.kind !== 'file') continue;
         const file = await entry.getFile();
         if (file.size <= SAH_HEADER_OFFSET_DATA) continue;
-        const head = new Uint8Array(await file.slice(0, SAH_HEADER_OFFSET_DATA + 64).arrayBuffer());
+        const head = new Uint8Array(await file.slice(0, SAH_HEADER_OFFSET_DATA + SQLITE_HEADER_BYTES).arrayBuffer());
         if (sahHeaderName(head) !== dbPath) continue;
         const dbHead = head.subarray(SAH_HEADER_OFFSET_DATA);
         if (!isSqliteHeader(dbHead)) continue;
@@ -352,12 +352,14 @@ function gpkgOpfsWorkerBody() {
 
 /**
  * The worker's source text: the pure sah-file.js helpers plus the body,
- * each stringified, with the body invoked. `SAH_HEADER_OFFSET_DATA` is
- * inlined as a `const` because it is a value, not a function.
+ * each stringified, with the body invoked. `SAH_HEADER_OFFSET_DATA` and
+ * `SQLITE_HEADER_BYTES` are inlined as `const`s because they are values,
+ * not functions.
  */
 export function gpkgOpfsWorkerSource() {
   return [
     `const SAH_HEADER_OFFSET_DATA = ${SAH_HEADER_OFFSET_DATA};`,
+    `const SQLITE_HEADER_BYTES = ${SQLITE_HEADER_BYTES};`,
     sahHeaderName.toString(),
     isSqliteHeader.toString(),
     sqliteDbSize.toString(),

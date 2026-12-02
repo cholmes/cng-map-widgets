@@ -129,17 +129,32 @@ export function poolFileBytes(dbPath, dbBytes) {
   return out;
 }
 
-/** `pageCount` pages of 4096 bytes, with SQLite's file header on page 1. */
-export function fakeDatabaseBytes(pageCount = 3, fill = 0x5a) {
+/**
+ * `pageCount` pages of 4096 bytes, with SQLite's file header on page 1.
+ *
+ * The change counter (offset 24) and version-valid-for number (offset 92)
+ * are written EQUAL, as a cleanly-closed database has them -- that is the
+ * condition under which the in-header page count may be believed. Pass
+ * `staleHeader: true` to make them disagree while the page count under-
+ * reports the file, which is the shape that used to produce a silently
+ * truncated download.
+ */
+export function fakeDatabaseBytes(pageCount = 3, fill = 0x5a, opts = {}) {
+  const declaredPages = opts.staleHeader ? 1 : pageCount;
   const bytes = new Uint8Array(pageCount * 4096).fill(fill);
   bytes.set(new TextEncoder().encode('SQLite format 3'), 0);
   bytes[15] = 0;
   bytes[16] = 0x10; // page size 4096
   bytes[17] = 0x00;
-  bytes[28] = (pageCount >>> 24) & 0xff;
-  bytes[29] = (pageCount >>> 16) & 0xff;
-  bytes[30] = (pageCount >>> 8) & 0xff;
-  bytes[31] = pageCount & 0xff;
+  const be32 = (at, v) => {
+    bytes[at] = (v >>> 24) & 0xff;
+    bytes[at + 1] = (v >>> 16) & 0xff;
+    bytes[at + 2] = (v >>> 8) & 0xff;
+    bytes[at + 3] = v & 0xff;
+  };
+  be32(24, 7); // change counter
+  be32(28, declaredPages);
+  be32(92, opts.staleHeader ? 2 : 7); // version-valid-for
   return bytes;
 }
 
@@ -148,7 +163,7 @@ export function fakeDatabaseBytes(pageCount = 3, fill = 0x5a) {
  * module on `globalThis.__fakeSqlite3`, and returns the log the test
  * asserts on.
  *
- * @param {{ pageCount?: number, extraPoolFiles?: number, breakLayout?: boolean, failOnPause?: boolean }} [opts]
+ * @param {{ pageCount?: number, extraPoolFiles?: number, breakLayout?: boolean, failOnPause?: boolean, staleHeader?: boolean }} [opts]
  */
 export function installFakeOpfs(opts = {}) {
   const root = new FakeDirectoryHandle('');
@@ -216,7 +231,7 @@ export function installFakeOpfs(opts = {}) {
             const slot = opaque.entries.get('sahpool-slot-0');
             slot.bytes = poolFileBytes(
               opts.breakLayout ? '/not-the-database.gpkg' : pool.dbPath,
-              fakeDatabaseBytes(opts.pageCount ?? 3),
+              fakeDatabaseBytes(opts.pageCount ?? 3, 0x5a, { staleHeader: opts.staleHeader }),
             );
           }
         },

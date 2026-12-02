@@ -71,7 +71,7 @@ export {
   DEFAULT_CHUNK_BYTES,
 } from './opfs-writer.js';
 export { gpkgOpfsWorkerSource } from './opfs-worker-source.js';
-export { SAH_HEADER_OFFSET_DATA, sahHeaderName, isSqliteHeader, sqliteDbSize } from './sah-file.js';
+export { SAH_HEADER_OFFSET_DATA, SQLITE_HEADER_BYTES, sahHeaderName, isSqliteHeader, sqliteDbSize } from './sah-file.js';
 
 import { createGpkgFormat, SQLJS_CAPABILITIES } from './gpkg-writer.js';
 import { estimateGpkgBytes } from './gpkg-schema.js';

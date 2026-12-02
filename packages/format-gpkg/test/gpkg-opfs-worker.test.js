@@ -236,6 +236,26 @@ test('a chunk size larger than the database sends exactly one chunk', async () =
   assert.equal(finish.bytes, 8192);
 });
 
+test('a stale in-header size does NOT truncate the file: the pool file’s own size wins', async () => {
+  // The hazard: the SQLite file format says the in-header page count is
+  // only valid when the change counter (offset 24) matches the
+  // version-valid-for number (offset 92). `staleHeader` makes them
+  // disagree while the count claims 1 page of a 4-page database. Trusting
+  // it would hand the sink 4,096 of 16,384 bytes and report success --
+  // a silently truncated GeoPackage.
+  const log = installFakeOpfs({ pageCount: 4, staleHeader: true });
+  const worker = await startWorker();
+  worker.send(openMessage());
+  await worker.next('open');
+  worker.send(finishMessage(64 * 1024));
+  const { chunks, finish } = await worker.collect();
+
+  assert.equal(finish.via, 'slice', 'still the chunked path, not a whole-file copy');
+  assert.equal(finish.bytes, 16_384, 'every byte of the database, not the 4,096 the header claimed');
+  assert.equal(chunks[0].byteLength, 16_384);
+  assert.equal(log.exported, 0);
+});
+
 test('an unrecognizable pool layout falls back to exportFile and says so', async () => {
   // `breakLayout` writes the database under a different name, so the
   // worker's name+magic check finds nothing it can trust.
