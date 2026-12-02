@@ -40,6 +40,7 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
+import { runTool } from '../helpers/run-tool.js';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 
@@ -115,7 +116,7 @@ const HARNESS_HTML = `<!doctype html>
 import { download, fileSystemSink, registerFormat, effectiveCeiling, UNBOUNDED_BYTES, memoryFactorOf } from '/packages/extract-core/src/index.js';
 import { boundedExact } from '/packages/extract-core/src/bounded.js';
 import { defaultCeiling } from '/packages/extract-core/src/ceiling.js';
-import { gpkgFormatDescriptor, probeGpkgPath, createGpkgOpfsFormat, createGpkgFormat, loadSqlJs, VFS_DIR_PREFIX } from '/packages/format-gpkg/src/index.js';
+import { gpkgFormatDescriptor, probeGpkgPath, createGpkgOpfsFormat, createGpkgFormat, loadSqlJs, verifySqliteWasmLoads, VFS_DIR_PREFIX } from '/packages/format-gpkg/src/index.js';
 
 const DATASET = { spec: 'cng-dataset/1.0', source: { kind: 'parquet', url: 'https://example.test/d.parquet' } };
 const FILTER = { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' } };
@@ -250,6 +251,22 @@ window.__workerSourceInfo = async () => {
   return probe;
 };
 
+/*
+ * Load the wasm a measurement is about to use, and nothing else.
+ *
+ * The idle baseline has to be taken AFTER this. Sampled before it, the
+ * baseline excludes the SQLite runtime -- 340 KB or 590 KB of wasm plus
+ * its heap -- so every "peak minus idle" silently included a fixed cost
+ * that has nothing to do with output size, and the two paths' fixed
+ * costs differ. That, plus one sample per case, is how the first version
+ * of this script reported a 305 MB run as cheaper than a 153 MB one.
+ */
+window.__warm = async (which) => {
+  if (which === 'sqljs') await loadSqlJs();
+  else await verifySqliteWasmLoads(); // fetches AND instantiates sqlite-wasm
+  return true;
+};
+
 window.__run = async ({ which, filename, batches, rowsPerBatch, vertices, abortAfter }) => {
   const plugin = which === 'opfs'
     ? createGpkgOpfsFormat()
@@ -350,6 +367,75 @@ window.__concurrent = async () => {
   };
 };
 
+/*
+ * One awkward fixture through either writer, for a VALUE-level comparison
+ * of the two.
+ *
+ * The claim the shared schema module exists to make good on is that the
+ * two paths are interchangeable for a given input. What the verifier used
+ * to compare was ogrinfo's -so summary and DuckDB's count(*) plus
+ * sum(ST_Area(geom)) -- no attribute value, ever, over a three-column
+ * fixture of string/float64/geometry. A swapped bind order, a dropped
+ * column, a null coerced differently, a Date, a bigint, a boolean, a
+ * nested value: none would have been caught.
+ *
+ * So: every type that gets special treatment in the encoder, a null in
+ * each of geometry and attribute, and a row wide enough to spill onto an
+ * overflow page.
+ */
+const FIXTURE_SCHEMA = [
+  { name: 'id', type: 'string' },
+  { name: 'n', type: 'int32' },
+  { name: 'big', type: 'int64' },
+  { name: 'flag', type: 'boolean' },
+  { name: 'ts', type: 'timestamp' },
+  { name: 'nested', type: 'string' },
+  { name: 'maybe', type: 'string' },
+  { name: 'wide', type: 'string' },
+  { name: 'geometry', type: 'geometry' },
+];
+
+window.__fixture = async ({ which, filename }) => {
+  const plugin = which === 'opfs' ? createGpkgOpfsFormat() : createGpkgFormat(await loadSqlJs());
+  const handle = await (await opfsRoot()).getFileHandle(filename, { create: true });
+  const sink = await fileSystemSink({ handle });
+  const sinkWriter = await sink.open();
+  const writer = await plugin.open({
+    writer: sinkWriter,
+    schema: FIXTURE_SCHEMA,
+    geometryColumn: 'geometry',
+    crs: 'OGC:CRS84',
+    options: { layerName: 'fixture' },
+    attribution: [],
+  });
+
+  const ids = ['a', 'b', 'c', 'd'];
+  const batch = {
+    rows: 4,
+    columns: {
+      id: ids,
+      n: [0, -1, 2147483647, 7],
+      // Beyond 2^53, so the documented lossy bigint -> Number coercion is
+      // what both paths must agree on, rather than one keeping precision.
+      big: [1n, 9007199254740993n, -5n, 0n],
+      flag: [true, false, true, false],
+      ts: [new Date('2026-12-02T10:11:12.000Z'), new Date(0), null, new Date('1999-01-01T00:00:00.000Z')],
+      nested: [{ k: 'v', deep: [1, { z: null }] }, [1, 2, 3], null, {}],
+      maybe: ['present', null, undefined, ''],
+      // ~40 KB: past SQLite's page size, so the record spills.
+      wide: ['x'.repeat(40000), 'y', '', 'z'.repeat(40000)],
+    },
+    // A null geometry must stay a null geom, not be dropped.
+    geometry: [polygonWkb(40, 1), null, polygonWkb(40, 2), polygonWkb(2000, 3)],
+  };
+  await writer.writeBatch(batch);
+  const result = await writer.close();
+  await sink.close();
+  // warnings is optional on FormatWriter.close()'s result -- the sql.js
+  // path returns none at all.
+  return { rows: result.rows, bytes: result.bytes, warnings: (result.warnings ?? []).map((w) => w.code) };
+};
+
 window.__bytes = (filename) => base64(filename);
 window.__clear = () => clearOpfs();
 window.__plugins = async () => {
@@ -392,14 +478,26 @@ function rendererProcesses() {
 
 /**
  * Peak resident memory of the renderer processes this script started,
- * sampled every 100ms while `fn` runs, alongside the idle reading taken
- * just before it started. The delta is the number worth reading.
+ * sampled every 100ms while `fn` runs, against an idle reading taken just
+ * before it.
+ *
+ * The caller must have WARMED the page's wasm first (`window.__warm`), so
+ * that the SQLite runtime is inside the baseline and not inside the
+ * delta. It is a fixed cost, it differs between the two paths (340 KB of
+ * sql.js against 590 KB of sqlite-wasm, each with its own heap), and
+ * leaving it in the delta put a constant in a number that is supposed to
+ * be per-output-byte.
  *
  * Caveats, so nobody over-reads the table this feeds: RSS is sampled, so
  * a peak between two samples is missed (the same limitation the issue's
  * own Node measurements carry); it includes garbage V8 has not returned
  * to the OS yet, which on this harness means the synthetic WKB each batch
- * allocates; and macOS memory compression makes large readings read low.
+ * allocates; macOS memory compression makes large readings read low; and
+ * one more fixed cost stays inside the window for the OPFS path only --
+ * its worker, and so its wasm heap, is created inside `__run` and cannot
+ * be warmed, because each download gets its own.
+ *
+ * A single run of this is not evidence. The caller takes a median.
  */
 async function withRssSampling(ignoredPid, fn, preexisting) {
   let peak = 0;
@@ -430,7 +528,7 @@ function writeTemp(name, base64Bytes) {
 
 /** `ogrinfo -al -so`, normalized enough to compare two writers' output. */
 function ogrSummary(file) {
-  const out = execFileSync('ogrinfo', ['-al', '-so', file]).toString();
+  const out = runTool('ogrinfo', ['-al', '-so', file]);
   return out
     .split('\n')
     .filter((l) => !/^INFO: Open of|^Layer SRS WKT|^using driver|^\s*$/.test(l))
@@ -438,9 +536,26 @@ function ogrSummary(file) {
     .join('\n');
 }
 
+/**
+ * Every value of the awkward fixture, as DuckDB reads it back. This is
+ * the comparison that was missing: `duckdbCount` below looks only at
+ * count(*) and the summed area, so no attribute value was ever compared
+ * between the two writers.
+ *
+ * `md5` of the wide column rather than the column, so a 40 KB cell does
+ * not have to be diffed by eye when this fails.
+ */
+function fixtureRows(file) {
+  const sql =
+    'INSTALL spatial; LOAD spatial; ' +
+    "SELECT id, n, big, flag, ts, nested, maybe, md5(wide) AS wide_md5, length(wide) AS wide_len, " +
+    `coalesce(ST_AsText(geom), '<null geom>') AS geom FROM ST_Read('${file}', layer='fixture') ORDER BY id;`;
+  return runTool('duckdb', ['-csv', '-c', sql]).trim();
+}
+
 function duckdbCount(file) {
   const sql = `INSTALL spatial; LOAD spatial; SELECT count(*)::VARCHAR || '|' || round(sum(ST_Area(geom))::DOUBLE, 9)::VARCHAR FROM ST_Read('${file}');`;
-  return execFileSync('duckdb', ['-noheader', '-list', '-c', sql]).toString().trim();
+  return runTool('duckdb', ['-noheader', '-list', '-c', sql]).trim();
 }
 
 const fmtMB = (b) => (b === null ? 'n/a' : `${(b / 1024 ** 2).toFixed(1)} MB`);
@@ -533,7 +648,7 @@ async function main() {
     const opfsFile = writeTemp('opfs-path.gpkg', await page.evaluate(() => window.__bytes('opfs-path.gpkg')));
     if (HAS_OGRINFO) {
       const info = ogrSummary(opfsFile);
-      check(/GPKG|GeoPackage/.test(execFileSync('ogrinfo', [opfsFile]).toString()), 'ogrinfo opens it as a GeoPackage');
+      check(/GPKG|GeoPackage/.test(runTool('ogrinfo', [opfsFile])), 'ogrinfo opens it as a GeoPackage');
       check(/Feature Count: 400/.test(info), `ogrinfo counts 400 features\n${info}`);
       check(/Geometry: Polygon/.test(info), 'ogrinfo reports a Polygon layer');
       check(/Extent: /.test(info), 'ogrinfo reports an extent, so gpkg_contents was patched at close');
@@ -562,6 +677,35 @@ async function main() {
     }
     if (HAS_DUCKDB) {
       check(duckdbCount(opfsFile) === duckdbCount(sqljsFile), `both writers produce the same rows and geometry (${duckdbCount(opfsFile)} vs ${duckdbCount(sqljsFile)})`);
+    }
+
+    // --- 3b. the two writers agree on VALUES, not just on counts -------
+    await page.evaluate(() => window.__clear());
+    const fixOpfs = await page.evaluate(() => window.__fixture({ which: 'opfs', filename: 'fixture-opfs.gpkg' }));
+    const fixSqljs = await page.evaluate(() => window.__fixture({ which: 'sqljs', filename: 'fixture-sqljs.gpkg' }));
+    console.log('\nfixture:', JSON.stringify({ opfs: fixOpfs, sqljs: fixSqljs }));
+    check(fixOpfs.rows === 4 && fixSqljs.rows === 4, `both writers wrote the fixture (${fixOpfs.rows}, ${fixSqljs.rows})`);
+    check(fixOpfs.warnings.length === 0, `the fixture went through the chunked path (${JSON.stringify(fixOpfs.warnings)})`);
+    const fixOpfsFile = writeTemp('fixture-opfs.gpkg', await page.evaluate(() => window.__bytes('fixture-opfs.gpkg')));
+    const fixSqljsFile = writeTemp('fixture-sqljs.gpkg', await page.evaluate(() => window.__bytes('fixture-sqljs.gpkg')));
+    if (HAS_OGRINFO) {
+      check(
+        ogrSummary(fixOpfsFile) === ogrSummary(fixSqljsFile),
+        `the two writers declare the same schema for the awkward fixture\n--- opfs ---\n${ogrSummary(fixOpfsFile)}\n--- sql.js ---\n${ogrSummary(fixSqljsFile)}`,
+      );
+    }
+    if (HAS_DUCKDB) {
+      const opfsRows = fixtureRows(fixOpfsFile);
+      const sqljsRows = fixtureRows(fixSqljsFile);
+      check(
+        opfsRows === sqljsRows,
+        `the two writers produce IDENTICAL VALUES for nulls, a Date, a bigint past 2^53, a boolean, a nested value and a 40 KB row\n--- opfs ---\n${opfsRows}\n--- sql.js ---\n${sqljsRows}`,
+      );
+      // ...and not identically empty, which would pass the line above.
+      check(/9007199254740992|9007199254740993/.test(opfsRows), `the bigint column really is there (${opfsRows.split('\n')[1] ?? ''})`);
+      check(/2026-12-02/.test(opfsRows), 'the Date column really is there');
+      check(/"k":"v"|k.{0,3}:.{0,3}v/.test(opfsRows), 'the nested column really is there, as JSON text');
+      check(opfsRows.split('\n').length === 5, `4 rows plus a header (got ${opfsRows.split('\n').length})`);
     }
 
     // --- 4. an aborted download leaves no quota behind -----------------
@@ -642,73 +786,128 @@ async function main() {
       const SIZES = [
         { label: 'half', batches: 10, rowsPerBatch: 50, vertices: 20000 },
         { label: 'full', batches: 20, rowsPerBatch: 50, vertices: 20000 },
-        // `--large`: ~1.2 GB, the OPFS path only, in a PERSISTENT
-        // browser profile. This is the size the whole change is for --
-        // more than three times what the sql.js path's own ceiling allows
-        // (~353 MiB) -- so there is nothing to compare it against; it
-        // either completes or it does not.
-        //
-        // The persistent profile is not incidental: measured on
-        // 2026-11-30, a Playwright *ephemeral* context refuses OPFS
-        // writes past ~1.05 GB with `QuotaExceededError` while reporting
-        // a 10 GiB quota, where a real profile took 6.4 GB without
-        // complaint. Running this case in the default context measures
-        // Playwright, not this writer.
+        // `--large`: ~1.2 GB, the OPFS path only. This is the size the
+        // whole change is for -- more than three times what the sql.js
+        // path's own ceiling allows -- so there is nothing to compare it
+        // against; it either completes or it does not.
         ...(large ? [{ label: 'large', batches: 80, rowsPerBatch: 50, vertices: 20000, opfsOnly: true }] : []),
       ];
-      for (const size of SIZES) {
-        for (const which of size.opfsOnly ? ['opfs'] : ['opfs', 'sqljs']) {
-          // A FRESH page (and renderer) per measurement: otherwise the
-          // previous run's not-yet-returned memory becomes this run's
-          // "idle" baseline, which is how the first version of this
-          // script reported a 305 MB OPFS run as costing LESS than a 153
-          // MB one.
-          const measurePage = size.opfsOnly ? await newPersistentHarnessPage() : await newHarnessPage();
-          await measurePage.evaluate(() => window.__clear());
-          const { value, peakRss, baselineRss } = await withRssSampling(
-            null,
-            () => measurePage.evaluate((o) => window.__run(o), { which, filename: `measure-${which}.gpkg`, batches: size.batches, rowsPerBatch: size.rowsPerBatch, vertices: size.vertices }),
-            preexistingChrome,
-          );
-          const profileDir = measurePage.__profileDir;
-          await measurePage.context().close();
-          if (profileDir) fs.rmSync(profileDir, { recursive: true, force: true });
-          await new Promise((r) => setTimeout(r, 1500)); // let the renderer process actually exit
-          measurements.push({
-            ...value, which, sizeLabel: size.label, peakRss, baselineRss,
-            deltaRss: peakRss && baselineRss ? peakRss - baselineRss : null,
-          });
-          console.log(
-            `\nmeasure ${which} (${size.label}): output ${fmtMB(value.bytes)}, peak RSS ${fmtMB(peakRss)} ` +
-              `(idle ${fmtMB(baselineRss)}, delta ${fmtMB(peakRss - baselineRss)}), ` +
-              `${value.elapsedMs.toFixed(0)}ms, error ${JSON.stringify(value.error)}`,
-          );
-          check(value.error === null, `measurement run (${which}, ${size.label}) succeeded`);
-        }
-      }
 
-      console.log('\n| path | output | idle renderer RSS | peak renderer RSS | peak-idle | (peak-idle)/output | wall |');
-      console.log('|---|---|---|---|---|---|---|');
+      // EVERY measurement runs in a throwaway PERSISTENT profile, and
+      // that is not a detail.
+      //
+      // Measured 2026-12-02, same code, same 305.7 MB of output, the
+      // browser context the only difference: 6,361 ms in a Playwright
+      // ephemeral context against 1,756 ms in a persistent profile. The
+      // ephemeral context's OPFS charges roughly 3.6x per write, so a
+      // throughput measured there is a measurement of Playwright. That is
+      // how the figure "the OPFS path writes at ~47 MB/s, a fifth of
+      // sql.js's speed" came about -- it was never a property of this
+      // writer. (The same context also refuses OPFS writes past ~1.05 GB
+      // while reporting a 10 GiB quota, which is how the ephemeral
+      // context's effect was first noticed.) The `ephemeral` row below
+      // keeps that artifact on the record rather than in the prose.
+      //
+      // REPEATS, likewise: the idle baseline alone varies by a hundred MB
+      // or more between runs, so a single sample cannot carry a claim.
+      // The tables report medians.
+      const REPEATS = 3;
+      const median = (xs) => {
+        const s = [...xs].sort((a, b) => a - b);
+        return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+      };
+
+      /** One measured run in its own fresh page, profile and renderer. */
+      const runOnce = async (which, size, { ephemeral = false } = {}) => {
+        // A FRESH page (and renderer) per measurement: otherwise the
+        // previous run's not-yet-returned memory becomes this run's
+        // "idle" baseline, which is how the first version of this
+        // script reported a 305 MB OPFS run as costing LESS than a 153
+        // MB one.
+        const measurePage = ephemeral ? await newHarnessPage() : await newPersistentHarnessPage();
+        await measurePage.evaluate(() => window.__clear());
+        // Warm the wasm BEFORE the baseline is taken, so the SQLite
+        // runtime is a fixed cost inside the baseline rather than a
+        // constant inside every delta.
+        await measurePage.evaluate((w) => window.__warm(w), which);
+        const { value, peakRss, baselineRss } = await withRssSampling(
+          null,
+          () => measurePage.evaluate((o) => window.__run(o), { which, filename: `measure-${which}.gpkg`, batches: size.batches, rowsPerBatch: size.rowsPerBatch, vertices: size.vertices }),
+          preexistingChrome,
+        );
+        const profileDir = measurePage.__profileDir;
+        await measurePage.context().close();
+        if (profileDir) fs.rmSync(profileDir, { recursive: true, force: true });
+        await new Promise((r) => setTimeout(r, 1500)); // let the renderer process actually exit
+        check(value.error === null, `measurement run (${which}, ${size.label}${ephemeral ? ', ephemeral' : ''}) succeeded: ${JSON.stringify(value.error)}`);
+        return { ...value, peakRss, baselineRss, deltaRss: peakRss && baselineRss ? peakRss - baselineRss : null };
+      };
+
+      const collect = async (which, size, opts = {}) => {
+        const runs = [];
+        for (let i = 0; i < REPEATS; i++) runs.push(await runOnce(which, size, opts));
+        const row = {
+          which,
+          sizeLabel: size.label + (opts.ephemeral ? ' (ephemeral)' : ''),
+          ephemeral: !!opts.ephemeral,
+          bytes: median(runs.map((r) => r.bytes)),
+          deltaRss: median(runs.map((r) => r.deltaRss ?? 0)),
+          baselineRss: median(runs.map((r) => r.baselineRss ?? 0)),
+          elapsedMs: median(runs.map((r) => r.elapsedMs)),
+          runs: runs.map((r) => ({ deltaRss: r.deltaRss, elapsedMs: Math.round(r.elapsedMs) })),
+        };
+        console.log(
+          `\nmeasure ${which} (${row.sizeLabel}), median of ${REPEATS}: output ${fmtMB(row.bytes)}, ` +
+            `peak-idle ${fmtMB(row.deltaRss)} (idle ${fmtMB(row.baselineRss)}), ${row.elapsedMs.toFixed(0)}ms, ` +
+            `${((row.bytes / 1024 ** 2) / (row.elapsedMs / 1000)).toFixed(0)} MB/s\n  runs: ${JSON.stringify(row.runs)}`,
+        );
+        measurements.push(row);
+        return row;
+      };
+
+      for (const size of SIZES) {
+        for (const which of size.opfsOnly ? ['opfs'] : ['opfs', 'sqljs']) await collect(which, size);
+      }
+      // The artifact, kept on the record: the same size through the same
+      // code in Playwright's ephemeral context.
+      const fullSize = SIZES.find((s) => s.label === 'full');
+      if (fullSize) await collect('opfs', fullSize, { ephemeral: true });
+
+      console.log('\n| path | profile | output | idle renderer RSS | peak-idle | (peak-idle)/output | wall | MB/s |');
+      console.log('|---|---|---|---|---|---|---|---|');
       for (const m of measurements) {
         const ratio = m.deltaRss && m.bytes ? (m.deltaRss / m.bytes).toFixed(2) + 'x' : 'n/a';
+        const mbs = ((m.bytes / 1024 ** 2) / (m.elapsedMs / 1000)).toFixed(0);
         console.log(
-          `| ${m.which} | ${fmtMB(m.bytes)} | ${fmtMB(m.baselineRss)} | ${fmtMB(m.peakRss)} | ` +
-            `${fmtMB(m.deltaRss)} | ${ratio} | ${(m.elapsedMs / 1000).toFixed(1)} s |`,
+          `| ${m.which} | ${m.ephemeral ? 'ephemeral' : 'persistent'} | ${fmtMB(m.bytes)} | ${fmtMB(m.baselineRss)} | ` +
+            `${fmtMB(m.deltaRss)} | ${ratio} | ${(m.elapsedMs / 1000).toFixed(1)} s | ${mbs} |`,
         );
       }
+      console.log(`\n(medians of ${REPEATS} runs each, every run in its own fresh page and profile, wasm warmed before the idle sample)`);
 
       // The slope: how many bytes of peak memory each extra output byte
-      // cost, between the two sizes.
+      // cost, between the two sizes. This, not any single row, is the
+      // claim -- a writer that holds its whole output costs memory in
+      // proportion to it, and a writer that streams to storage does not.
       const slopes = {};
       for (const which of ['opfs', 'sqljs']) {
         const half = measurements.find((m) => m.which === which && m.sizeLabel === 'half');
         const full = measurements.find((m) => m.which === which && m.sizeLabel === 'full');
         if (!half?.deltaRss || !full?.deltaRss) continue;
         slopes[which] = (full.deltaRss - half.deltaRss) / (full.bytes - half.bytes);
-        console.log(`\nslope (${which}): ${slopes[which].toFixed(2)} bytes of peak memory per output byte, between ${fmtMB(half.bytes)} and ${fmtMB(full.bytes)}`);
+        console.log(`slope (${which}): ${slopes[which].toFixed(2)} bytes of peak memory per output byte, between ${fmtMB(half.bytes)} and ${fmtMB(full.bytes)}`);
       }
       if (typeof slopes.opfs === 'number' && typeof slopes.sqljs === 'number') {
         check(slopes.opfs < slopes.sqljs, `the OPFS path's memory grows more slowly with output size than sql.js's (${slopes.opfs.toFixed(2)} vs ${slopes.sqljs.toFixed(2)} bytes per output byte)`);
+      }
+
+      // And the throughput claim, which was wrong in the other direction.
+      const persistentFull = measurements.find((m) => m.which === 'opfs' && m.sizeLabel === 'full');
+      const ephemeralFull = measurements.find((m) => m.which === 'opfs' && m.ephemeral);
+      if (persistentFull && ephemeralFull) {
+        const factor = ephemeralFull.elapsedMs / persistentFull.elapsedMs;
+        console.log(`\nthe same code is ${factor.toFixed(1)}x slower in Playwright's ephemeral context than in a real profile`);
+        check(factor > 1.5, `the ephemeral context's OPFS is measurably slower, so a throughput measured there is not this writer's (${factor.toFixed(1)}x)`);
       }
     }
 
