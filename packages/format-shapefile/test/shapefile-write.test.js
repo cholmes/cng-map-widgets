@@ -36,10 +36,14 @@ function wkbPoint(x, y) {
 }
 
 async function writeToTmpZip(batches, options = {}) {
-  const format = createShapefileFormat();
-  let written;
+  // The writer streams: `write` is called once per ZIP chunk now, not
+  // once with the whole archive. Every assertion below is on the
+  // concatenation, which is the file a user gets.
+  const format = createShapefileFormat(options.format ?? { backend: 'node' });
+  /** @type {Uint8Array[]} */
+  const chunks = [];
   const ctx = {
-    writer: { write: (buf) => { written = buf; }, close: async () => {} },
+    writer: { write: (buf) => { chunks.push(buf); }, close: async () => {} },
     schema: options.schema ?? [],
     geometryColumn: 'geometry',
     crs: options.crs ?? 'EPSG:4326',
@@ -51,8 +55,8 @@ async function writeToTmpZip(batches, options = {}) {
   const result = await writer.close();
   const dir = mkdtempSync(join(tmpdir(), 'cng-shp-'));
   const path = join(dir, `${options.options?.layerName ?? 'features'}.shp.zip`);
-  writeFileSync(path, Buffer.from(written));
-  return { ...result, path };
+  writeFileSync(path, Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))));
+  return { ...result, path, chunkCount: chunks.length };
 }
 
 test('shapefile format: Point layer -- ogrinfo opens the .shp.zip directly, feature count/geometry/CRS/attributes correct', async () => {

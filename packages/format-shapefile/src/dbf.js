@@ -69,12 +69,19 @@ function formatValue(value, spec, warnings, fieldName) {
   return text.padStart(spec.length, ' ');
 }
 
+/** The byte that ends a .dbf file. */
+export const DBF_EOF = 0x1a;
+
 /**
- * @param {{ name: string, schemaType: string }[]} columns
- * @param {unknown[][]} rows - one array of raw values per row, in `columns` order.
- * @returns {{ bytes: Uint8Array, warnings: { code: string, message: string, context?: object }[] }}
+ * The field descriptors for a set of columns, decided from the DECLARED
+ * column types alone -- never from the values. That is what lets the
+ * streaming writer emit a correct .dbf header without having seen a row:
+ * the only header field a row can change is the record count.
+ *
+ * @param {readonly { name: string, schemaType: string }[]} columns
+ * @returns {{ fields: { name: string, type: 'C'|'N'|'F'|'L'|'D', length: number, decimals: number }[], warnings: { code: string, message: string, context?: object }[] }}
  */
-export function writeDbf(columns, rows) {
+export function dbfFields(columns) {
   const warnings = [];
   const used = new Set();
   const fields = columns.map((c) => {
@@ -82,12 +89,30 @@ export function writeDbf(columns, rows) {
     if (truncated) warnings.push({ code: 'shapefile-field-name-truncated', message: `Column "${c.name}" was renamed to "${name}" to fit dBase's 10-character field-name limit.`, context: { original: c.name, renamed: name } });
     return { ...dbfFieldSpec(c.schemaType), name };
   });
+  return { fields, warnings };
+}
 
-  const recordLength = 1 + fields.reduce((sum, f) => sum + f.length, 0); // 1 byte: deletion flag
-  const headerLength = 32 + fields.length * 32 + 1;
-  const numRecords = rows.length;
+/** 1 byte of deletion flag + every field's width. @param {readonly { length: number }[]} fields */
+export function dbfRecordLength(fields) {
+  return 1 + fields.reduce((sum, f) => sum + f.length, 0);
+}
 
-  const buf = new Uint8Array(headerLength + numRecords * recordLength + 1);
+/** @param {readonly { length: number }[]} fields */
+export function dbfHeaderLength(fields) {
+  return 32 + fields.length * 32 + 1;
+}
+
+/**
+ * The .dbf header: 32 fixed bytes, one 32-byte descriptor per field, a
+ * terminator. `numRecords` is the one value only the end of the run knows.
+ *
+ * @param {readonly { name: string, type: string, length: number, decimals: number }[]} fields
+ * @param {number} numRecords
+ * @returns {Uint8Array}
+ */
+export function dbfHeader(fields, numRecords) {
+  const headerLength = dbfHeaderLength(fields);
+  const buf = new Uint8Array(headerLength);
   const view = new DataView(buf.buffer);
 
   buf[0] = 0x03; // dBase III, no memo
@@ -97,32 +122,66 @@ export function writeDbf(columns, rows) {
   buf[3] = now.getUTCDate();
   view.setUint32(4, numRecords, true);
   view.setUint16(8, headerLength, true);
-  view.setUint16(10, recordLength, true);
+  view.setUint16(10, dbfRecordLength(fields), true);
   buf[29] = 0x08; // "language driver id" byte; paired with a sidecar .cpg "UTF-8" file (GDAL's documented modern convention) rather than a legacy codepage number
 
   let offset = 32;
+  const encoder = new TextEncoder();
   for (const f of fields) {
-    const nameBytes = new TextEncoder().encode(f.name).slice(0, 10);
-    buf.set(nameBytes, offset);
+    buf.set(encoder.encode(f.name).slice(0, 10), offset);
     buf[offset + 11] = f.type.charCodeAt(0);
     buf[offset + 16] = f.length;
     buf[offset + 17] = f.decimals;
     offset += 32;
   }
   buf[offset] = 0x0d; // field descriptor terminator
-  offset += 1;
+  return buf;
+}
 
-  for (const row of rows) {
-    buf[offset] = 0x20; // not deleted
-    offset += 1;
-    for (let i = 0; i < fields.length; i++) {
-      const text = formatValue(row[i], fields[i], warnings, fields[i].name);
-      const bytes = new TextEncoder().encode(text);
-      buf.set(bytes.slice(0, fields[i].length), offset);
-      offset += fields[i].length;
-    }
+/**
+ * One fixed-width .dbf record. Appends to `warnings` for a value that did
+ * not survive dBase's types intact (a clamped number, a dropped
+ * time-of-day).
+ *
+ * @param {readonly { name: string, type: string, length: number, decimals: number }[]} fields
+ * @param {readonly unknown[]} values - in `fields` order
+ * @param {{ code: string, message: string, context?: object }[]} warnings
+ * @returns {Uint8Array}
+ */
+export function dbfRecord(fields, values, warnings) {
+  const buf = new Uint8Array(dbfRecordLength(fields));
+  buf[0] = 0x20; // not deleted
+  let offset = 1;
+  const encoder = new TextEncoder();
+  for (let i = 0; i < fields.length; i++) {
+    const text = formatValue(values[i], fields[i], warnings, fields[i].name);
+    buf.set(encoder.encode(text).slice(0, fields[i].length), offset);
+    offset += fields[i].length;
   }
-  buf[offset] = 0x1a; // EOF marker
+  return buf;
+}
+
+/**
+ * The whole table in one buffer. Kept for callers that already have every
+ * row in memory; the format plugin uses the three pieces above instead.
+ *
+ * @param {{ name: string, schemaType: string }[]} columns
+ * @param {unknown[][]} rows - one array of raw values per row, in `columns` order.
+ * @returns {{ bytes: Uint8Array, warnings: { code: string, message: string, context?: object }[] }}
+ */
+export function writeDbf(columns, rows) {
+  const { fields, warnings } = dbfFields(columns);
+  const recordLength = dbfRecordLength(fields);
+  const header = dbfHeader(fields, rows.length);
+
+  const buf = new Uint8Array(header.length + rows.length * recordLength + 1);
+  buf.set(header, 0);
+  let offset = header.length;
+  for (const row of rows) {
+    buf.set(dbfRecord(fields, row, warnings), offset);
+    offset += recordLength;
+  }
+  buf[offset] = DBF_EOF;
 
   return { bytes: buf, warnings };
 }
