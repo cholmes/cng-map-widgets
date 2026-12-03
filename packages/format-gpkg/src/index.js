@@ -48,7 +48,7 @@
 // `load()` awaits the same cached probe, so calling it is an
 // optimization, never a correctness requirement.
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 
 export { createGpkgFormat, SQLJS_CAPABILITIES } from './gpkg-writer.js';
 export { estimateGpkgBytes } from './gpkg-schema.js';

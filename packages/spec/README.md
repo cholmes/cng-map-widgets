@@ -44,7 +44,7 @@ import { buildArea, normalizeName } from '@cngeo/spec';
 ```
 
 From npm: `npm i @cngeo/spec`, or the CDN form —
-`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js'`.
+`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js'`.
 The module code never changes between those; only the specifier does.
 
 ## Size
@@ -443,7 +443,7 @@ it is the package that can throw most of them.
 
 | export | notes |
 |---|---|
-| `VERSION` | `'0.4.0'`. |
+| `VERSION` | `'0.5.0'`. |
 
 ---
 

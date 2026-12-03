@@ -81,7 +81,7 @@ renders the attribution line, with zero console errors.
 
 <!-- Plain ESM, no bundler. These point at this repo's own packages/. From
      npm instead, this block is the only thing that changes: swap each line
-     for https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.4.0/src/index.js -->
+     for https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.5.0/src/index.js -->
 <script type="importmap">
 {
   "imports": {
@@ -196,13 +196,13 @@ Those URLs track whatever is on `main`. For anything you care about, pin a
 tag — same files, reproducible:
 
 ```
-https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.4.0/packages/geocoder-core/src/index.js
+https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/geocoder-core/src/index.js
 ```
 
 or the npm release, by the same CDN:
 
 ```
-https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.4.0/src/index.js
+https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js
 ```
 
 ### 3. In Node, or inside a bundler

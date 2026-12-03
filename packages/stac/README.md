@@ -19,9 +19,9 @@ In a page with no build step, an import map. `@cngeo/stac` imports
 <script type="importmap">
 {
   "imports": {
-    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js",
-    "@cngeo/extract-core":  "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.4.0/src/index.js",
-    "@cngeo/stac":          "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.4.0/src/index.js"
+    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js",
+    "@cngeo/extract-core":  "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.5.0/src/index.js",
+    "@cngeo/stac":          "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.5.0/src/index.js"
   }
 }
 </script>
