@@ -3,7 +3,7 @@
 For AI agents and anyone who wants the facts without the prose. Every snippet
 here is executed against live published data by
 [`docs/verify-snippets.mjs`](docs/verify-snippets.mjs)
-(`node docs/verify-snippets.mjs agents widgets`). If you change a snippet,
+(`node docs/verify-snippets.mjs agents widgets iceberg`). If you change a snippet,
 change it there too. The few lines that need a browser — a control on a map —
 say which Playwright script covers them.
 
@@ -38,6 +38,15 @@ And, since 0.4.0, for **showing** data rather than extracting it:
    files that each cover a span of time. `@cngeo/timeline` decides which
    chunks a view needs; a chunk *format* reads them.
 
+And, since 0.5.0-dev, for **tables with a history**:
+
+8. An **Apache Iceberg** table is a `metadata.json` plus manifests plus
+   Parquet data files on object storage. `@cngeo/stac` reads it over range
+   requests (through [icebird](https://github.com/hyparam/icebird), MIT),
+   emits GeoJSON, and lists the table's **snapshots** so a map can travel
+   through its commits. It is a drawable `LayerSpec` kind (`iceberg`), and
+   `IcebergControl` is the panel that opens one and picks the snapshot.
+
 Live catalogs you can use right now:
 
 ```
@@ -46,6 +55,19 @@ GB  https://data.source.coop/portolan-mirrors/geoboundaries-catalog/names/index.
 OV  https://data.source.coop/portolan-mirrors/cn-gazetteer-overture/names/index.json
     5,604,021 names, 5 levels, multilingual, ODbL-1.0 SHARE-ALIKE, 409 MB index
     (range path) + a 12.9 MB eager "prominent" subset
+```
+
+Live **Iceberg** tables you can use right now — seven format-version 3 tables
+written by iceberg-go, described with the Portolan STAC Iceberg extension:
+
+```
+https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json
+  snapshots_basic              20,000 points, 3 append snapshots, 3 files
+  snapshots_schema_evolution    2,374 polygons, 4 snapshots, 5 schemas
+  geometry_crs                  geometry(EPSG:4269)
+  geometry_default_crs          a geo type with no CRS -- means OGC:CRS84
+  geography                     a geography column, and NO file bounds
+  hilbert_sorted / _unsorted   20,000 points in 1 and in 8 files
 ```
 
 ---
@@ -78,9 +100,17 @@ so `stac` is a line only on a page that imports it — and it brings
 with no timeline can leave its line out, and a page with one that leaves it
 out fails then, not at load.
 
-deck.gl, PMTiles, the layer panel and MiniSearch are **not** import-map
-lines: like hyparquet, each loads from a pinned URL the first time it is
-needed (deck.gl from a bundle shipped inside `@cngeo/maplibre`).
+`@cngeo/stac` is a line on a page with an **`iceberg`** layer even if the
+page never imports it by name: `@cngeo/maplibre` imports it itself, lazily,
+the first time such a layer is added — the same arrangement as
+`@cngeo/timeline`, and it fails the same way (when the layer is added, not
+at load).
+
+deck.gl, PMTiles, the layer panel, MiniSearch, **icebird** and **proj4** are
+**not** import-map lines: like hyparquet, each loads from a pinned URL the
+first time it is needed (deck.gl from a bundle shipped inside
+`@cngeo/maplibre`; icebird from five pinned esm.sh modules the first time a
+table is opened; proj4 only for a table in a projected CRS).
 
 Do **not** add `hyparquet` to that map. The packages `import()` it themselves
 from pinned absolute CDN URLs (`src/cdn.js` in each). The packages are on
@@ -143,6 +173,17 @@ host injects its own copy, once, before first use:
 import MiniSearch from 'minisearch';                       // 7.2.0
 import { setMinisearchModules } from '@cngeo/stac';
 setMinisearchModules({ MiniSearch });                      // catalog search (recipe 8)
+
+// Iceberg (recipe 10). icebird 0.10.0, and FIVE modules, not one: the
+// package entry plus the three deeper ones the per-file read path needs and
+// the BigInt-preserving JSON parser. `ICEBIRD_REQUIRED_EXPORTS` is the list.
+import * as icebird from 'icebird';
+import { readDataFile } from 'icebird/src/read.js';
+import { splitManifestEntries } from 'icebird/src/manifest.js';
+import { fetchDeleteMaps } from 'icebird/src/fetch.js';
+import { parseIcebergJson } from 'icebird/src/json.js';
+import { setIcebirdModules } from '@cngeo/stac';
+setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
 
 // In a browser bundle, from @cngeo/maplibre (each exercised by that package's unit tests):
 //   setDeckModules(deckStack)                 deck.gl 9.4.2 + deck.gl-raster, ONE copy on the page
@@ -693,11 +734,12 @@ records the assumption), `UPLOAD_TOO_LARGE`, `UPLOAD_UNSUPPORTED_FORMAT`,
 
 ---
 
-## The map widgets (recipes 6–9)
+## The map widgets (recipes 6–10)
 
-Four widgets, each a headless half you can run anywhere and a MapLibre
+Five widgets, each a headless half you can run anywhere and a MapLibre
 control that drives it. The headless halves below are executed by
-`node docs/verify-snippets.mjs widgets`; a control needs a browser, and is
+`node docs/verify-snippets.mjs widgets` (and, for recipe 10,
+`… verify-snippets.mjs iceberg`); a control needs a browser, and is
 driven by the `examples/*/verify.mjs` named beside it (the manager methods
 shown with it are covered by `@cngeo/maplibre`'s unit tests, on a stand-in
 map).
@@ -711,7 +753,7 @@ A `LayerSpec` is plain JSON: `{ spec: 'cng-layer/1.0', id, title, kind,
 source, style?, bbox?, attribution[], group? }` (`group` is carried on the
 spec for a host's own use; the shipped layer panel does not group by it).
 `kind` is one of
-`pmtiles-vector`, `cog`, `geojson`, `timeline` (drawable), `scenes` (a
+`pmtiles-vector`, `cog`, `geojson`, `iceberg`, `timeline` (drawable), `scenes` (a
 collection of imagery: not one picture, so it is *searched* — recipe 7 — and
 each scene found becomes a `cog`), `table` and `unsupported` (nothing to
 draw). `add()` rejects the last three with `LAYER_UNSUPPORTED`.
@@ -1033,6 +1075,165 @@ Hard rules:
 - A page with a timeline needs `@cngeo/timeline` in its import map (see
   Setup). It fails when the layer is added, not at load, without it.
 
+## Recipe 10 — an Apache Iceberg table, and its history
+
+A published Iceberg table is `metadata.json` + manifests + Parquet files on
+object storage, which is a cloud-native dataset like any other here: no
+server, no catalog service, range requests only. What Iceberg adds is a
+**history** — every commit is a snapshot you can read — and **manifests**,
+which carry each data file's row count, byte size and, in format-version 3,
+its geometry's bounding box. Those bounds are what makes a large table
+usable: a file the view cannot touch is never opened.
+
+The reader is [icebird](https://github.com/hyparam/icebird) (MIT, hyparam),
+fetched lazily from pinned esm.sh URLs the first time a table is opened.
+
+```js
+import { openIcebergTable } from '@cngeo/stac';
+
+const table = await openIcebergTable(
+  'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json',
+);
+
+table.formatVersion;        // 3
+table.snapshots;            // newest first, `current` flagged -- a time-travel picker
+table.snapshots[0];         // { id, timestamp, operation, rows, files, current, schemaId, sequence }
+table.rowCount();           // 20000  (of the current snapshot, from its summary)
+table.currentSnapshotId;    // '2423705212070091269' -- a STRING, always
+
+const schema = table.schema();
+schema.geometry;            // { id, name: 'geometry', type, crs: 'OGC:CRS84', required }
+schema.fields;              // every column, with its Iceberg type as text
+
+table.stats;                // { requests: 1, bytes: 3769 } -- ALL of the above is one read
+table.close();
+```
+
+`openIcebergTable` takes the **`metadata.json`**, not the table folder. For
+a folder, a STAC document or anything a user typed, see `resolveIcebergInput`
+below.
+
+### Reading features, and being told what you got
+
+```js
+const { files } = await table.files();   // the manifests; no data file opened
+files[0];        // { url, rows, bytes, bbox }  -- bbox is in the TABLE's CRS, or null
+
+const fc = await table.features({ limit: 200, fields: ['id', 'feature_name'] });
+fc.type;                  // 'FeatureCollection' -- lon/lat, whatever the table's CRS
+fc.complete;              // false
+fc.reason;                // 'the first 200 features of the table, stopped at the limit'
+fc.counts;                // { features: 200, rowsScanned: 200, rowsAvailable: 20000,
+                          //   filesRead: 1, filesSelected: 3, filesTotal: 3,
+                          //   filesPruned: 0, outsideBbox: 0, droppedFeatures: 0 }
+fc.read;                  // { requests: 1, bytes: 148830 } -- what THIS call spent
+fc.crs;                   // 'OGC:CRS84'; `reprojectedFrom` names a transform, if one ran
+
+// A bbox narrows it, and whole files go with no data request at all.
+const box = await table.features({ limit: 500, bbox: [-160, 18, -154, 23] });
+box.features.length;      // 18
+box.complete;             // true  <- under the limit, so this IS every feature in the box
+await table.extent();     // [w, s, e, n] of the whole table, from the manifests
+```
+
+**`complete: false` means what you have is a sample.** Say so in the UI. A
+feature count that is really a row limit is the one bug this reader could
+ship that nobody would notice, which is why it is a field and not a warning.
+
+### One URL, four shapes
+
+```js
+import { resolveIcebergInput, layersFromCollection } from '@cngeo/stac';
+
+// A STAC collection with an Iceberg asset -> one table.
+(await resolveIcebergInput(COLLECTION_URL)).kind;    // 'collection'
+// A STAC catalog -> every collection under it that has one (walked, bounded).
+(await resolveIcebergInput(CATALOG_URL)).tables.length;   // 7
+// A bare table FOLDER -> its current metadata file, from metadata/version-hint.text
+// (an integer for a Hadoop-style writer, a UUID for DuckDB).
+(await resolveIcebergInput(TABLE_ROOT)).tables[0].url;    // '…/metadata/v10.metadata.json'
+// A metadata.json -> itself.
+(await resolveIcebergInput(METADATA_URL)).kind;      // 'table'
+```
+
+It is told apart from **what comes back**, never from how the URL is spelt,
+and a failure says what was tried: `ICEBERG_METADATA_NOT_FOUND` carries
+`context.tried`, a list of `{ url, outcome }`.
+
+And with no fetch at all, from a collection document you already have:
+
+```js
+const [layer] = layersFromCollection(collection, { baseUrl: COLLECTION_URL });
+layer.kind;                 // 'iceberg'
+layer.source.url;           // the metadata.json, made absolute
+layer.source.snapshotId;    // '2423705212070091269' -- from iceberg:current_snapshot_id
+```
+
+### Time travel
+
+```js
+const oldest = table.snapshots.at(-1);
+table.schema({ snapshotId: oldest.id }).fields;      // the columns AT THAT COMMIT
+await table.features({ limit: 10, snapshotId: oldest.id });
+table.resolveSnapshotId('latest');   // the current id: an unknown pin is ignored, not an error
+```
+
+A snapshot that named an older schema reads that older schema — four of the
+fixtures exist to prove it. A **stale pin** (a STAC document naming a
+snapshot a re-upload dropped) reads the current snapshot rather than turning
+a readable table into an error.
+
+### On a map
+
+`kind: 'iceberg'` is drawable. `source` is `{ url, snapshotId?,
+geometryColumn?, fields?, maxFeatures?, followView?, rowCount?, tableId? }`
+— or `{ local: true, ref }` for a table the page holds in memory (a drop).
+
+```js
+import { LayerManager, LayerControl, IcebergControl, icebergAddProvider } from '@cngeo/maplibre';
+
+const manager = new LayerManager(map);
+const iceberg = new IcebergControl({ manager, maxFeatures: 2000, onError: (err) => report(err) });
+map.addControl(iceberg, 'top-left');
+map.addControl(new LayerControl({ manager, addProviders: [icebergAddProvider(iceberg)] }), 'top-right');
+
+await iceberg.openUrl(COLLECTION_URL);     // or the user types it, or drops a folder
+
+const session = manager.handle(layerId);   // what the panel drives
+session.state;                             // { status, snapshots, snapshotId, schema, result, followView, extent }
+await session.setSnapshot(oldest.id);      // re-reads and redraws: the map IS the time machine
+await session.setFollowView(false);        // stop re-reading on every pan
+session.on((state) => render(state));
+```
+
+The panel takes a URL, a dragged link, a dropped `*.metadata.json`, a dropped
+STAC document, or a whole dropped table **folder** — read from the `File`
+objects with no upload (measured: a 5-file table folder drew all 87 features
+with zero requests for the table's own files). It has a hidden
+`<input type="file">` and a hidden `<input type="file" webkitdirectory>`,
+which are the only drop paths browser automation can drive
+(`examples/iceberg-viewer/verify.mjs`, 25 checks).
+
+Hard rules:
+
+- **`openIcebergTable` takes the metadata.json**, in a `metadata/` folder
+  under the table root — the layout every writer produces and the one
+  icebird addresses. Anything else is `ICEBERG_INVALID_URL`.
+- A **snapshot id is a string of digits**, everywhere, in the spec and in
+  the API. It is 64-bit and does not survive a JSON round trip as a number
+  (see pitfall 14).
+- `features()` is bounded by `limit` (default 5,000) and, when you pass one,
+  by `bbox`. Neither is optional on a big table: there is no streaming
+  back-pressure here, only a cap.
+- A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`.
+  A CRS that cannot be turned into lon/lat is `ICEBERG_CRS_UNSUPPORTED` —
+  refused, never drawn near 0/0.
+- **Writing is not implemented, and neither are catalogs.** This reads
+  static files. A table whose `iceberg:catalog_type` is not `static` is
+  still offered, with `unsupported` set to a sentence saying the read may
+  fail for want of credentials; icebird itself has the REST, Glue and S3
+  Tables clients if you need them.
+
 ---
 
 ## The manifest contract
@@ -1331,6 +1532,68 @@ The live catalogs publish no `cng:catalog_version` footer key, so
 resolution always re-locates rows by key, never by a cached offset — but do not
 rely on the check catching a rebuilt catalog.
 
+### 14. An Iceberg snapshot id does not survive `JSON.parse`
+
+Iceberg writes a 64-bit snapshot id as a bare JSON number.
+`JSON.parse('{"current-snapshot-id":7026158470797148354}')` gives
+`7026158470797148000` — and time travel then asks for a snapshot the table
+does not have. `@cngeo/stac` never parses table metadata with `JSON.parse`:
+`openIcebergTable` goes through icebird's own `parseIcebergJson`, which keeps
+such a literal as a `BigInt`, and `openIcebergTableWith` takes the metadata
+**text** for the same reason. Every id this API hands you or takes from you
+is a decimal **string**. If you read a `metadata.json` yourself, do the same
+— the failure is silent and looks like a missing snapshot.
+
+### 15. A row limit is not a byte limit: one row group can be 15 MB
+
+`features({ limit: 200 })` asks hyparquet for the first 200 rows, which
+bounds the row groups it plans — but the smallest thing a Parquet reader can
+fetch is one row group. The polygon fixtures are written as a SINGLE row
+group of up to 14.7 MB, so 200 features of `geometry_default_crs` cost
+15.3 MB (measured, 2026-12-03). That is the writer's doing and there is
+nothing the reader can do about it. For point tables written in sensible
+groups the limit does what you would hope: 200 features of
+`snapshots_basic` cost 149 KB, and 500 of `hilbert_unsorted` cost 58 KB of
+one file out of eight.
+
+Two more things about what is read:
+
+- **A `geography` column publishes no file bounds** (iceberg-go writes none),
+  so a bbox can prune nothing there and every selected file is read. `files()`
+  shows it: `bbox: null`.
+- icebird's own query path (`icebergDataSource` + `icebergQuery`) cannot be
+  told which files to open: `SELECT geometry FROM t LIMIT 10` over
+  `hilbert_sorted` read all 495 KB of the table. That is why `features()`
+  drives the per-file reader instead, and why `@cngeo/stac` imports four
+  icebird modules rather than one.
+
+### 16. Two hyparquets on a page that does both Iceberg and GeoParquet
+
+icebird pins hyparquet 1.34.1; `@cngeo/extract-core` pins 1.33.0. A page that
+opens an Iceberg table *and* downloads GeoParquet runs both copies — about
+90 KB gz spent twice, with no identity problem, since nothing crosses the
+boundary but plain rows. `setIcebirdModules()` is the cure for a page that
+minds: hand in an icebird built against the hyparquet the page already has,
+and nothing is fetched. (`setDeckModules`-style identity failures cannot
+happen here; this is a weight problem, not a correctness one.)
+
+### 17. A dropped table folder is a tab-local layer, not a spec
+
+A table read from dropped `File` objects has no URL, so its LayerSpec is
+`{ local: true, ref }` and the open table is handed to the renderer
+separately (`provideIcebergTable(ref, table)`). Save such a stack, reload,
+and that layer reports `ICEBERG_READER_UNAVAILABLE` telling the user to drop
+it again — which is the honest answer for a layer that only ever existed in
+one tab. Everything else about it is a normal layer.
+
+Browsers: `<input type="file" webkitdirectory multiple>` works in Chrome,
+Edge, Safari and Firefox, and is the only folder path automation can drive.
+A folder **drag** needs `webkitGetAsEntry()` and a recursive walk whose
+`readEntries()` returns at most 100 entries per call in Chromium — call it
+until it comes back empty, or files go missing with no error.
+`getAsFileSystemHandle()` and `showDirectoryPicker()` are Chromium-only and
+nothing here depends on them.
+
 ### Pitfalls of the map widgets
 
 Same ordering: the first three give a wrong answer with no error.
@@ -1406,7 +1669,12 @@ try {
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` is `true` by default for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
-`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`. A failed lazy
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`,
+`ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`. The Iceberg codes that
+describe the TABLE rather than the network -- `ICEBERG_INVALID_URL`,
+`ICEBERG_NOT_A_TABLE`, `ICEBERG_METADATA_NOT_FOUND`, `ICEBERG_NO_GEOMETRY`,
+`ICEBERG_CRS_UNSUPPORTED`, `ICEBERG_LOCAL_PATHS`,
+`ICEBERG_READER_UNAVAILABLE` -- are not: the same table fails the same way. A failed lazy
 load of pmtiles, the layer panel or hyparquet is `NETWORK` (retryable, and
 not remembered: the next call tries again); the deck.gl bundle is
 `DECK_LOAD_FAILED`. One `DATASET_UNRESOLVED` sub-case opts out:
@@ -1434,6 +1702,7 @@ npm run check:deck                    # the committed deck.gl bundle equals a fr
 node docs/verify-snippets.mjs         # every snippet in every doc, against live data
 node docs/verify-snippets.mjs agents  # just this file's recipes 1-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
+node docs/verify-snippets.mjs iceberg # recipe 10, against the live Iceberg v3 fixtures
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
 node examples/quickstart/verify.mjs 8000
@@ -1442,6 +1711,7 @@ node examples/layers-demo/verify.mjs 8000        # recipe 6
 node examples/imagery-search/verify.mjs 8000     # recipe 7: Sentinel-2, NAIP and OpenAerialMap (add `naip` for one)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
+node examples/iceberg-viewer/verify.mjs 8000    # recipe 10: 25 checks, live Iceberg tables
 
 # Starts its own server; needs no running serve.py. The File System Access
 # path -- the one `npm test` cannot reach, because no Node runtime has a

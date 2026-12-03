@@ -328,8 +328,8 @@ show. `@cngeo/stac` produces them; `@cngeo/maplibre`'s `LayerManager` draws them
 | export | notes |
 |---|---|
 | `LAYER_SPEC` | `'cng-layer/1.0'`. |
-| `LAYER_KINDS` | `['pmtiles-vector','cog','scenes','geojson','timeline','table','unsupported']`, frozen. |
-| `RENDERABLE_KINDS` | The kinds a renderer *may* be registered for: all but `table` and `unsupported`. `@cngeo/maplibre` ships renderers for `pmtiles-vector`, `geojson`, `cog` and `timeline`, and none for `scenes`, so `add()` refuses a `scenes` spec there too, with `LAYER_UNSUPPORTED`. |
+| `LAYER_KINDS` | `['pmtiles-vector','cog','scenes','geojson','iceberg','timeline','table','unsupported']`, frozen. |
+| `RENDERABLE_KINDS` | The kinds a renderer *may* be registered for: all but `table` and `unsupported`. `@cngeo/maplibre` ships renderers for `pmtiles-vector`, `geojson`, `cog`, `iceberg` and `timeline`, and none for `scenes`, so `add()` refuses a `scenes` spec there too, with `LAYER_UNSUPPORTED`. |
 | `validateLayerSpec(spec)` | Returns a normalised copy (`title` defaults to `id`, `attribution` to `[]`) or throws `LAYER_INVALID` with `context.field`. |
 | `layerSlug(id)` | The id reduced to `[A-Za-z0-9_-]`, for use inside MapLibre layer ids. |
 
@@ -359,6 +359,7 @@ layer.attribution;  // []
 | `cog` | `{ url }` |
 | `geojson` | `{ data }` (a GeoJSON object) or `{ url }` |
 | `scenes` | `{ collectionUrl, items: { kind: 'parquet', url } \| { kind: 'partitioned' }, displayAsset? }` |
+| `iceberg` | `{ url, snapshotId?, geometryColumn?, fields?, maxFeatures?, followView?, rowCount?, tableId? }`, or `{ local: true, ref, … }` for a dropped table |
 | `table` | `{ url }` — parquet with no geometry; described, not drawn |
 | `unsupported` | `{ reason, assetTypes }` — recognised but not drawable; says why |
 | `timeline` | defined by `@cngeo/timeline` |
@@ -366,6 +367,25 @@ layer.attribution;  // []
 Every URL must be absolute `http(s)`: the `source` URLs above, `thumbnail`,
 and each `attribution[].url` (they end up in an `<img src>` and an `href`).
 `bbox` is `[w, s, e, n]` with `w <= e`.
+
+An `iceberg` spec's `url` is the table's `metadata.json`: that one file names
+every snapshot, schema and manifest, so one URL is the whole table. The rest
+of its `source` is what to read of it, and all of it is optional — a bare
+`{ url }` draws the current snapshot's first `maxFeatures` features.
+
+`snapshotId` is a **string** of digits, not a number. Iceberg ids are 64-bit,
+and `2423705212070091269` does not survive a JSON round trip as a double; a
+number is accepted only when it is an exact integer, and a non-digit string
+(`'latest'`) is refused rather than quietly ignored, because being shown the
+wrong commit is worse than being told the id is wrong.
+
+A table a user **dropped** on the page is read from `File` objects the page
+holds, so there is no URL and no spec to share: `{ local: true, ref }` names
+the table instead, and `@cngeo/maplibre`'s `provideIcebergTable(ref, table)`
+is what the renderer looks the ref up in. Saving such a stack and reloading it
+gives a layer whose ref is gone, which the renderer reports as an error rather
+than drawing nothing — the honest answer for a layer that only ever existed in
+one tab.
 
 ### Errors
 
@@ -379,8 +399,8 @@ and each `attribution[].url` (they end up in an `<img src>` and an `href`).
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` defaults to `true` for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
-`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED` and `LAYER_LOAD_FAILED`, and `false`
-otherwise.
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`,
+`ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`, and `false` otherwise.
 
 Three codes belong to layers: `LAYER_INVALID` — a `LayerSpec` failed
 validation (`context.field`), or its id is already in the stack
@@ -396,6 +416,13 @@ and its own STAC item could not be read, or names no such asset).
 One belongs to its catalog search: `CATALOG_INDEX_INVALID` — the URL is not
 a collections index: a catalog with no parquet link of `rel: "data"`, or a
 parquet file with no `id` or `href` column (`context.missing`). Not retryable.
+
+Nine belong to `@cngeo/stac`'s Iceberg reader, and are documented with it
+([`@cngeo/stac`](../stac/README.md#error-codes)): `ICEBERG_INVALID_URL`,
+`ICEBERG_NOT_A_TABLE`, `ICEBERG_METADATA_NOT_FOUND`, `ICEBERG_FETCH_FAILED`
+(retryable), `ICEBERG_READ_FAILED` (retryable), `ICEBERG_NO_GEOMETRY`,
+`ICEBERG_CRS_UNSUPPORTED`, `ICEBERG_LOCAL_PATHS` and
+`ICEBERG_READER_UNAVAILABLE`.
 
 One belongs to `@cngeo/timeline`: `TIMELINE_INVALID` — a chunk list, a chunk
 descriptor, a bucket key or a data file's own timeline declaration that

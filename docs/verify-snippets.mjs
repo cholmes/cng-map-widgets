@@ -8,7 +8,7 @@
  * Run it:   node docs/verify-snippets.mjs            (all groups)
  *           node docs/verify-snippets.mjs spec       (one or more groups)
  *
- * Groups: spec, geocoder, upload, download, openlayers, agents, widgets
+ * Groups: spec, geocoder, upload, download, openlayers, agents, widgets, iceberg
  *
  * Network: the geocoder, download, agents and widgets groups hit real published
  * data at data.source.coop -- the published geoBoundaries gazetteer, the
@@ -1519,6 +1519,155 @@ async function groupWidgets() {
   });
 }
 
+
+// ===========================================================================
+
+const ICEBERG_CATALOG = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json';
+const ICEBERG_COLLECTION = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_basic/collection.json';
+const ICEBERG_TABLE = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json';
+const ICEBERG_ROOT = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/hilbert_sorted';
+
+async function groupIceberg() {
+  console.log('\nAGENTS.md, Apache Iceberg (live: the iceberg-go v3 fixtures on source.coop)');
+  const { setIcebergModules } = await import('@cngeo/stac').then((m) => ({ setIcebergModules: m.setIcebirdModules }));
+  const { openIcebergTable, openIcebergFromCollection, resolveIcebergInput, layersFromCollection, icebergAssetOf } = await import('@cngeo/stac');
+  const { validateLayerSpec } = await import('@cngeo/spec');
+
+  // In a browser, @cngeo/stac fetches icebird itself from pinned esm.sh URLs.
+  // Node has no network imports, so the npm-installed copy goes in through
+  // the same seam a bundled host would use. Four modules plus the package
+  // entry; ICEBIRD_REQUIRED_EXPORTS is the list.
+  const [icebird, read, manifest, fetchMod, json] = await Promise.all([
+    import('icebird'),
+    import('icebird/src/read.js'),
+    import('icebird/src/manifest.js'),
+    import('icebird/src/fetch.js'),
+    import('icebird/src/json.js'),
+  ]);
+  setIcebergModules({ ...icebird, ...read, ...manifest, ...fetchMod, ...json });
+
+  await snippet('AGENTS.md', 'recipe 10: a table from one URL -- snapshots, schema and counts for one read', async () => {
+    const table = await openIcebergTable(ICEBERG_TABLE);
+
+    assert.equal(table.formatVersion, 3);
+    assert.equal(table.snapshots.length, 3);
+    assert.equal(table.snapshots[0].current, true, 'newest first');
+    assert.equal(table.rowCount(), 20000);
+    assert.ok(table.snapshots.at(-1).rows < table.snapshots[0].rows, 'an older commit holds fewer rows');
+
+    const schema = table.schema();
+    assert.equal(schema.geometry.name, 'geometry');
+    assert.equal(schema.geometry.crs, 'OGC:CRS84', "an Iceberg geo type that names no CRS means OGC:CRS84");
+    assert.ok(schema.fields.length >= 5);
+    // One request: metadata.json. Everything above came out of it.
+    assert.equal(table.stats.requests, 1);
+    table.close();
+    return `${table.snapshots.length} snapshots, ${table.rowCount()} rows, ${schema.fields.length} columns from ${table.stats.bytes} bytes`;
+  });
+
+  await snippet('AGENTS.md', 'recipe 10: features for a view, with the files a bbox rules out never opened', async () => {
+    const table = await openIcebergTable(ICEBERG_TABLE);
+
+    const { files } = await table.files();
+    assert.equal(files.length, 3);
+    assert.ok(files.every((f) => f.rows > 0 && f.bytes > 0), 'each with its row count and size, from the manifests');
+    assert.ok(files.some((f) => Array.isArray(f.bbox)), 'Iceberg v3 publishes a per-file geometry bbox');
+
+    const fc = await table.features({ limit: 200, fields: ['id', 'feature_name'] });
+    assert.equal(fc.features.length, 200);
+    assert.equal(fc.complete, false, 'a sample, and it says so');
+    assert.match(fc.reason, /stopped at the limit/);
+    assert.equal(fc.counts.rowsAvailable, 20000);
+    assert.equal(fc.counts.filesRead, 1, 'the limit was reached in the first file; the other two were never opened');
+    assert.equal(fc.features[0].geometry.type, 'Point');
+    assert.equal(typeof fc.features[0].properties.id, 'string');
+    JSON.parse(JSON.stringify(fc)); // no BigInt survives into a GeoJSON source
+
+    // A bbox narrows it: whole files go without a single data request.
+    const hawaii = await table.features({ limit: 500, bbox: [-160, 18, -154, 23] });
+    assert.ok(hawaii.features.length > 0 && hawaii.features.length < 500);
+    assert.equal(hawaii.complete, true, 'under the limit: this IS every feature in the box');
+    assert.ok(hawaii.features.every((f) => f.geometry.coordinates[0] >= -160 && f.geometry.coordinates[0] <= -154));
+
+    const extent = await table.extent();
+    assert.equal(extent.length, 4);
+    assert.ok(extent[0] >= -180 && extent[2] <= 180);
+    table.close();
+    return `200 features for ${fc.read.requests} requests / ${fc.read.bytes} bytes; the box gave ${hawaii.features.length}, complete`;
+  });
+
+  await snippet('AGENTS.md', 'recipe 10: one URL, four shapes -- a collection, a catalog, a bare table root', async () => {
+    const collection = await fetch(ICEBERG_COLLECTION).then((r) => r.json());
+
+    // Zero fetch: what a map would show, from the collection document alone.
+    const [layer] = layersFromCollection(collection, { baseUrl: ICEBERG_COLLECTION });
+    assert.equal(layer.kind, 'iceberg');
+    assert.match(layer.source.url, /\.metadata\.json$/);
+    assert.match(layer.source.snapshotId, /^\d+$/, 'a 64-bit id, carried as a string');
+    validateLayerSpec(layer);
+    assert.equal(icebergAssetOf(collection, { baseUrl: ICEBERG_COLLECTION }).formatVersion, 3);
+
+    const one = await resolveIcebergInput(ICEBERG_COLLECTION);
+    assert.equal(one.kind, 'collection');
+    assert.equal(one.tables.length, 1);
+
+    const all = await resolveIcebergInput(ICEBERG_CATALOG);
+    assert.equal(all.kind, 'catalog');
+    assert.equal(all.tables.length, 7, 'the collections of the catalog that have Iceberg tables');
+
+    // A URL that is only a table folder: its current metadata file comes from
+    // metadata/version-hint.text (an integer here; DuckDB writes a UUID).
+    const root = await resolveIcebergInput(ICEBERG_ROOT);
+    assert.equal(root.kind, 'table');
+    assert.match(root.tables[0].url, /v10\.metadata\.json$/);
+
+    await assert.rejects(() => resolveIcebergInput(`${ICEBERG_CATALOG.replace('catalog.json', 'nope.json')}`), (err) => err.code === 'ICEBERG_METADATA_NOT_FOUND');
+
+    const table = await openIcebergFromCollection(collection, { baseUrl: ICEBERG_COLLECTION });
+    assert.equal(table.currentSnapshotId, layer.source.snapshotId, 'the STAC document and the table agree');
+    table.close();
+    return `1 table from the collection, ${all.tables.length} from the catalog, ${root.tables[0].url.split('/').pop()} from the root`;
+  });
+
+  await snippet('AGENTS.md', 'recipe 10: time travel, and a schema that changed with it', async () => {
+    const url = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_schema_evolution/metadata/v5.metadata.json';
+    const table = await openIcebergTable(url);
+
+    const oldest = table.snapshots.at(-1);
+    const newest = table.snapshots[0];
+    assert.notEqual(oldest.schemaId, newest.schemaId, 'each commit names its own schema');
+    const then = table.schema({ snapshotId: oldest.id }).fields.map((f) => f.name);
+    const now = table.schema({ snapshotId: newest.id }).fields.map((f) => f.name);
+    assert.notDeepEqual(then, now);
+
+    const fc = await table.features({ limit: 10, snapshotId: oldest.id });
+    assert.equal(fc.snapshotId, oldest.id);
+    assert.ok(fc.features.length > 0);
+
+    // A stale pin -- a snapshot a re-upload dropped -- reads the current
+    // snapshot rather than failing.
+    assert.equal(table.resolveSnapshotId('1'), table.currentSnapshotId);
+    assert.equal(table.resolveSnapshotId('latest'), table.currentSnapshotId);
+    table.close();
+    return `${oldest.operation} at schema ${oldest.schemaId} had [${then.join(', ')}]; now [${now.join(', ')}]`;
+  });
+
+  await snippet('AGENTS.md', 'recipe 10: what it refuses -- no geometry, a CRS it cannot draw, a URL that is not a table', async () => {
+    const { lonLatTransform, crsOfGeoType, isLonLat } = await import('@cngeo/stac');
+
+    assert.equal(crsOfGeoType('geography'), 'OGC:CRS84');
+    assert.equal(crsOfGeoType('geometry(EPSG:4269)'), 'EPSG:4269');
+    assert.equal(isLonLat('EPSG:4269'), true, 'NAD83 is lon/lat: under two metres from WGS84');
+    assert.equal(await lonLatTransform('EPSG:4326'), null, 'nothing to do');
+    const mercator = await lonLatTransform('EPSG:3857');
+    const [lon, lat] = mercator.forward([0, 0]);
+    assert.ok(Math.abs(lon) < 1e-9 && Math.abs(lat) < 1e-9);
+
+    await assert.rejects(() => openIcebergTable('https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json'), (err) => err.code === 'ICEBERG_INVALID_URL');
+    return 'codes: ICEBERG_INVALID_URL, ICEBERG_NOT_A_TABLE, ICEBERG_METADATA_NOT_FOUND, ICEBERG_NO_GEOMETRY, ICEBERG_CRS_UNSUPPORTED, ICEBERG_LOCAL_PATHS, ICEBERG_READ_FAILED';
+  });
+}
+
 // ===========================================================================
 
 const GROUPS = {
@@ -1529,6 +1678,7 @@ const GROUPS = {
   openlayers: groupOpenLayers,
   agents: groupAgents,
   widgets: groupWidgets,
+  iceberg: groupIceberg,
 };
 
 const requested = process.argv.slice(2).filter((a) => !a.startsWith('-'));

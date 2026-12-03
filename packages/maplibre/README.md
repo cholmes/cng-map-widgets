@@ -333,9 +333,9 @@ measured weight that comparison was based on.
 
 ## Layers
 
-A layer stack for a map: styled vector tiles, COGs and GeoJSON in one ordered
-list, with a panel to drive it. Working example:
-[`examples/layers-demo`](../../examples/layers-demo/index.html).
+A layer stack for a map: styled vector tiles, COGs, GeoJSON, Apache Iceberg
+tables and timelines in one ordered list, with a panel to drive it. Working
+example: [`examples/layers-demo`](../../examples/layers-demo/index.html).
 
 ```js
 import { LayerManager, LayerControl, urlAddProvider } from '@cngeo/maplibre';
