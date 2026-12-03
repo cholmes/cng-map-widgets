@@ -618,6 +618,14 @@ overrides: options.ceiling })`:
     format's own derivation, which still applies in full on a `memorySink`
     (an earlier draft of this had the budget exemption wrong, which left
     `gpkg` through a `memorySink` unbounded).
+- **`capabilities.maxOutputBytes`** is a limit the FORMAT imposes, and it
+  narrows whichever of the two derivations above applies (an explicit
+  `ceiling.outputBytes` override still wins over both). Today only
+  `shapefile` declares one: **2 GiB**, because `.shx` stores byte offsets as
+  signed int32 counts of 16-bit words, so `.shp`/`.dbf` stop being reliably
+  readable around there — a fact about the file format, true on a server
+  writing straight to disk, and the honest thing to refuse a large
+  Shapefile for. `maxOutputBytesOf(format)` reads it.
 
 **A streaming format's "unbounded" is this package's honesty, not the
 world's.** `gpkg` on the OPFS path writes its database into OPFS before
@@ -633,9 +641,31 @@ a 1.2 GB GeoPackage writes in Chromium at ~228 MB/s holding ~337 MB, and
 peak memory grows by 0.30 bytes per output byte against sql.js's 2.99.
 `suggestedFormats` never names the raw path (see pitfall 11).
 
-Import `effectiveCeiling`, `memoryFactorOf`, `UNBOUNDED_BYTES`,
-`MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to compute the same numbers
-a UI would show before calling `download()`.
+`shapefile`'s spool reaches the same wall through a different API, and
+raises the same `FORMAT_QUOTA_EXCEEDED` (with `context.backend`,
+`retryable: false`, and the half-written spool deleted); Node's `ENOSPC`
+maps to it too. It needs neither of the other two codes — no worker, so
+nothing to time out. Spools an interrupted page left behind are collected
+once per session by `sweepOpfsSpools()`, which only ever removes files
+older than 24 hours that OPFS is not holding a write lock on.
+
+**`shapefile` streams, but only where it has somewhere to spool to.** It
+writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
+a browser, a temp file in Node — and assembles the `.shp.zip` at `close()`,
+so it is `streaming: true` / `memoryFactor: 0` there, bounded by the 2 GiB
+above (measured: a 61–140 MiB peak that does not track the output, so
+0.68× of 100 MiB falling to 0.09× of 903 MiB — read the ratio, not the
+figure; the absolute peak is V8's GC slack, not retention).
+Where OPFS is unusable the bodies stay in the heap and it declares
+`memoryFactor: 1.2`. Which one you get depends on a capability probe, so
+**call `probeShapefilePath()` from `@cngeo/format-shapefile` once at startup
+if you show a size estimate before the first download** — until it has run,
+the lazy descriptor deliberately reports the conservative fallback numbers.
+Same rule, same reason, as `gpkg`'s `probeGpkgPath()`.
+
+Import `effectiveCeiling`, `memoryFactorOf`, `maxOutputBytesOf`,
+`UNBOUNDED_BYTES`, `MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to
+compute the same numbers a UI would show before calling `download()`.
 
 `CeilingExceededError.context.suggestedFormats` lists OTHER registered
 formats whose own `effectiveCeiling` would fit this exact plan. It never
@@ -1614,6 +1644,20 @@ node packages/extract-core/test/browser/filesystem-sink.verify.mjs
 # checks that an abort leaves no OPFS directory behind. `--measure` adds
 # the peak-memory table for both writers, `--large` a 1.2 GB download.
 node packages/format-gpkg/test/browser/opfs-writer.verify.mjs
+
+# Same shape, same reason: `@cngeo/format-shapefile` spools its component
+# files to OPFS, which no Node runtime has. Drives the real `download()`
+# for format: 'shapefile' through the real probe and the real OPFS spool,
+# reads the committed archive back with ogrinfo, and checks that neither a
+# finished run nor a cancelled one leaves a spool behind. `--rows N` sizes
+# the big run.
+node packages/format-shapefile/test/browser/opfs-spool.verify.mjs
+
+# The memory claim `capabilities.memoryFactor` makes, measured rather than
+# reasoned about: one child process per spool backend, hundreds of
+# megabytes of output, peak heap + arrayBuffers against it. Non-zero exit
+# if the spool path's peak grows with the output. `--mb N` sizes it.
+node packages/format-shapefile/test/memory.verify.mjs
 ```
 
 If you add a widget to a page, copy the shape of one of the

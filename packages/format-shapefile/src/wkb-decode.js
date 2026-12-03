@@ -6,6 +6,16 @@
 // (extract-core/src/wkb-geometry.js is its own local decorator rather
 // than importing another plugin's copy).
 
+// 2D ONLY, and it REFUSES rather than flattens: a WKB Z/M variant (type
+// codes 1001/2001/3001, or EWKB's high bits) is not one of the six here,
+// so it raises FORMAT_CAPABILITY and the user picks another format
+// instead of quietly losing a coordinate. The one path that cannot refuse
+// is a geometry that arrives ALREADY decoded -- a GeoParquet 2.0 column,
+// which hyparquet decodes itself (AGENTS.md pitfall 1) -- where a third
+// ordinate is dropped by the record writer with no warning. No catalog
+// this repo reads publishes 3D geometry today; the README says so.
+import { CngError } from '@cngeo/spec';
+
 const TYPE_NAME = { 1: 'Point', 2: 'LineString', 3: 'Polygon', 4: 'MultiPoint', 5: 'MultiLineString', 6: 'MultiPolygon' };
 
 function readPoint(view, c, le) {
@@ -33,7 +43,13 @@ export function wkbToGeoJson(bytes) {
   const le = view.getUint8(c.offset) === 1; c.offset += 1;
   const type = view.getUint32(c.offset, le); c.offset += 4;
   const name = TYPE_NAME[type];
-  if (!name) throw new Error(`@cngeo/format-shapefile: unsupported WKB geometry type ${type}`);
+  if (!name) {
+    throw new CngError(
+      `@cngeo/format-shapefile: WKB geometry type ${type} is not one this writer handles (it writes 2D Point/LineString/Polygon and their multi- forms; a Z or M variant, or a GeometryCollection, is not among them). Use GeoPackage or GeoParquet for this result.`,
+      'FORMAT_CAPABILITY',
+      { context: { wkbType: type } },
+    );
+  }
 
   if (name === 'Point') return { type: 'Point', coordinates: readPoint(view, c, le) };
   if (name === 'LineString') return { type: 'LineString', coordinates: readLine(view, c, le) };
