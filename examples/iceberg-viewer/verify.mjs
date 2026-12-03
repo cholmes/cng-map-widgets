@@ -49,7 +49,13 @@ const consoleErrors = [];
 page.on('console', (m) => {
   if (m.type() === 'error') consoleErrors.push(m.text());
 });
-page.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+page.on('pageerror', (e) => {
+  // The stack matters when it is MapLibre's worker serializer refusing a
+  // value (`can't serialize object of type bigint`), which is how a raw
+  // BigInt reaching a GeoJSON source was found.
+  if (process.env.TRACE) console.log('PAGEERROR', e.stack?.slice(0, 500));
+  consoleErrors.push(`pageerror: ${e.message}`);
+});
 /** Every request the page made, to show what reading a table really costs. */
 const network = [];
 page.on('requestfinished', async (request) => {
@@ -276,6 +282,110 @@ try {
   }
   await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-98, 39.5], zoom: 3.2 }));
 
+  // --- 5c. Deletion vectors, time travel and schema evolution --------------
+  // The most important check here: an Iceberg v3 deletion vector hides rows
+  // that are still in the data files. A client that ignores them draws
+  // deleted rows as live, and nothing on the map says so. These counts are
+  // DuckDB's, read over HTTPS from the same tables.
+  {
+    const EXPECTED = [970, 1722, 1631, 1631, 2290, 2290];
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/versioned/airports-edits/collection.json`);
+    const layers = await until(() => {
+      const list = window.DEMO.layers();
+      return list.length && list[0].status !== 'loading' ? list : null;
+    }, { what: 'airports-edits to open', timeout: 150_000 });
+    const id = layers[0].id;
+    check('a table with deletion vectors opens', layers[0].status === 'ready', `${layers[0].status}${layers[0].error ? ` (${layers[0].error})` : ''}`);
+
+    const picker = await page.evaluate(() => window.DEMO.snapshotPicker());
+    check('its six commits are all offered', picker?.options.length === 6,
+      `${picker?.options.length} snapshots: ${picker?.options.map((o) => o.label.split(' · ')[1]).join(', ')}`);
+
+    // Oldest first, so the comparison reads like the table's history.
+    const oldestFirst = [...picker.options].reverse();
+    const counted = [];
+    for (const [i, option] of oldestFirst.entries()) {
+      await page.evaluate((snap) => window.DEMO.pickSnapshot(snap), option.value);
+      // Wait for THIS snapshot to be the one that is ready: a bare
+      // "status === ready" samples the previous read.
+      await until(
+        // eslint-disable-next-line no-new-func -- the predicate runs in the page
+        new Function(`const s = window.DEMO.session(window.DEMO.layers()[0].id); return s && s.status === 'ready' && s.snapshotId === ${JSON.stringify(option.value)};`),
+        { what: `snapshot ${i + 1} to draw`, timeout: 120_000 },
+      );
+      const session = await page.evaluate((layerId) => window.DEMO.session(layerId), id);
+      counted.push({ drawn: session.counts.features, live: session.counts.rowsAvailable, cols: session.schema?.fields?.length ?? 0 });
+    }
+    // On the LIVE count the table reports for each commit, not on how many
+    // were drawn: the page caps a read at 2,000 features and the map is over
+    // one part of the world, so what is drawn is a view, not a count.
+    const matches = counted.every((c, i) => c.live === EXPECTED[i]);
+    check('every snapshot holds exactly what DuckDB says it holds, deletion vectors applied', matches,
+      counted.map((c, i) => `#${i + 1}: ${c.live} live (DuckDB ${EXPECTED[i]})`).join('; '));
+    // ...and nothing deleted is ever drawn: a snapshot can only draw what it holds.
+    check('no snapshot draws more than it holds', counted.every((c) => c.drawn <= c.live),
+      counted.map((c, i) => `#${i + 1}: ${c.drawn} drawn of ${c.live}`).join('; '));
+    check('the last snapshot is not the sum of its data files', counted.at(-1).live === 2290,
+      `${counted.at(-1).live} live, where summing the five data files gives 3,006 — the difference is the deletion vectors`);
+
+    // Schema evolution across time travel: a rename that kept its field id,
+    // and a column dropped.
+    const atFifth = await page.evaluate((snap) => window.DEMO.pickSnapshot(snap), oldestFirst[4].value);
+    await until(
+      // eslint-disable-next-line no-new-func -- the predicate runs in the page
+      new Function(`const s = window.DEMO.session(window.DEMO.layers()[0].id); return s && s.status === 'ready' && s.snapshotId === ${JSON.stringify(oldestFirst[4].value)};`),
+      { what: 'the fifth snapshot', timeout: 120_000 },
+    );
+    const fifth = await page.evaluate((layerId) => window.DEMO.session(layerId)?.fields ?? [], id);
+    await page.evaluate((snap) => window.DEMO.pickSnapshot(snap), oldestFirst[5].value);
+    await until(
+      // eslint-disable-next-line no-new-func -- the predicate runs in the page
+      new Function(`const s = window.DEMO.session(window.DEMO.layers()[0].id); return s && s.status === 'ready' && s.snapshotId === ${JSON.stringify(oldestFirst[5].value)};`),
+      { what: 'the sixth snapshot', timeout: 120_000 },
+    );
+    const sixth = await page.evaluate((layerId) => window.DEMO.session(layerId)?.fields ?? [], id);
+    check('time travel reads the schema of the commit, not the table\'s current one',
+      atFifth && fifth.includes('local_ref') && fifth.includes('aeroway') && sixth.includes('local_code') && !sixth.includes('aeroway'),
+      `#5 has ${fifth?.length} columns incl. local_ref, aeroway; #6 has ${sixth?.length} incl. local_code, no aeroway`);
+    await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
+  }
+
+  // --- 5d. Deletion vectors, seen on the map -------------------------------
+  // Three years of mangrove extent, each replacing the last with a deletion
+  // vector over every earlier file. A client that ignores them draws all
+  // three years at once.
+  {
+    await page.evaluate(() => window.DEMO.map.jumpTo({ center: [90.5, 22], zoom: 8 }));
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/versioned/mangrove-extent-annual/collection.json`);
+    const layers = await until(() => {
+      const list = window.DEMO.layers();
+      if (!list.length) return null;
+      if (list[0].status === 'error') return list;
+      return window.DEMO.sourceData(list[0].id)?.features ? list : null;
+    }, { what: 'mangrove extent to draw', timeout: 180_000 });
+    const id = layers[0].id;
+    const yearsOf = () => page.evaluate((layerId) => {
+      const data = window.DEMO.map.getSource(`cng-layer-${layerId.replace(/[^A-Za-z0-9_-]+/g, '-')}--data`)?._data;
+      const features = (data?.geojson ?? data)?.features ?? [];
+      return [...new Set(features.map((f) => f.properties.year))].sort();
+    }, id);
+    const now = await yearsOf();
+    const session = await page.evaluate((layerId) => window.DEMO.session(layerId), id);
+    check('the current snapshot draws one year, not all three', now.length === 1 && Number(now[0]) === 2025,
+      `years drawn: ${now.join(', ')} — the deletion vectors retired 2023 and 2024`);
+    check('its live count is the summary\'s, not the sum of 25 data files', session.counts.rowsAvailable === 1_551_714,
+      `${session.counts.rowsAvailable.toLocaleString()} live (the files sum to 4,242,368)`);
+
+    const oldest = session.snapshots.at(-1);
+    await page.evaluate((snap) => window.DEMO.pickSnapshot(snap), oldest.id);
+    await until(() => window.DEMO.session(window.DEMO.layers()[0].id)?.status === 'ready', { what: 'the 2023 snapshot', timeout: 180_000 });
+    const then = await yearsOf();
+    check('travelling to the first commit draws the first year instead', then.length === 1 && Number(then[0]) === 2023,
+      `years drawn at ${oldest.id}: ${then.join(', ')} (${oldest.rows?.toLocaleString()} rows live then)`);
+    await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
+    await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-98, 39.5], zoom: 3.2 }));
+  }
+
   // --- 6. Errors say what was tried ---------------------------------------
   {
     const cases = [
@@ -349,7 +459,7 @@ try {
     check('the panel\'s buttons use aria-disabled, not disabled, so they keep focus', aria, 'no button sets the disabled property');
     const hostTrouble = (e) => /Failed to load resource: (net::ERR_|the server responded with a status of [45]\d\d)/.test(e);
     const own = consoleErrors.filter((e) => !hostTrouble(e));
-    check('no console errors', own.length === 0, own.length ? own.join(' | ').slice(0, 600) : `none of the page's own${consoleErrors.length ? `; ${consoleErrors.length} from a data host (the deliberate 404s above)` : ''}`);
+    check('no console errors', own.length === 0, own.length ? own.join(' || ').slice(0, 900) : `none of the page's own${consoleErrors.length ? `; ${consoleErrors.length} from a data host (the deliberate 404s above)` : ''}`);
     const icebird = network.filter((r) => /esm\.sh/.test(r.url));
     console.log(`\nicebird came from ${icebird.length} esm.sh request(s), ${kb(icebird.reduce((s, r) => s + r.bytes, 0))} in all.`);
   }

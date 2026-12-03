@@ -650,7 +650,10 @@ test('features: a plain read returns GeoJSON features and says it is the whole t
   assert.deepEqual(out.counts, {
     features: 3,
     rowsScanned: 3,
-    rowsAvailable: 3,
+    // The snapshot summary's LIVE count, not the three rows this fake file
+    // holds: a table with deletion vectors sums its data files to far more
+    // than it holds, so the summary is what a sample is measured against.
+    rowsAvailable: 300,
     filesRead: 1,
     filesSelected: 1,
     filesTotal: 1,
@@ -677,7 +680,7 @@ test('features: the limit is honoured, and the result says it is a sample', asyn
   assert.equal(out.complete, false);
   assert.equal(out.truncated, true);
   assert.match(out.reason, /the first 10 features of the table, stopped at the limit/);
-  assert.equal(out.counts.rowsAvailable, 5000, 'and how many there really are');
+  assert.equal(out.counts.rowsAvailable, table.rowCount(), 'the live count of the snapshot, not the sum of its data files');
 });
 
 test('features: a limit that is exactly the table is not a sample', async () => {
@@ -1543,20 +1546,27 @@ test('features: a footer that cannot be read falls back to reading the file', as
   assert.equal(out.features.length, 3);
 });
 
-test('features: a snapshot with delete files is not narrowed by row position', async () => {
-  // readDataFile's row positions are pre-delete coordinates there, so a
-  // position-based range would drop rows that survive the deletes.
+test('features: a snapshot with delete files is narrowed by row position too', async () => {
+  // `readDataFile`'s fileRowStart/fileRowEnd are PHYSICAL positions in one
+  // file, and a deletion vector addresses rows by the same physical
+  // position, so a range selects the same rows either way. (It is
+  // `icebergRead`'s table-wide rowStart/rowEnd that are post-delete
+  // coordinates and cannot be pushed down.) Proven against the testbed's
+  // airports-edits: with this enabled, all six snapshots still count exactly
+  // what DuckDB counts, deletion vectors and all.
   const { table, icebird } = await tableWith({
     dataEntries: [dataEntry('https://h/d/a.parquet', 200, [-100, 0, 100, 50])],
-    deleteEntries: [{ data_file: { content: 1, file_path: 'https://h/d/del.parquet' } }],
+    deleteEntries: [{ data_file: { content: 1, file_path: 'https://h/d/del.puffin', file_format: 'PUFFIN' } }],
     rowsFor: () => pointBatches(2),
     footer: fakeFooter({ rowsPer: 100, boxes: [[-100, 0, -90, 10], [-10, 10, 10, 20]] }),
   });
   const out = await table.features({ bbox: [-12, 8, 12, 22] });
-  assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[0, 200]], 'the whole file');
-  assert.equal(out.counts.rowGroupsTotal, null);
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[100, 200]], 'the second row group only');
+  assert.equal(out.counts.rowGroupsRead, 1);
   assert.equal(out.hasDeletes, true);
+  assert.ok(icebird.calls.deleteMaps.length > 0, 'and the delete maps were still fetched and handed to the read');
 });
+
 
 // --- the byte budget -------------------------------------------------------
 // A row limit is not a byte limit. The testbed's unosat-pakistan-flood-2025
@@ -1672,4 +1682,55 @@ test('features: the budget is for the whole read, not one per file', async () =>
   assert.ok(out.counts.bytesPlanned <= 32e6, `planned ${(out.counts.bytesPlanned / 1e6).toFixed(1)} MB`);
   assert.ok(out.counts.filesRead < files.length, `${out.counts.filesRead} of ${files.length} files opened`);
   assert.equal(out.budgetStopped, true);
+});
+
+test('features: rowsAvailable is the LIVE count, not the sum of the data files', async () => {
+  // With deletion vectors the two differ, and badly: the testbed's mangrove
+  // table sums to 4,242,368 across its files and holds 1,551,714. Reporting
+  // the file sum makes every sample message overstate the table.
+  const metadata = metadataDoc({
+    'current-snapshot-id': 40,
+    snapshots: [{
+      'snapshot-id': 40,
+      'timestamp-ms': 1000,
+      'sequence-number': 1,
+      'schema-id': 1,
+      summary: { operation: 'overwrite', 'total-records': '1000', 'total-position-deletes': '400', 'total-data-files': '2' },
+    }],
+  });
+  const { table } = await tableWith({
+    metadata,
+    dataEntries: [dataEntry('https://h/d/a.parquet', 600, null), dataEntry('https://h/d/b.parquet', 400, null)],
+    rowsFor: () => [pointBatches(3)[0]],
+  });
+  const out = await table.features({ limit: 3 });
+  assert.equal(out.counts.rowsAvailable, 600, 'total-records minus the position deletes, not 1000');
+  assert.equal(table.rowCount(), 600);
+});
+
+test('features: a batch handed to onFeatures is settled before it is handed over', async () => {
+  // The renderer draws these straight away, and MapLibre's worker serializer
+  // throws "can't serialize object of type bigint" on a raw row -- which is
+  // how progressive drawing was caught doing exactly that.
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 21,
+      schemas: [{ 'schema-id': 21, fields: [{ id: 1, name: 'big', type: 'long' }, { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' }] }],
+    }),
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null), dataEntry('https://h/d/b.parquet', 2, null)],
+    rowsFor: (opts) => [[
+      { big: opts.dataEntry.data_file.file_path.endsWith('a.parquet') ? 7n : 9007199254740993n, geometry: { type: 'Point', coordinates: [1, 2] } },
+    ]],
+  });
+  const batches = [];
+  const out = await table.features({ fields: ['big'], onFeatures: (batch) => batches.push(batch) });
+  assert.equal(batches.length, 2);
+  for (const batch of batches) {
+    for (const feature of batch) assert.notEqual(typeof feature.properties.big, 'bigint');
+  }
+  JSON.stringify(batches); // would throw on a BigInt
+  // The second file's value is past the safe range, so the column is strings
+  // -- in BOTH batches, including the one handed over before it was seen.
+  assert.deepEqual(out.features.map((f) => f.properties.big), ['7', '9007199254740993']);
+  assert.deepEqual(batches[0].map((f) => f.properties.big), ['7']);
 });

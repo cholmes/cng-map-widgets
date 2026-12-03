@@ -118,6 +118,12 @@ export function readOptionsFrom(source) {
 export function sampleNote(result) {
   if (!result) return null;
   const { counts } = result;
+  // A column the table HAS and the map cannot draw (a MAP, a struct) is
+  // worth one clause: it vanished silently until the testbed's
+  // osm-airfield-features.source_tags showed how easily that is missed.
+  const unusable = result.unusableFields?.length
+    ? ` ${result.unusableFields.length === 1 ? 'Column' : 'Columns'} ${result.unusableFields.join(', ')} cannot be drawn (not a number, string or boolean).`
+    : '';
   // Nothing in view is the one count a bare number explains badly: "0
   // features" reads as an empty table, and the table may hold millions
   // somewhere else. Say which it is.

@@ -287,17 +287,27 @@ function toPropertyValue(value) {
  * past the safe integer range, in which case every value in it becomes a
  * string, so no id is silently rounded and the column has one type for a
  * MapLibre expression. (AGENTS.md pitfall 5: one BigInt anywhere also makes
- * `JSON.stringify` throw, which a GeoJSON source would hit.)
+ * `JSON.stringify` throw, which a GeoJSON source would hit -- and MapLibre's
+ * own worker serializer throws "can't serialize object of type bigint",
+ * which is how the progressive draw below was caught handing it raw rows.)
+ *
+ * `unsafeColumns` is a Set shared across the batches of ONE read: a column
+ * found unsafe in the third batch must make the first batch's values strings
+ * too, or the column has two types in one source.
  * @param {any[]} features
  * @param {string[]} columns
+ * @param {Set<string>} [unsafeColumns]
  */
-export function settleIntegers(features, columns) {
+export function settleIntegers(features, columns, unsafeColumns) {
   const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
   for (const name of columns) {
-    const unsafe = features.some(({ properties }) => {
-      const value = properties[name];
-      return typeof value === 'bigint' && (value > MAX_SAFE || value < -MAX_SAFE);
-    });
+    const unsafe =
+      unsafeColumns?.has(name) ||
+      features.some(({ properties }) => {
+        const value = properties[name];
+        return typeof value === 'bigint' && (value > MAX_SAFE || value < -MAX_SAFE);
+      });
+    if (unsafe) unsafeColumns?.add(name);
     for (const { properties } of features) {
       const value = properties[name];
       if (typeof value === 'bigint') properties[name] = unsafe ? String(value) : Number(value);
@@ -774,6 +784,8 @@ export class IcebergTable {
     const missingFields = requested.filter((name) => !known.has(name));
     /** Attribute columns that produced a value on at least one row. */
     const delivered = new Set();
+    /** Columns holding an integer past the safe range: strings for the whole read. */
+    const unsafeColumns = new Set();
 
     const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.trunc(options.limit) : DEFAULT_FEATURE_LIMIT;
     const maxBytes = options.maxBytes === Infinity || (Number.isFinite(options.maxBytes) && options.maxBytes > 0) ? options.maxBytes : DEFAULT_BYTE_BUDGET;
@@ -786,7 +798,14 @@ export class IcebergTable {
     const bboxInCrs = viewBbox ? bboxToCrs(viewBbox, transform) : null;
     const bboxUnusable = Boolean(viewBbox) && bboxInCrs === null;
 
-    const { entries, rows: rowsAvailable, hasDeletes } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
+    const { entries, rows: fileRows, hasDeletes } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
+    // What the table HOLDS at this snapshot, which is not the sum of its
+    // data files' record counts when deletion vectors are in play: the
+    // testbed's mangrove table sums to 4,242,368 across 25 files and holds
+    // 1,551,714. The snapshot summary already knows the live count, so
+    // "a sample of N rows" is measured against that; the file sum is the
+    // fallback for a writer that published no summary.
+    const rowsAvailable = this.rowCount(snapshotId) ?? fileRows;
     stop();
     const selected = bboxInCrs ? entries.filter((file) => !file.bbox || boxesIntersect(file.bbox, bboxInCrs)) : entries;
     const withoutBounds = selected.filter((file) => !file.bbox).length;
@@ -827,13 +846,19 @@ export class IcebergTable {
       // 58-million-row FIRMS testbed table, a Bay Area box: 17.8 MB read
       // without this, 1.2 MB with it.
       //
-      // Not when the snapshot has delete files: `readDataFile`'s row
-      // positions are then pre-delete coordinates that do not line up with
-      // the rows it emits, which is why icebird itself drops position
-      // pushdown there.
+      // This is sound even when the snapshot has DELETE files, which an
+      // earlier version of this code was too careful about. `readDataFile`'s
+      // `fileRowStart`/`fileRowEnd` are PHYSICAL positions in that one file,
+      // and a deletion vector addresses rows by the same physical position,
+      // so a range selects the same rows either way -- it is `icebergRead`'s
+      // table-wide `rowStart`/`rowEnd` that are post-delete coordinates and
+      // cannot be pushed down. Proven, not reasoned: with this enabled, all
+      // six snapshots of the testbed's airports-edits table still count
+      // exactly what DuckDB counts (970, 1722, 1631, 1631, 2290, 2290),
+      // including the three that have deletion vectors.
       /** @type {Array<[number, number]>} */
       let ranges = [[0, bboxInCrs ? file.rows : Math.min(file.rows, limit - features.length)]];
-      if (!hasDeletes) {
+      {
         try {
           const source = await this._resolver.reader(file.entry.data_file.file_path, asNumber(file.entry.data_file.file_size_in_bytes) || undefined);
           const footer = await this._icebird.readParquetMetadata(source);
@@ -938,10 +963,18 @@ export class IcebergTable {
         if (cause instanceof CngError) throw cause;
         throw new CngError(`An Iceberg data file of ${this.url} could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { url: this.url, file: file.url } });
       }
-      if (options.onFeatures && features.length > batchStart) options.onFeatures(features.slice(batchStart));
+      if (options.onFeatures && features.length > batchStart) {
+        // Settled BEFORE it is handed over: a caller that draws these
+        // straight away (the renderer does, so a slow table paints as it
+        // reads) must never be given a BigInt. The shared Set keeps the
+        // whole read's columns to one type.
+        const batch = features.slice(batchStart);
+        settleIntegers(batch, attributes, unsafeColumns);
+        options.onFeatures(batch);
+      }
     }
 
-    settleIntegers(features, attributes);
+    settleIntegers(features, attributes, unsafeColumns);
 
     const truncated =
       (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) ||

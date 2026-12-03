@@ -225,6 +225,10 @@ try {
         snapshotId: state.snapshotId,
         snapshots: state.snapshots.map((s) => ({ id: s.id, rows: s.rows, operation: s.operation, current: s.current })),
         geometry: state.schema?.geometry ?? null,
+        /** The columns AT THE SNAPSHOT being read -- a table can rename and drop. */
+        fields: state.schema?.fields?.map((f) => f.name) ?? [],
+        unusableFields: state.result?.unusableFields ?? [],
+        budgetStopped: state.result?.budgetStopped ?? null,
         counts: state.result?.counts ?? null,
         complete: state.result?.complete ?? null,
         reason: state.result?.reason ?? null,
