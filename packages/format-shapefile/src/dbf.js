@@ -42,31 +42,112 @@ function dbfFieldSpec(schemaType) {
   return { type: 'C', length: 80, decimals: 0 }; // string, and the safe fallback for anything unmapped
 }
 
-function formatValue(value, spec, warnings, fieldName) {
-  if (value === null || value === undefined) return ' '.repeat(spec.length);
-  if (spec.type === 'C') {
-    const s = String(value);
-    return (s.length > spec.length ? s.slice(0, spec.length) : s).padEnd(spec.length, ' ');
+const UTF8 = new TextEncoder();
+
+/** A field's worth of blanks. */
+function blanks(length) {
+  return new Uint8Array(length).fill(0x20);
+}
+
+/** ASCII text (every non-`C` field's formatted form is ASCII), left in a
+ *  `length`-byte field. `align` is `'right'` for dBase's numerics. */
+function asciiField(text, length, align) {
+  const out = blanks(length);
+  const n = Math.min(text.length, length);
+  const at = align === 'right' ? length - n : 0;
+  for (let i = 0; i < n; i++) out[at + i] = text.charCodeAt(i) & 0x7f;
+  return out;
+}
+
+/**
+ * `text` as exactly `length` bytes of UTF-8, space-padded, cut only on a
+ * character boundary.
+ *
+ * dBase field widths are BYTES. Truncating by JS string length and then
+ * clamping the encoded bytes to the width severs a multi-byte sequence:
+ * 40 x U+6F22 into an 80-byte field used to end `... 0xE6 0xBC`, which
+ * GDAL reads back as a U+FFFD replacement character.
+ *
+ * `length` UTF-16 code units always encode to at least `length` bytes, so
+ * only that prefix is ever examined -- a 4 MB value costs the same as an
+ * 80-byte one. A prefix must not end on a lone high surrogate, which
+ * would itself encode as U+FFFD.
+ *
+ * @returns {{ bytes: Uint8Array, kept: number, dropped: boolean }} `kept` counts characters
+ */
+function utf8Field(text, length) {
+  let prefix = text.length > length ? text.slice(0, length) : text;
+  let dropped = prefix.length < text.length;
+  if (dropped) {
+    const last = prefix.charCodeAt(prefix.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) prefix = prefix.slice(0, -1);
   }
-  if (spec.type === 'L') return value ? 'T' : 'F';
+  const encoded = UTF8.encode(prefix);
+  let used = encoded.length;
+  if (used > length) {
+    dropped = true;
+    // Back off to the start of whichever sequence straddles the cut: a
+    // UTF-8 continuation byte is 10xxxxxx.
+    used = length;
+    while (used > 0 && (encoded[used] & 0xc0) === 0x80) used -= 1;
+  }
+  const bytes = blanks(length);
+  bytes.set(encoded.subarray(0, used));
+  return { bytes, kept: [...new TextDecoder().decode(encoded.subarray(0, used))].length, dropped };
+}
+
+/** @returns {Uint8Array} exactly `spec.length` bytes */
+function formatValue(value, spec, warnings, fieldName) {
+  if (value === null || value === undefined) return blanks(spec.length);
+  if (spec.type === 'C') {
+    const { bytes, kept, dropped } = utf8Field(String(value), spec.length);
+    if (dropped) {
+      warnings.push({
+        code: 'shapefile-value-truncated',
+        message: `Field "${fieldName}": this value did not fit the field's ${spec.length} bytes; the first ${kept} characters were kept.`,
+        context: { field: fieldName, bytes: spec.length, kept },
+      });
+    }
+    return bytes;
+  }
+  if (spec.type === 'L') return asciiField(value ? 'T' : 'F', spec.length, 'left');
   if (spec.type === 'D') {
     const d = value instanceof Date ? value : new Date(value);
     if (d.getUTCHours() || d.getUTCMinutes() || d.getUTCSeconds() || d.getUTCMilliseconds()) {
       warnings.push({ code: 'shapefile-date-truncated', message: `Field "${fieldName}": dBase's DATE type has no time component; the time-of-day on this value was dropped.`, context: { field: fieldName } });
     }
+    if (Number.isNaN(d.getTime())) {
+      warnings.push({ code: 'shapefile-value-truncated', message: `Field "${fieldName}": this value is not a date dBase's 'D' type can hold; stored as blank (null).`, context: { field: fieldName, kept: 0 } });
+      return blanks(spec.length);
+    }
     const yyyy = d.getUTCFullYear().toString().padStart(4, '0');
     const mm = (d.getUTCMonth() + 1).toString().padStart(2, '0');
     const dd = d.getUTCDate().toString().padStart(2, '0');
-    return `${yyyy}${mm}${dd}`;
+    return asciiField(`${yyyy}${mm}${dd}`, spec.length, 'left');
   }
-  // N or F
-  const num = typeof value === 'bigint' ? Number(value) : Number(value);
-  let text = spec.decimals > 0 ? num.toFixed(spec.decimals) : String(Math.trunc(num));
+  // N or F. A BigInt is formatted as a BigInt: routing it through `Number`
+  // rounds silently past 2^53 (9007199254740993n became ...992), which is
+  // AGENTS.md pitfall 5's hazard landing in the output file.
+  let text;
+  if (typeof value === 'bigint') {
+    text = spec.decimals > 0 ? `${value}.${'0'.repeat(spec.decimals)}` : value.toString();
+  } else {
+    const num = Number(value);
+    // A non-finite number has no dBase representation at all, and
+    // `toFixed`/`String` give exponent form ("1e+21") above 1e21, which a
+    // numeric field cannot hold either -- both used to be written as that
+    // literal text, which GDAL reads as garbage. The overflow marker is
+    // what this file already uses for "could not store it as declared",
+    // and GDAL reads an all-'*' numeric field back as null (verified with
+    // GDAL 3.10.3; see test/dbf-value-fidelity.test.js).
+    text = !Number.isFinite(num) ? '' : spec.decimals > 0 ? num.toFixed(spec.decimals) : String(Math.trunc(num));
+    if (text === '' || /e/i.test(text)) text = '*'.repeat(spec.length + 1);
+  }
   if (text.length > spec.length) {
-    warnings.push({ code: 'shapefile-numeric-overflow', message: `Field "${fieldName}": value ${value} doesn't fit its ${spec.length}-character dBase field; stored as overflow ("*").`, context: { field: fieldName, value } });
+    warnings.push({ code: 'shapefile-numeric-overflow', message: `Field "${fieldName}": value ${value} doesn't fit its ${spec.length}-character dBase field; stored as overflow ("*").`, context: { field: fieldName, value: typeof value === 'bigint' ? value.toString() : value } });
     text = '*'.repeat(spec.length);
   }
-  return text.padStart(spec.length, ' ');
+  return asciiField(text, spec.length, 'right');
 }
 
 /** The byte that ends a .dbf file. */
@@ -152,10 +233,12 @@ export function dbfRecord(fields, values, warnings) {
   const buf = new Uint8Array(dbfRecordLength(fields));
   buf[0] = 0x20; // not deleted
   let offset = 1;
-  const encoder = new TextEncoder();
   for (let i = 0; i < fields.length; i++) {
-    const text = formatValue(values[i], fields[i], warnings, fields[i].name);
-    buf.set(encoder.encode(text).slice(0, fields[i].length), offset);
+    // `formatValue` returns exactly `fields[i].length` BYTES -- the width
+    // dBase means -- so there is nothing left to clamp here. Encoding a
+    // string and clamping it afterwards is what used to cut a multi-byte
+    // character in half.
+    buf.set(formatValue(values[i], fields[i], warnings, fields[i].name), offset);
     offset += fields[i].length;
   }
   return buf;
