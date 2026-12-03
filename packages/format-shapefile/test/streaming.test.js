@@ -245,6 +245,43 @@ test('abort and a mid-write refusal both clean up the temp directory', async () 
   assert.equal(after, before, 'no spool directory left behind');
 });
 
+test('a sink that fails mid-stream leaves no spool behind, and the error reaches the caller', async () => {
+  const before = readdirSync(tmpdir()).filter((n) => n.startsWith('cng-shp-spool-')).length;
+
+  // 40,000 rows, so `close()` is well into streaming the ZIP by the time
+  // the sink gives up -- the window where the spools are open, the
+  // archive is half written, and `dispose()` has not run yet.
+  const rows = 40_000;
+  let chunks = 0;
+  const format = createShapefileFormat({ backend: 'node' });
+  const writer = await format.open({
+    writer: {
+      async write() {
+        chunks += 1;
+        if (chunks === 3) throw Object.assign(new Error('disk went away'), { code: 'SINK_WRITE_FAILED' });
+      },
+      close: async () => {},
+    },
+    schema: [{ name: 'id', type: 'string' }, { name: 'geometry', type: 'geometry' }],
+    geometryColumn: 'geometry',
+    crs: 'EPSG:4326',
+    options: {},
+    attribution: [],
+  });
+  await writer.writeBatch({
+    rows,
+    columns: { id: Array.from({ length: rows }, (_, i) => `f${i}`) },
+    geometry: Array.from({ length: rows }, (_, i) => wkbPoint(i / 1000, 0)),
+  });
+  await assert.rejects(() => writer.close(), /disk went away/);
+  // `close()`'s own `finally` disposes, so `abort()` afterwards (which
+  // `download()` does) is a no-op rather than a double free.
+  await writer.abort();
+
+  const after = readdirSync(tmpdir()).filter((n) => n.startsWith('cng-shp-spool-')).length;
+  assert.equal(after, before, 'a failed sink must not leak the spool');
+});
+
 test('spools: append, seal, read back, dispose -- on both Node backends', async () => {
   for (const make of [async () => memorySpool(), () => nodeSpool('t.bin')]) {
     const spool = await make();

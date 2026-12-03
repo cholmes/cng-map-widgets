@@ -159,6 +159,7 @@ what doesn't fit. This package doesn't:
 | limit | what happens | warning code |
 |---|---|---|
 | dBase field names are 10 bytes max | truncated and, on a collision, deduped with a numeric suffix | `shapefile-field-name-truncated` |
+| 2D only | a WKB Z/M variant, or a `GeometryCollection`, is **refused** rather than flattened — it reaches you as a code, not a quietly dropped coordinate. The exception is a geometry that arrives already decoded (a GeoParquet 2.0 column, which hyparquet decodes itself — AGENTS.md pitfall 1): a third ordinate there is dropped with no warning. No catalog this repo reads publishes 3D geometry today | `FORMAT_CAPABILITY` |
 | One shape type per file | a result that mixes incompatible geometry families (e.g. `Point` rows with `Polygon` rows — `Polygon`/`MultiPolygon` *do* coexist fine, as do `LineString`/`MultiLineString`, both via Shapefile's own multi-part encoding) is **refused**, not silently coerced | `FORMAT_CAPABILITY` (a hard error, not a warning — there is no non-corrupting way to write it) |
 | ~2 GiB practical size ceiling | warned once the written file exceeds it (many real-world readers, including older ArcGIS, misbehave well before the theoretical signed-word-offset limit) | `shapefile-size-ceiling` |
 | dBase `DATE` has no time-of-day | a `timestamp` value's time component is dropped | `shapefile-date-truncated` |

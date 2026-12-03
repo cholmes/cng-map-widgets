@@ -520,5 +520,6 @@ export async function probeSpoolBackend(options = {}) {
 export function spoolFactory(backend) {
   if (backend === 'opfs') return (name) => opfsSpool(name);
   if (backend === 'node') return (name) => nodeSpool(name);
-  return async (name) => memorySpool(name);
+  return async () => memorySpool(); // the heap has nothing to name
+
 }
