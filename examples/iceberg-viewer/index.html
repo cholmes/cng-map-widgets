@@ -225,6 +225,8 @@ try {
         reason: state.result?.reason ?? null,
         read: state.result?.read ?? null,
         crs: state.result?.crs ?? null,
+        reprojectedFrom: state.result?.reprojectedFrom ?? null,
+        extent: state.extent ?? null,
         followView: state.followView,
         error: state.error?.code ?? null,
       };

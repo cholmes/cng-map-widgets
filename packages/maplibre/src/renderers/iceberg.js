@@ -117,6 +117,14 @@ export function readOptionsFrom(source) {
 export function sampleNote(result) {
   if (!result) return null;
   const { counts } = result;
+  // Nothing in view is the one count a bare number explains badly: "0
+  // features" reads as an empty table, and the table may hold millions
+  // somewhere else. Say which it is.
+  if (counts.features === 0 && result.complete) {
+    return counts.rowsAvailable
+      ? `Nothing in this view. The table holds ${counts.rowsAvailable.toLocaleString()} rows elsewhere — zoom to it.`
+      : 'Nothing in this view.';
+  }
   if (result.complete) {
     return counts.filesPruned > 0 ? `${counts.features.toLocaleString()} features; ${counts.filesPruned} of ${counts.filesTotal} data files skipped by their bounds` : null;
   }

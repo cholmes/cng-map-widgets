@@ -209,9 +209,12 @@ export class IcebergControl {
     const actions = this._el('div', 'cng-ib-row');
     this._follow = this._button('Follow view', () => this._model.setFollowView(this._follow.getAttribute('aria-pressed') !== 'true'));
     this._follow.setAttribute('aria-pressed', 'true');
+    // What the "nothing in this view" note tells a reader to do. The extent
+    // comes from the manifests, so it is known before a feature is drawn.
+    this._zoom = this._button('Zoom to data', () => this._model.zoomTo());
     this._retry = this._button('Retry', () => this._model.refresh());
     this._retry.hidden = true;
-    actions.append(this._follow, this._button('Refresh', () => this._model.refresh()), this._retry, this._button('Remove', () => this._model.remove()));
+    actions.append(this._follow, this._zoom, this._button('Refresh', () => this._model.refresh()), this._retry, this._button('Remove', () => this._model.remove()));
     layer.append(this._layerPick, this._snapshotLabel, this._note, actions);
     root.appendChild(layer);
 
@@ -438,6 +441,7 @@ export class IcebergControl {
       this._note.textContent = active.note ?? (active.error ? '' : '');
       this._note.classList.toggle('is-sample', Boolean(sample));
       this._follow.setAttribute('aria-pressed', active.followView ? 'true' : 'false');
+      this._zoom.hidden = !active.extent;
       this._retry.hidden = active.status !== 'error';
     }
   }

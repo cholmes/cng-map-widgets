@@ -37,7 +37,7 @@ import { CngError } from '@cngeo/spec';
 import { decodeWkbGeometry } from '@cngeo/extract-core';
 import { loadIcebird } from './icebird-loader.js';
 import { locationPrefix, patchedResolver } from './icebird-patches/index.js';
-import { bboxToCrs, crsOfGeoType, lonLatTransform, reprojectGeometry } from './iceberg-crs.js';
+import { bboxToCrs, crsOfGeoType, lonLatTransform, projectBox, reprojectGeometry } from './iceberg-crs.js';
 
 /** Features one `features()` call returns when the caller names no limit. */
 export const DEFAULT_FEATURE_LIMIT = 5000;
@@ -313,7 +313,14 @@ export async function openIcebergTable(url, options = {}) {
   try {
     metadata = await icebird.icebergMetadata({ tableUrl: split.tableUrl, metadataFileName: split.metadataFileName, resolver });
   } catch (cause) {
-    throw new CngError(`The Iceberg table metadata at ${url} could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { url } });
+    // icebird reports a failed fetch as a bare "fail", which tells a user
+    // nothing about a catalog whose documents are published ahead of its
+    // tables -- the commonest state of a catalog being built. One ranged GET
+    // on the FAILURE path only turns that into the actual reason.
+    throw new CngError(`The Iceberg table metadata at ${url} could not be read: ${await explainFetchFailure(url, cause, options)}`, 'ICEBERG_READ_FAILED', {
+      cause,
+      context: { url },
+    });
   }
   // Only now is `location` known, which is what the rebase patch needs.
   rebase.from = locationPrefix(metadata);
@@ -364,6 +371,28 @@ export async function openIcebergTableWith({ metadata, metadataText, tableUrl, r
     stats,
     options,
   });
+}
+
+/**
+ * Why a read of `url` failed, in words: the HTTP status when the server
+ * answered, "blocked by the browser (CORS, or the host is unreachable)" when
+ * fetch itself threw, and the original message when the request succeeded
+ * and something else went wrong.
+ * @param {string} url
+ * @param {unknown} cause
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ */
+async function explainFetchFailure(url, cause, options = {}) {
+  const doFetch = options.fetch ?? globalThis.fetch;
+  if (typeof doFetch !== 'function') return String(cause?.message ?? cause);
+  try {
+    const response = await doFetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, cache: 'no-store', signal: options.signal });
+    if (response.status === 404) return 'the server answered 404 — the catalog may list a table whose files are not published yet';
+    if (!response.ok) return `the server answered ${response.status}`;
+    return String(cause?.message ?? cause);
+  } catch {
+    return 'the request was blocked or the host could not be reached (a CORS header or a network failure, not an Iceberg problem)';
+  }
 }
 
 export class IcebergTable {
@@ -606,16 +635,9 @@ export class IcebergTable {
     } catch {
       return null; // a CRS we cannot draw: `features()` is where that is reported
     }
-    if (!transform) return box;
-    const corners = [
-      [box[0], box[1]],
-      [box[2], box[1]],
-      [box[2], box[3]],
-      [box[0], box[3]],
-    ].map((p) => transform.forward(p));
-    const xs = corners.map((p) => p[0]).filter(Number.isFinite);
-    const ys = corners.map((p) => p[1]).filter(Number.isFinite);
-    return xs.length === 4 && ys.length === 4 ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] : null;
+    // Sampled along the edges, not corner to corner: a conic projection
+    // curves them, and this box is what a map is framed on.
+    return transform ? projectBox(box, (p) => transform.forward(p)) : box;
   }
 
   async _transformFor(crs) {

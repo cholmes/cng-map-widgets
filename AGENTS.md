@@ -1232,8 +1232,25 @@ Hard rules:
   the three pruning steps fire (partition/manifest bounds, then row groups,
   then the row itself).
 - A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`,
-  and the message names the columns it does have. A CRS that cannot be turned
-  into lon/lat is `ICEBERG_CRS_UNSUPPORTED` — refused, never drawn near 0/0.
+  and the message names the columns it does have.
+- **Any EPSG code draws.** lon/lat (4326, CRS84, NAD83, ETRS89, GDA94)
+  passes through; EPSG:3857 is four lines of arithmetic; a UTM zone comes
+  from the 221 definitions `@cngeo/maplibre` already generates; and anything
+  else is looked up once, cached, from `EPSG_DEFINITION_URL`
+  (`https://epsg.io/{code}.proj4` — CORS-open plain text, with `+units=us-ft`
+  intact, which is what State Plane needs). `setCrsRegistry(fn)` replaces
+  that lookup with your own, `setCrsRegistry(null)` makes every unknown code
+  a refusal with no third-party request at all, and a definition in
+  `crsDefinitions` always wins. Only a code nothing can resolve is
+  `ICEBERG_CRS_UNSUPPORTED` — refused, never drawn near 0/0. Verified live
+  on two State Plane tables in US survey feet: EPSG:3566 parcels land in
+  Sandy, Utah and EPSG:2263 flood zones on Long Island's east end, inside
+  their collections' declared extents.
+- **A table's own bounds are in its own CRS**, so a lon/lat view box is
+  projected INTO that CRS before any pruning compares anything — sampled
+  along its edges, not corner to corner, because a conic projection
+  (every State Plane zone) curves them and a box that is too small prunes
+  away data that is really in view.
 - **A pre-v3 table has no geometry type**, so one is guessed: a `binary`
   column named `geometry`, `geom`, `wkb_geometry`, `the_geom`, `geography`
   or `shape` (or the one `table:primary_geometry` names) is read as WKB, and

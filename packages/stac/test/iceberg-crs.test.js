@@ -138,7 +138,9 @@ test('lonLatTransform: a code proj4 cannot resolve is refused, naming the CRS', 
         assert.equal(err.retryable, false);
         assert.equal(err.context.crs, 'EPSG:2263');
         assert.match(err.message, /EPSG:2263/);
-        assert.match(err.message, /none was supplied/);
+        // The registry is the last resort; with a stub proj4 and no registry
+        // answer there is nothing left to try.
+        assert.match(err.message, /neither proj4 nor the EPSG registry/);
         return true;
       },
     );
@@ -168,7 +170,7 @@ test('lonLatTransform: a supplied definition proj4 rejects says so', async () =>
   try {
     await assert.rejects(
       () => lonLatTransform('EPSG:32610', { crsDefinitions: { 'EPSG:32610': 'not a proj string' } }),
-      (err) => err.code === 'ICEBERG_CRS_UNSUPPORTED' && /rejected the definition/.test(err.message),
+      (err) => err.code === 'ICEBERG_CRS_UNSUPPORTED' && /proj4 rejected its definition/.test(err.message),
     );
   } finally {
     clearProj4Module();
@@ -304,4 +306,160 @@ test('bboxToCrs: a box no corner of which survives the inverse is null, not a bo
   assert.equal(bboxToCrs([0, 0, 1, 1], nowhere), null);
   const half = { inverse: ([x, y]) => (x > 0 ? [x, y] : [Number.POSITIVE_INFINITY, y]) };
   assert.equal(bboxToCrs([-1, -1, -0.5, -0.5], half), null, 'every corner infinite');
+});
+
+// --- an arbitrary EPSG code ------------------------------------------------
+// A State Plane zone cannot be generated the way a UTM zone can, and local
+// government data is published in them as a matter of course. One cached
+// lookup is what makes those tables drawable at all.
+
+import proj4 from 'proj4';
+import { EPSG_DEFINITION_URL, lookupCrsDefinition, setCrsRegistry, clearCrsRegistry, projectBox, BOX_EDGE_SAMPLES } from '../src/iceberg-crs.js';
+
+/**
+ * Every test in this file runs with the EPSG registry OFF unless it supplies
+ * its own: the default is a request to epsg.io, and a unit suite that talks
+ * to a third party is a unit suite that fails when that host does. (It also
+ * made two tests above pass for the wrong reason: a stub proj4 was handed a
+ * real definition fetched over the network.)
+ */
+setCrsRegistry(null);
+
+/** The real proj4, for the tests that check a State Plane position on the ground. */
+const withProj4 = () => setProj4Module(proj4);
+
+/** EPSG:2263, New York Long Island, US SURVEY FEET -- as epsg.io serves it. */
+const NY_LONG_ISLAND =
+  '+proj=lcc +lat_0=40.1666666666667 +lon_0=-74 +lat_1=41.0333333333333 +lat_2=40.6666666666667 +x_0=300000 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs +type=crs';
+
+function stubFetch(bodies) {
+  const calls = [];
+  return {
+    calls,
+    fetch: async (url) => {
+      calls.push(url);
+      const body = bodies[url];
+      if (body === undefined) return { ok: false, status: 404, text: async () => 'Not found' };
+      return { ok: true, status: 200, text: async () => body };
+    },
+  };
+}
+
+test('lookupCrsDefinition: an EPSG code is asked for once and remembered', async () => {
+  clearCrsRegistry(); // the built-in registry, driven by a stub fetch
+  const url = EPSG_DEFINITION_URL.replace('{code}', '2263');
+  const stub = stubFetch({ [url]: `${NY_LONG_ISLAND}\n` });
+  assert.equal(await lookupCrsDefinition('EPSG:2263', { fetch: stub.fetch }), NY_LONG_ISLAND, 'trimmed');
+  assert.equal(await lookupCrsDefinition('EPSG:2263', { fetch: stub.fetch }), NY_LONG_ISLAND);
+  assert.deepEqual(stub.calls, [url], 'the second ask is served from memory');
+  setCrsRegistry(null);
+});
+
+test('lookupCrsDefinition: a code the registry does not have is null, not a throw', async () => {
+  clearCrsRegistry();
+  const stub = stubFetch({});
+  assert.equal(await lookupCrsDefinition('EPSG:999999', { fetch: stub.fetch }), null);
+  setCrsRegistry(null);
+});
+
+test('lookupCrsDefinition: a 200 that is not a PROJ string is null -- epsg.io answers HTML for an unknown code', async () => {
+  clearCrsRegistry();
+  const url = EPSG_DEFINITION_URL.replace('{code}', '12345');
+  assert.equal(await lookupCrsDefinition('EPSG:12345', { fetch: stubFetch({ [url]: '<!doctype html><title>Not found</title>' }).fetch }), null);
+  setCrsRegistry(null);
+});
+
+test('lookupCrsDefinition: an authority it cannot address is refused with no request at all', async () => {
+  clearCrsRegistry();
+  const stub = stubFetch({});
+  assert.equal(await lookupCrsDefinition('ESRI:102739', { fetch: stub.fetch }), null);
+  assert.deepEqual(stub.calls, [], 'no round trip for a question this cannot ask');
+  setCrsRegistry(null);
+});
+
+test('lookupCrsDefinition: a failed lookup is not remembered', async () => {
+  clearCrsRegistry();
+  let attempt = 0;
+  const flaky = async () => {
+    attempt += 1;
+    if (attempt === 1) throw new TypeError('Failed to fetch');
+    return { ok: true, status: 200, text: async () => NY_LONG_ISLAND };
+  };
+  await assert.rejects(() => lookupCrsDefinition('EPSG:2263', { fetch: flaky }));
+  assert.equal(await lookupCrsDefinition('EPSG:2263', { fetch: flaky }), NY_LONG_ISLAND, 'the next call tries again');
+  setCrsRegistry(null);
+});
+
+test('setCrsRegistry: a host can answer instead, and null makes every unknown code a refusal', async () => {
+  setCrsRegistry(async (code) => (code === 'EPSG:2263' ? NY_LONG_ISLAND : null));
+  assert.equal(await lookupCrsDefinition('EPSG:2263'), NY_LONG_ISLAND);
+  assert.equal(await lookupCrsDefinition('EPSG:3566'), null);
+  setCrsRegistry(null);
+  assert.equal(await lookupCrsDefinition('EPSG:2263'), null, 'no third party, no definitions');
+  setCrsRegistry(null);
+});
+
+test('lonLatTransform: an unknown code is looked up, and US survey feet come out right', async () => {
+  withProj4();
+  setCrsRegistry(async (code) => (code === 'EPSG:2263' ? NY_LONG_ISLAND : null));
+  const transform = await lonLatTransform('EPSG:2263');
+  assert.equal(transform.code, 'EPSG:2263');
+  // East Hampton, Long Island: the flood-zone table's own ground.
+  const [lon, lat] = transform.forward([1420000, 280000]);
+  assert.ok(lon > -72.6 && lon < -72.0, `lon ${lon}`);
+  assert.ok(lat > 40.8 && lat < 41.2, `lat ${lat}`);
+  // ...and back, to within a metre (a foot is 0.3 m; 1e-5 degrees is ~1 m).
+  const back = transform.inverse([lon, lat]);
+  assert.ok(Math.abs(back[0] - 1420000) < 4 && Math.abs(back[1] - 280000) < 4, `round trip ${back}`);
+  setCrsRegistry(null);
+});
+
+test('lonLatTransform: a definition the caller supplies beats the registry, with no lookup', async () => {
+  withProj4();
+  let asked = 0;
+  setCrsRegistry(async () => {
+    asked += 1;
+    return null;
+  });
+  const transform = await lonLatTransform('EPSG:2263', { crsDefinitions: { 'EPSG:2263': NY_LONG_ISLAND } });
+  assert.ok(transform.forward([1420000, 280000])[0] < -72);
+  assert.equal(asked, 0);
+  setCrsRegistry(null);
+});
+
+test('lonLatTransform: a code nothing has is ICEBERG_CRS_UNSUPPORTED naming it', async () => {
+  withProj4();
+  setCrsRegistry(null);
+  await assert.rejects(
+    () => lonLatTransform('EPSG:999999'),
+    (err) => err.code === 'ICEBERG_CRS_UNSUPPORTED' && err.message.includes('EPSG:999999') && err.retryable === false,
+  );
+  setCrsRegistry(null);
+});
+
+test('lonLatTransform: a registry that is down is retryable -- the CRS may be fine and the network not', async () => {
+  withProj4();
+  setCrsRegistry(async () => {
+    throw new TypeError('Failed to fetch');
+  });
+  await assert.rejects(
+    () => lonLatTransform('EPSG:2263'),
+    (err) => err.code === 'ICEBERG_CRS_UNSUPPORTED' && err.retryable === true,
+  );
+  setCrsRegistry(null);
+});
+
+test('projectBox: edges are sampled, because a conic projection curves them', () => {
+  // A transform that bows the northern edge the way Lambert Conformal Conic
+  // does: a corner-only box would miss the bulge entirely.
+  const bow = ([x, y]) => [x, y + 0.5 * Math.sin(Math.PI * ((x + 1) / 2))];
+  const box = projectBox([-1, 0, 1, 1], bow);
+  assert.ok(box[3] > 1.4, `the bulge is inside the box: ${box[3]}`);
+  const corners = [[-1, 0], [1, 0], [1, 1], [-1, 1]].map(bow);
+  assert.equal(Math.max(...corners.map((p) => p[1])), 1, 'where the corners alone would have said 1');
+  assert.ok(BOX_EDGE_SAMPLES >= 3);
+});
+
+test('projectBox: nothing finite is null, not a box of Infinity', () => {
+  assert.equal(projectBox([0, 0, 1, 1], () => [Number.NaN, Number.NaN]), null);
 });

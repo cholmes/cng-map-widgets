@@ -28,7 +28,9 @@ import { chromium } from 'playwright';
 const port = process.argv[2] ?? '8123';
 const base = `http://localhost:${port}/examples/iceberg-viewer/index.html?verify=1`;
 const FIXTURES = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures';
-const TESTBED = '/Users/cholmes/repos/iceberg-testbed/build/tables';
+/** The Portolan testbed: a root catalog over sub-catalogs, one of them on another host. */
+const TESTBED = 'https://data.source.coop/portolan-mirrors/iceberg-testbed';
+const LOCAL_TABLES = '/Users/cholmes/repos/iceberg-testbed/build/tables';
 
 const ms = (t) => `${(t / 1000).toFixed(1)} s`;
 const kb = (n) => `${(n / 1000).toFixed(0)} KB`;
@@ -168,37 +170,111 @@ try {
     await page.evaluate((id) => window.DEMO.manager.remove(id), layers[0].id);
   }
 
-  // --- 5. A whole STAC catalog --------------------------------------------
+  // --- 5. A whole STAC catalog, across hosts and sub-catalogs --------------
   {
-    await page.evaluate((url) => window.DEMO.open(url), `${FIXTURES}/catalog.json`);
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/catalog.json`);
     const state = await until(() => {
       const s = window.DEMO.model();
       return s.status === 'resolved' || s.status === 'error' ? s : null;
-    }, { what: 'the catalog walk', timeout: 90_000 });
-    check('a catalog is walked for the collections that have Iceberg tables', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length === 7,
-      `${state.tables.length} tables${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}: ${state.tables.map((t) => t.title).slice(0, 3).join(', ')}…`);
+    }, { what: 'the catalog walk', timeout: 120_000 });
+    // The root holds sub-catalogs, and one child is on ANOTHER HOST (the
+    // c-loftus fixtures), so a walk that assumed same-origin would find a
+    // fraction of this.
+    const hosts = new Set(state.tables.map((t) => new URL(t.url).pathname.split('/')[1]));
+    check('a catalog of catalogs is walked, across hosts', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length >= 17 && hosts.size === 2,
+      `${state.tables.length} tables from ${hosts.size} publishers (${[...hosts].join(', ')})${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}`);
+    const names = state.tables.map((t) => t.id);
+    check('it finds the testbed\'s ten single-snapshot tables', ['sandy-parcels', 'east-hampton-flood-zones', 'firms-detections-2025', 'census-blocks-ca', 'geoboundaries-adm0'].every((n) => names.includes(n)),
+      names.filter((n) => !n.includes('_')).join(', '));
+    // `versioned/` publishes its collections ahead of its tables. Whichever
+    // state it is in, the walk must not fail -- it either lists the table or
+    // reports why it could not.
+    const versioned = names.includes('airports-edits');
+    check('a table whose files are not published yet is listed or skipped, never fatal', state.status === 'resolved',
+      versioned ? 'airports-edits is listed (its files 404 until uploaded; opening it says so)' : `not listed; skipped: ${state.skipped.map((x) => x.reason).join(', ') || 'none'}`);
+
     const list = await page.evaluate(() => [...document.querySelectorAll('.cng-ib-found li')].map((li) => li.textContent.trim()));
     check('the panel lists them to choose from', list.length === state.tables.length, `${list.length} rows in the panel`);
 
     // Add two of them, the way a user does: tick, then Add.
-    const added = await page.evaluate(async () => {
+    await page.evaluate(async () => {
       const boxes = [...document.querySelectorAll('.cng-ib-found input[type="checkbox"]')];
       boxes.forEach((box) => { if (box.checked) box.click(); });
-      boxes[0].click();
-      boxes[1].click();
-      document.querySelector('.cng-ib-found')?.parentElement?.querySelector('button');
+      // By URL, not by the row's text: the rows show collection TITLES,
+      // which are prose and say nothing about the table's name.
+      const urls = window.DEMO.model().tables.map((t) => t.url);
+      const wanted = urls.map((url, i) => ({ url, i })).filter(({ url }) => /ch-aerodromes|snapshots_basic/.test(url)).slice(0, 2);
+      for (const { i } of wanted) boxes[i].click();
+      window.__picked = wanted.map(({ url }) => url);
       const add = [...document.querySelectorAll('.cng-iceberg button')].find((b) => /^Add/.test(b.textContent));
       add.click();
       await new Promise((r) => setTimeout(r, 50));
-      return window.DEMO.layers().map((l) => l.id);
     });
-    await until(() => window.DEMO.layers().every((l) => l.status !== 'loading'), { what: 'both tables to draw', timeout: 90_000 });
-    const drawn = await page.evaluate(() => window.DEMO.layers().map((l) => ({ id: l.id, status: l.status, features: window.DEMO.sourceData(l.id)?.features ?? 0 })));
-    check('two tables from one catalog draw side by side in one stack', drawn.length === 2 && drawn.every((l) => l.status === 'ready' && l.features > 0),
-      drawn.map((l) => `${l.id.split('/').pop()}: ${l.features} features`).join('; '));
+    await until(() => window.DEMO.layers().length === 2 && window.DEMO.layers().every((l) => l.status !== 'loading'), { what: 'both tables to draw', timeout: 120_000 });
+    const drawn = await page.evaluate(() => window.DEMO.layers().map((l) => ({ id: l.id, status: l.status, note: l.note, features: window.DEMO.sourceData(l.id)?.features ?? 0 })));
+    check('two tables from two different publishers are added to one stack', drawn.length === 2 && drawn.every((l) => l.status === 'ready'),
+      drawn.map((l) => `${l.id.split('/').pop()}: ${l.status}, ${l.features} features`).join('; '));
+    // One of them is Swiss and the map is over the United States: it reads
+    // correctly and has nothing to draw. A bare "0 features" would read as
+    // an empty table, so the note has to say which it is.
+    const empty = drawn.find((l) => l.features === 0);
+    check('a table with nothing in the current view says so, rather than reporting a bare zero',
+      !empty || /Nothing in this view/.test(empty.note ?? ''), empty ? `"${empty.note}"` : 'both tables had features in view');
+    let zoomed = null;
+    if (empty) {
+      const moved = await page.evaluate((id) => {
+        window.DEMO.iceberg.model.select(id);
+        return window.DEMO.iceberg.model.zoomTo(id);
+      }, empty.id);
+      // The map moves, the debounced moveend fires, and the re-read takes as
+      // long as source.coop takes: poll rather than guess at a wait.
+      const features = await until(
+        // eslint-disable-next-line no-new-func -- the predicate runs in the page
+        new Function('return window.DEMO.sourceData(' + JSON.stringify(empty.id) + ')?.features || null'),
+        { what: 'the table to draw after zooming to it', timeout: 90_000 },
+      ).catch(() => 0);
+      zoomed = { moved, features };
+    }
+    check('"Zoom to data" takes the map to the table, and it then draws', !empty || (zoomed.moved && zoomed.features > 0),
+      empty ? `moved: ${zoomed.moved}; ${zoomed.features} features after zooming to ${empty.id.split('/').pop()}` : 'not needed');
     check('the two layers have different ids', new Set(drawn.map((l) => l.id)).size === 2, drawn.map((l) => l.id).join(', '));
     for (const l of drawn) await page.evaluate((id) => window.DEMO.manager.remove(id), l.id);
   }
+
+  // --- 5b. A projected CRS: State Plane, in US survey feet ------------------
+  // Two of the testbed tables are State Plane. They are the case a viewer
+  // that only knows 4326/3857/UTM fails on, and a large share of real
+  // local-government data is published this way.
+  for (const [name, inside, zoom] of [
+    ['sandy-parcels', [-111.85, 40.57], 12],
+    ['east-hampton-flood-zones', [-72.2, 41.0], 10],
+  ]) {
+    await page.evaluate(([lon, lat, z]) => window.DEMO.map.jumpTo({ center: [lon, lat], zoom: z }), [inside[0], inside[1], zoom]);
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/single-snapshot/${name}/collection.json`);
+    const layers = await until(() => {
+      const list = window.DEMO.layers();
+      if (!list.length) return null;
+      if (list[0].status === 'error') return list;
+      return window.DEMO.sourceData(list[0].id)?.features ? list : null;
+    }, { what: `${name} to draw`, timeout: 150_000 });
+    const id = layers[0].id;
+    const session = await page.evaluate((layerId) => window.DEMO.session(layerId), id);
+    const box = await page.evaluate((layerId) => window.DEMO.featureBbox(layerId), id);
+    const collection = await fetch(`${TESTBED}/single-snapshot/${name}/collection.json`).then((r) => r.json());
+    const declared = collection.extent.spatial.bbox[0];
+    const within = (point, b) => point[0] >= b[0] && point[0] <= b[2] && point[1] >= b[1] && point[1] <= b[3];
+
+    check(`${name} (${session?.crs}) draws, reprojected to lon/lat`, layers[0].status === 'ready' && box !== null && session?.reprojectedFrom === session?.crs,
+      `${session?.counts?.features} features of ${session?.counts?.rowsAvailable} rows, reprojected from ${session?.reprojectedFrom}`);
+    check(`${name} lands where it belongs on the ground`, Boolean(box) && within(inside, [box[0] - 0.02, box[1] - 0.02, box[2] + 0.02, box[3] + 0.02]) && within([box[0], box[1]], declared) && within([box[2], box[3]], declared),
+      `drawn ${box?.map((n) => n.toFixed(4)).join(', ')}; the collection declares ${declared.map((n) => n.toFixed(4)).join(', ')}`);
+    // The manifest and row-group bounds are in FEET, so the view box has to
+    // be projected into the table's CRS before any of them can be compared.
+    check(`${name} prunes in its own CRS rather than reading everything`, session?.counts?.rowGroupsTotal > 0 && session.counts.rowGroupsRead < session.counts.rowGroupsTotal,
+      `${session?.counts?.rowGroupsRead} of ${session?.counts?.rowGroupsTotal} row groups read; ${session?.counts?.rowsScanned} rows scanned of ${session?.counts?.rowsAvailable}`);
+    await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
+  }
+  await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-98, 39.5], zoom: 3.2 }));
 
   // --- 6. Errors say what was tried ---------------------------------------
   {
@@ -225,10 +301,10 @@ try {
     check('the panel has a file input and a directory input (the paths automation can drive)',
       inputs.length === 2 && inputs.some((i) => i.directory) && inputs.every((i) => i.multiple), JSON.stringify(inputs));
 
-    const tables = existsSync(TESTBED) ? readdirSync(TESTBED).filter((name) => existsSync(`${TESTBED}/${name}/metadata`)) : [];
-    const folder = tables.includes('ch-aerodromes') ? `${TESTBED}/ch-aerodromes` : null;
+    const tables = existsSync(LOCAL_TABLES) ? readdirSync(LOCAL_TABLES).filter((name) => existsSync(`${LOCAL_TABLES}/${name}/metadata`)) : [];
+    const folder = tables.includes('ch-aerodromes') ? `${LOCAL_TABLES}/ch-aerodromes` : null;
     if (!folder) {
-      console.log(`SKIP  a dropped table folder reads with no network — ${TESTBED}/ch-aerodromes is not on this machine`);
+      console.log(`SKIP  a dropped table folder reads with no network — ${LOCAL_TABLES}/ch-aerodromes is not on this machine`);
     } else {
       const before = network.length;
       await page.setInputFiles('.cng-iceberg input[webkitdirectory]', folder);

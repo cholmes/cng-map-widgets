@@ -644,17 +644,57 @@ is decided from the code alone:
 | none, `OGC:CRS84`, `CRS84`, `EPSG:4326` | drawn as it is |
 | `EPSG:4269`, `EPSG:4258`, `EPSG:4283` | drawn as it is: the offsets from WGS84 are under two metres and tied to moving plates, the same stance `@cngeo/maplibre`'s `projections.js` takes for its GRS80 UTM families |
 | `EPSG:3857` and its aliases | four lines of arithmetic, no dependency |
-| anything else | needs a proj4 definition: one proj4 ships, or one in `crsDefinitions` |
-| no definition | `ICEBERG_CRS_UNSUPPORTED`, naming the code |
+| anything else | a definition, looked for in this order: `crsDefinitions` → what proj4 ships → the EPSG registry, once per code |
+| nothing has it | `ICEBERG_CRS_UNSUPPORTED`, naming the code |
 
 proj4 2.22.0 is fetched lazily from a pinned jsdelivr URL (`PROJ4_CDN`) the
 first time a projected table is opened, and `setProj4Module(proj4)` hands in
 the page's own. `@cngeo/maplibre`'s renderer passes the 221 UTM definitions
-that package already generates, so a UTM table needs no network lookup and no
-request to a third party on the path to the first feature.
+that package already generates, so a UTM table needs no lookup at all.
 
-Refusing is the right answer for a code with no definition: the alternative
-is a table drawn in a tight cluster near 0/0 with no error at all.
+**The registry, and why there is one.** A State Plane zone cannot be
+generated the way a UTM zone can: each of the ~120 US zones has its own
+standard parallels and false origin, and local-government data — parcels,
+flood zones, zoning — is published in them as a matter of course. Two of the
+ten Portolan Iceberg testbed tables are State Plane in **US survey feet**
+(EPSG:3566 Utah Central, EPSG:2263 New York Long Island), and refusing them
+would fail on a large share of the data this widget exists for. The
+alternative to one cached lookup is shipping the EPSG database.
+
+```js
+EPSG_DEFINITION_URL;                       // 'https://epsg.io/{code}.proj4'
+await lookupCrsDefinition('EPSG:2263');    // the PROJ string, cached per code
+setCrsRegistry(async (code) => defs[code] ?? null);   // answer it yourself
+setCrsRegistry(null);                      // never ask anyone: unknown codes refuse
+clearCrsRegistry();                        // back to epsg.io
+```
+
+epsg.io, and `.proj4` rather than `.json`, for three measured reasons
+(2026-12-03): it answers `Access-Control-Allow-Origin: *`; a PROJ string is
+what proj4 takes directly, with no PROJJSON translation step to get the axis
+order or the prime meridian wrong; and it carries `+units=us-ft`, which is
+the one thing a State Plane table cannot lose. It is already on this repo's
+COG path — deck.gl-raster's registry asks the same host — so it is a newly
+explicit dependency, not a new one. The request is made once per code, only
+for a CRS that is neither lon/lat nor supplied, and never for an authority
+this cannot address (`ESRI:102739` refuses with no round trip).
+
+A lookup that fails because the network did is `ICEBERG_CRS_UNSUPPORTED`
+with `retryable: true` — the CRS may be fine and the host not — and is not
+remembered, so the next read tries again.
+
+**Bounds are in the table's own CRS.** A manifest's file bbox and a row
+group's bbox are in feet for the tables above, so `features({ bbox })`
+projects the lon/lat view INTO the table's CRS before comparing anything,
+sampling each edge at `BOX_EDGE_SAMPLES` points rather than taking the four
+corners: a Lambert Conformal Conic curves its parallels, and a view box that
+came out too small would prune away files that really are in view. Verified
+live: EPSG:3566 parcels read 46 of 48 row groups for a town-sized view and
+land on Sandy, Utah; EPSG:2263 flood zones read 7 of 9 and land on Long
+Island, both inside their collections' declared extents.
+
+Refusing is still the right answer for a code nothing can resolve: the
+alternative is a table drawn in a tight cluster near 0/0 with no error.
 
 ### `resolveIcebergInput(input, options?)`
 

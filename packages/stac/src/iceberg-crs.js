@@ -10,13 +10,24 @@
 //   2. EPSG:3857 (and its aliases) is inverted with four lines of arithmetic,
 //      because Web Mercator is the one projected CRS common enough to be
 //      worth having with no dependency at all;
-//   3. anything else needs a definition: either one proj4 already knows, or
-//      one the caller supplies in `crsDefinitions` -- which is how
-//      @cngeo/maplibre hands in the 221 UTM definitions it already generates
-//      (`utmDefinition()`), rather than this package growing a second copy or
-//      asking epsg.io on the path to the first feature;
-//   4. and when there is none, the table is refused with
+//   3. anything else needs a definition, looked for in this order: one the
+//      caller supplies in `crsDefinitions` -- which is how @cngeo/maplibre
+//      hands in the 221 UTM definitions it already generates
+//      (`utmDefinition()`) rather than this package growing a second copy or
+//      a network round trip for a zone it can compute; then one proj4 already
+//      knows; then the EPSG registry, fetched once per code and cached;
+//   4. and when the registry has none either, the table is refused with
 //      `ICEBERG_CRS_UNSUPPORTED` naming the code -- never drawn near 0/0.
+//
+// WHY A REGISTRY AT ALL, when every other third-party fetch in these packages
+// is a pinned module: a State Plane zone cannot be generated the way a UTM
+// zone can. Each of the ~120 US zones has its own standard parallels and
+// false origin, and local-government data -- parcels, flood zones, zoning --
+// is published in them as a matter of course. Two of the ten Iceberg testbed
+// tables are State Plane in US SURVEY FEET (EPSG:3566 Utah Central,
+// EPSG:2263 New York Long Island), and refusing them would fail on a large
+// share of the real data this widget exists for. The alternative to one
+// cached lookup is shipping the EPSG database, which is megabytes.
 //
 // proj4 itself is lazy and injectable, like every other third-party module in
 // these packages: a page that never opens a projected table never fetches it.
@@ -42,6 +53,82 @@ const MERCATOR_EXTENT = Math.PI * R; // 20037508.342789244
 
 /** proj4 2.22.0: the version @cngeo/maplibre already pins. */
 export const PROJ4_CDN = 'https://cdn.jsdelivr.net/npm/proj4@2.22.0/+esm';
+
+/**
+ * Where a definition for an unknown EPSG code is looked up. `{code}` is the
+ * numeric part.
+ *
+ * epsg.io, and `.proj4` rather than `.json`, for three measured reasons
+ * (2026-12-03): it answers `Access-Control-Allow-Origin: *`, so a page can
+ * read it; a PROJ string is what proj4 takes directly, with no PROJJSON
+ * translation step to get the prime meridian or the axis order wrong; and it
+ * carries `+units=us-ft` for the State Plane zones, which is the one thing
+ * that must not be lost. It is also already on this repo's COG path --
+ * deck.gl-raster's registry asks the same host -- so it is not a new
+ * dependency for a page, just a newly explicit one.
+ *
+ * It IS a request to a host that is neither the page's nor the data's. It is
+ * made once per code, only for a CRS that is neither lon/lat nor supplied by
+ * the caller, and `setCrsRegistry()` replaces it with your own.
+ */
+export const EPSG_DEFINITION_URL = 'https://epsg.io/{code}.proj4';
+
+/** @type {((code: string) => Promise<string|null>)|null} */
+let registry = null;
+/** @type {Map<string, Promise<string|null>>} */
+const definitions = new Map();
+
+/**
+ * Replace the EPSG lookup: a host that ships its own definitions, a page
+ * that will not talk to a third party, or a test.
+ * `setCrsRegistry(async (code) => defs[code] ?? null)`. Pass `null` to make
+ * every unknown code a refusal with no request at all.
+ * @param {((code: string) => Promise<string|null>)|null|undefined} lookup
+ */
+export function setCrsRegistry(lookup) {
+  registry = typeof lookup === 'function' ? lookup : lookup === null ? async () => null : null;
+  definitions.clear();
+}
+
+/** Undo `setCrsRegistry` (back to epsg.io) and forget what was looked up. */
+export function clearCrsRegistry() {
+  registry = null;
+  definitions.clear();
+}
+
+/**
+ * The PROJ definition of `code`, from the registry, or null when it has
+ * none. Looked up once per code; a failure is not remembered, so a lookup
+ * that failed on a flaky network is tried again next time.
+ * @param {string} code e.g. `EPSG:2263`
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ * @returns {Promise<string|null>}
+ */
+export function lookupCrsDefinition(code, options = {}) {
+  const held = definitions.get(code);
+  if (held) return held;
+  const attempt = (async () => {
+    if (registry) return registry(code);
+    // Only a numeric EPSG/SRID code can be looked up. An authority this
+    // cannot address (`ESRI:102739`, a WKT string) is a refusal, not a
+    // request, so the caller gets a message instead of a 404 round trip.
+    const match = /^(?:EPSG|SRID):(\d+)$/i.exec(code);
+    if (!match) return null;
+    const url = EPSG_DEFINITION_URL.replace('{code}', match[1]);
+    const doFetch = options.fetch ?? globalThis.fetch;
+    const response = await doFetch(url, { signal: options.signal });
+    if (!response.ok) return null;
+    const text = (await response.text()).trim();
+    // A code it does not have answers 200 with an HTML page or an empty
+    // body, so the shape is checked rather than the status.
+    return text.startsWith('+proj=') ? text : null;
+  })();
+  definitions.set(code, attempt);
+  attempt.catch(() => {
+    if (definitions.get(code) === attempt) definitions.delete(code);
+  });
+  return attempt;
+}
 
 let injectedProj4 = null;
 let loadingProj4 = null;
@@ -131,18 +218,31 @@ export async function lonLatTransform(crs, options = {}) {
       context: { crs: String(crs) },
     });
 
-  let proj4;
-  try {
-    proj4 = await loadProj4();
-  } catch (cause) {
-    if (supplied) throw cause; // a definition we could have used, but no proj4 to use it with
-    throw cause;
+  const proj4 = await loadProj4();
+  // A definition the caller gave wins; then one proj4 ships (4326, 3857, the
+  // WGS84 UTM zones); then the registry, once per code.
+  let definition = supplied;
+  if (!definition && !proj4.defs?.(code)) {
+    try {
+      definition = await lookupCrsDefinition(code, { fetch: options.fetch, signal: options.signal });
+    } catch (cause) {
+      throw new CngError(`The definition of ${crs} could not be looked up: ${cause?.message ?? cause}`, 'ICEBERG_CRS_UNSUPPORTED', {
+        cause,
+        // Retryable, unlike the other refusals here: the CRS may be fine and
+        // the network not.
+        retryable: true,
+        context: { crs: String(crs), url: EPSG_DEFINITION_URL.replace('{code}', code.replace(/^\D+:/, '')) },
+      });
+    }
+    if (!definition && !proj4.defs?.(code)) {
+      throw unsupported(`neither proj4 nor the EPSG registry has a definition for it.`);
+    }
   }
   let converter;
   try {
-    converter = proj4(supplied ?? code, 'EPSG:4326');
+    converter = proj4(definition ?? code, 'EPSG:4326');
   } catch (cause) {
-    throw unsupported(supplied ? `proj4 rejected the definition given for it (${cause?.message ?? cause}).` : 'proj4 has no definition for that code, and none was supplied.');
+    throw unsupported(`proj4 rejected its definition (${cause?.message ?? cause}).`);
   }
   if (!converter?.forward) throw unsupported('no transform could be built for it.');
   return {
@@ -189,23 +289,53 @@ export function reprojectGeometry(geometry, transform) {
 }
 
 /**
+ * How many points are sampled along each edge of a box being transformed.
+ * Four corners are not enough for a CONIC projection -- Lambert Conformal
+ * Conic, which every US State Plane zone is -- because its parallels curve:
+ * the northern edge of a box bows away from the corners, so a corner-only
+ * box is too small, and a view box that is too small prunes away files and
+ * row groups that really do hold features in view. Measured on EPSG:2263
+ * (New York Long Island, US survey feet), a 1-degree view: the corner-only
+ * box misses about 300 m of the curved edge. Nine points an edge brings that
+ * under a metre, for 32 proj4 calls per read.
+ */
+export const BOX_EDGE_SAMPLES = 9;
+
+/** The outline of a box, sampled along its edges, in the box's own units. */
+function outline(bbox, samples = BOX_EDGE_SAMPLES) {
+  const points = [];
+  const steps = Math.max(2, samples) - 1;
+  for (let i = 0; i <= steps; i++) {
+    const fx = bbox[0] + ((bbox[2] - bbox[0]) * i) / steps;
+    const fy = bbox[1] + ((bbox[3] - bbox[1]) * i) / steps;
+    points.push([fx, bbox[1]], [fx, bbox[3]], [bbox[0], fy], [bbox[2], fy]);
+  }
+  return points;
+}
+
+/**
+ * The smallest box in `units` that holds every point of `bbox`'s outline,
+ * or null when nothing survives the transform.
+ * @param {[number, number, number, number]} bbox
+ * @param {(p: number[]) => number[]} project
+ */
+export function projectBox(bbox, project) {
+  const points = outline(bbox).map((p) => project(p));
+  const xs = points.map((p) => p[0]).filter(Number.isFinite);
+  const ys = points.map((p) => p[1]).filter(Number.isFinite);
+  if (!xs.length || !ys.length) return null;
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+/**
  * A lon/lat `[w, s, e, n]` expressed in the table's own CRS, so file bounds
- * (which are in that CRS) can be compared with a map view. The box is
- * transformed corner by corner and re-ordered, which is right for the
- * axis-aligned projections this path supports.
+ * and row-group bounds (which are in that CRS) can be compared with a map
+ * view. Sampled along the edges, not just at the corners: see
+ * `BOX_EDGE_SAMPLES`.
  * @param {[number, number, number, number]} bbox
  * @param {{ inverse: (p: number[]) => number[] }|null} transform
  */
 export function bboxToCrs(bbox, transform) {
   if (!transform) return bbox;
-  const corners = [
-    [bbox[0], bbox[1]],
-    [bbox[2], bbox[1]],
-    [bbox[2], bbox[3]],
-    [bbox[0], bbox[3]],
-  ].map((p) => transform.inverse(p));
-  const xs = corners.map((p) => p[0]).filter(Number.isFinite);
-  const ys = corners.map((p) => p[1]).filter(Number.isFinite);
-  if (xs.length < 2 || ys.length < 2) return null;
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  return projectBox(bbox, (p) => transform.inverse(p));
 }

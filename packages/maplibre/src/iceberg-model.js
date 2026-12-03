@@ -502,6 +502,17 @@ export function createIcebergModel(options = {}) {
     refresh(layerId = state.activeId) {
       return manager.handle(layerId)?.refresh() ?? Promise.resolve();
     },
+    /**
+     * Frame the map on a layer's whole table, from the bounds its manifests
+     * publish. What the "nothing in this view" note asks for, and the only
+     * way out of an empty view when the table is somewhere else entirely.
+     */
+    zoomTo(layerId = state.activeId) {
+      const extent = manager.handle(layerId)?.state?.extent;
+      if (!extent || !options.map) return false;
+      fitAreaBounds(options.map, [extent], { padding: 40, maxZoom: 14 });
+      return true;
+    },
     remove(layerId = state.activeId) {
       if (layerId) manager.remove(layerId);
     },

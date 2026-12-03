@@ -23,7 +23,24 @@ export { RENDER_FIELDS, renderFromLayers, layersFromRender } from './render-colu
 export { chunksFromStac } from './chunks-from-stac.js';
 export { openIcebergTable, openIcebergTableWith, IcebergTable, splitMetadataUrl, geometryBbox, boxesIntersect, decodeGeoBound, rowRangesForBbox, settleIntegers, WKB_COLUMN_NAMES, DEFAULT_FEATURE_LIMIT } from './iceberg-table.js';
 export { ICEBERG_MEDIA_TYPE, isIcebergAsset, icebergAssetOf, icebergLayerSource, openIcebergFromCollection } from './iceberg-asset.js';
-export { crsOfGeoType, isLonLat, lonLatTransform, reprojectGeometry, bboxToCrs, LONLAT_CRS, PROJ4_CDN, loadProj4, setProj4Module, clearProj4Module } from './iceberg-crs.js';
+export {
+  crsOfGeoType,
+  isLonLat,
+  lonLatTransform,
+  reprojectGeometry,
+  bboxToCrs,
+  projectBox,
+  BOX_EDGE_SAMPLES,
+  lookupCrsDefinition,
+  setCrsRegistry,
+  clearCrsRegistry,
+  LONLAT_CRS,
+  PROJ4_CDN,
+  EPSG_DEFINITION_URL,
+  loadProj4,
+  setProj4Module,
+  clearProj4Module,
+} from './iceberg-crs.js';
 export { classifyIcebergDocument, resolveIcebergInput, walkStacCatalog, metadataFileNamesFor } from './iceberg-input.js';
 export { localEntries, classifyLocalDrop, localIcebergSource, rangeFetchResolver, MAX_LOCAL_BYTES } from './iceberg-local.js';
 export { ICEBIRD_VERSION, ICEBIRD_URLS, ICEBIRD_REQUIRED_EXPORTS, loadIcebird, setIcebirdModules, clearIcebirdModules } from './icebird-loader.js';
