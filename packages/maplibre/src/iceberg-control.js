@@ -69,7 +69,10 @@ const CSS = `
 .cng-ib-layer { border-top: 1px solid var(--cng-border); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; }
 .cng-ib-layer select { width: 100%; }
 .cng-ib-note { color: var(--cng-meta); }
-.cng-ib-note.is-sample { color: var(--cng-warn, var(--cng-error)); }
+/* A sample is not an error: it is the ordinary state of a large table, and
+   colouring it like a failure would teach people to ignore the one line that
+   matters. The badge tokens are the theme's "notice", and they exist. */
+.cng-ib-note.is-sample { color: var(--cng-badge-ink); background: var(--cng-badge-bg); border-radius: 3px; padding: 2px 4px; }
 .cng-iceberg [hidden] { display: none !important; }
 .cng-ib-file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 `;

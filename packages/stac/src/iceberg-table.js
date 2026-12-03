@@ -688,8 +688,12 @@ export class IcebergTable {
     const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.trunc(options.limit) : DEFAULT_FEATURE_LIMIT;
     const viewBbox = Array.isArray(options.bbox) && options.bbox.length === 4 ? options.bbox : null;
     // File bounds and row coordinates are in the TABLE's CRS, so the view box
-    // moves into that CRS rather than every bound moving out of it.
+    // moves into that CRS rather than every bound moving out of it. That
+    // transform can fail -- a view outside a projection's domain comes back
+    // non-finite -- and a box that quietly became null would read EVERYWHERE
+    // while the caller believed it had asked for a box. So it is reported.
     const bboxInCrs = viewBbox ? bboxToCrs(viewBbox, transform) : null;
+    const bboxUnusable = Boolean(viewBbox) && bboxInCrs === null;
 
     const { entries, rows: rowsAvailable, hasDeletes } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
     stop();
@@ -828,7 +832,9 @@ export class IcebergTable {
     settleIntegers(features, attributes);
 
     const truncated = features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0));
-    const reason = truncated
+    const reason = bboxUnusable
+      ? `the view could not be expressed in the table's own CRS (${geometry.crs}), so the whole table was read up to the limit`
+      : truncated
       ? `the first ${features.length} features of ${selected.length === entries.length ? 'the table' : `${selected.length} of ${entries.length} files`}, stopped at the limit`
       : withoutBounds > 0 && bboxInCrs
         ? `${withoutBounds} of the files read publish no geometry bounds, so they could not be narrowed to the view`
@@ -838,8 +844,10 @@ export class IcebergTable {
       type: 'FeatureCollection',
       features,
       /** False when this is a sample rather than everything that matches. */
-      complete: !truncated,
+      complete: !truncated && !bboxUnusable,
       truncated,
+      /** True when a bbox was asked for and could not be used; `reason` says so. */
+      bboxUnusable,
       reason,
       limit,
       counts: {

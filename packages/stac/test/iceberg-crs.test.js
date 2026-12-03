@@ -295,3 +295,13 @@ test('bboxToCrs: a Web Mercator view box comes back in metres', async () => {
   assert.ok(Math.abs(xmax - 20037508.34) < 1, `xmax ${xmax}`);
   assert.ok(ymin < 0 && ymax > 0 && Math.abs(ymax + ymin) < 1, 'symmetric about the equator');
 });
+
+test('bboxToCrs: a box no corner of which survives the inverse is null, not a box', () => {
+  // `features()` turns this null into `bboxUnusable: true` and says so in
+  // `reason`, rather than reading the whole table while the caller believes
+  // it asked for a view.
+  const nowhere = { inverse: () => [Number.NaN, Number.NaN] };
+  assert.equal(bboxToCrs([0, 0, 1, 1], nowhere), null);
+  const half = { inverse: ([x, y]) => (x > 0 ? [x, y] : [Number.POSITIVE_INFINITY, y]) };
+  assert.equal(bboxToCrs([-1, -1, -0.5, -0.5], half), null, 'every corner infinite');
+});
