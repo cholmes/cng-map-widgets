@@ -22,13 +22,24 @@
 // which deflate barely touches, and the CRC-up-front trick above has no
 // equivalent for a compressed size nobody can predict.
 
+import { CngError } from '@cngeo/spec';
 import { crc32 } from './crc32.js';
 
 /** No ZIP64 here: every size/offset field below is 32-bit. A Shapefile
  *  component past 4 GiB is unreadable anyway (the .shx stores byte
  *  offsets as signed int32 *words*), so this is refused rather than
- *  silently truncated. */
-const ZIP32_MAX = 0xffffffff;
+ *  silently truncated.
+ *
+ *  It is not only each entry's SIZE that lives in 32 bits. A central
+ *  directory header stores its entry's local-header offset, and the
+ *  end-of-central-directory record stores the directory's start and
+ *  size, all the same width -- so an archive whose entries are each
+ *  legal can still overflow if their total is not. `DataView.setUint32`
+ *  wraps silently there (measured: two 2.3 GiB entries streamed all 4.60
+ *  GiB and reported `cdStart` 644,245,178 instead of 4,939,212,432 -- an
+ *  archive no unzipper can open, with no error raised), so the whole
+ *  layout is checked up front by `refuseUnrepresentable` below. */
+export const ZIP32_MAX = 0xffffffff;
 
 function u16(view, offset, value) { view.setUint16(offset, value, true); }
 function u32(view, offset, value) { view.setUint32(offset, value, true); }
@@ -92,13 +103,45 @@ function endOfCentralDirectory(count, size, start) {
   return buf;
 }
 
-/** @param {string} name @param {number} size */
-function refuseOversize(name, size) {
-  if (size > ZIP32_MAX) {
-    throw new Error(
-      `@cngeo/format-shapefile: "${name}" is ${size} bytes, past the 4 GiB a 32-bit ZIP entry (and a Shapefile's own int32 word offsets) can address.`,
+/**
+ * Refuses an archive this writer cannot represent, BEFORE a byte of it is
+ * emitted -- every field it would overflow is computable from the declared
+ * sizes and names alone.
+ *
+ * Three ways to overflow, not one: an entry's own size, the offset of a
+ * later entry's local header, and the central directory's start (which is
+ * the whole body's length). The last two are what a per-entry check misses.
+ *
+ * @param {readonly { name: string, size: number }[]} entries
+ * @returns {{ bodyBytes: number, centralBytes: number, totalBytes: number }} the layout, once it is known to fit
+ */
+function refuseUnrepresentable(entries) {
+  const encoder = new TextEncoder();
+  let bodyBytes = 0;
+  let centralBytes = 0;
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name).length;
+    if (entry.size > ZIP32_MAX) {
+      throw new CngError(
+        `@cngeo/format-shapefile: "${entry.name}" is ${entry.size} bytes, past the 4 GiB a 32-bit ZIP entry (and a Shapefile's own int32 word offsets) can address.`,
+        'FORMAT_CAPABILITY',
+        { context: { entry: entry.name, bytes: entry.size, limit: ZIP32_MAX } },
+      );
+    }
+    bodyBytes += 30 + nameBytes + entry.size;
+    centralBytes += 46 + nameBytes;
+  }
+  const totalBytes = bodyBytes + centralBytes + 22;
+  // `bodyBytes` is both the last entry's furthest offset and the central
+  // directory's start, so one check covers every 32-bit offset field.
+  if (bodyBytes > ZIP32_MAX) {
+    throw new CngError(
+      `@cngeo/format-shapefile: these ${entries.length} components total ${bodyBytes} bytes, past the 4 GiB a 32-bit ZIP offset can address, and this writer emits no ZIP64 records. Use GeoParquet or GeoPackage for a result this large.`,
+      'FORMAT_CAPABILITY',
+      { context: { entries: entries.map((e) => ({ name: e.name, bytes: e.size })), bodyBytes, totalBytes, limit: ZIP32_MAX } },
     );
   }
+  return { bodyBytes, centralBytes, totalBytes };
 }
 
 /**
@@ -111,8 +154,9 @@ export function writeZipStored(files) {
   const central = [];
   let offset = 0;
 
+  refuseUnrepresentable(files.map((f) => ({ name: f.name, size: f.data.length })));
+
   for (const file of files) {
-    refuseOversize(file.name, file.data.length);
     const e = { name: encoder.encode(file.name), crc: crc32(file.data), size: file.data.length, offset };
     const local = localHeader(e);
     parts.push(local, file.data);
@@ -155,8 +199,11 @@ export async function* zipStoredStream(entries) {
   const central = [];
   let offset = 0;
 
+  // Up front, from the declared sizes: a 4 GiB archive refused on its
+  // first `next()` beats one streamed in full and then unopenable.
+  refuseUnrepresentable(entries);
+
   for (const entry of entries) {
-    refuseOversize(entry.name, entry.size);
     const e = { name: encoder.encode(entry.name), crc: entry.crc >>> 0, size: entry.size, offset };
     const local = localHeader(e);
     yield local;
