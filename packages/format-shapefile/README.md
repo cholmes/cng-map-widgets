@@ -92,6 +92,28 @@ Safari today) still caps any download at 256 MiB and refuses above it with
 `SINK_QUOTA_EXCEEDED`, whatever the format streams: that is the sink's
 limit, not this package's, and `effectiveCeiling` reports it as such.
 
+**OPFS quota is invisible to any `Ceiling`** — the same gap
+`@cngeo/format-gpkg` documents for its own OPFS path, and smaller here
+(the spool is about the size of the output, not a database plus a copy).
+Running out of room raises **`FORMAT_QUOTA_EXCEEDED`**, the code PR #14
+added to `@cngeo/spec`'s taxonomy for exactly this condition, with
+`context.backend` and `retryable: false`; the half-written spool is
+deleted. A UI should offer `geojson`, `geoparquet` or `parquet-raw`, which
+need no scratch space, rather than report an internal error. Node's
+`ENOSPC`/`EDQUOT` maps to the same code.
+
+**Leftover spools are collected.** `dispose()` runs on success, on
+`abort()` and on a failure — but not when a page is closed or reloaded
+mid-download, which would otherwise leave spool files in OPFS that nothing
+ever removes. `sweepOpfsSpools()` runs once per session (the capability
+probe starts it, without awaiting it) and removes only files this module
+named, only when they are older than `SPOOL_SWEEP_MIN_AGE_MS` (24 h), and
+only when OPFS lets it — `createWritable()` holds a write lock for the
+life of a spool and OPFS refuses to remove a file that has one. Those two
+interlocks are why this needs nothing like `@cngeo/format-gpkg`'s claim
+file: a spool's name carries the `Date.now()` that created it, and no
+download runs for a day.
+
 ## Why a `.shp.zip`, not four separate files
 
 A Shapefile is really five sibling files (`.shp`/`.shx`/`.dbf`/`.prj`/

@@ -641,6 +641,14 @@ a 1.2 GB GeoPackage writes in Chromium at ~228 MB/s holding ~337 MB, and
 peak memory grows by 0.30 bytes per output byte against sql.js's 2.99.
 `suggestedFormats` never names the raw path (see pitfall 11).
 
+`shapefile`'s spool reaches the same wall through a different API, and
+raises the same `FORMAT_QUOTA_EXCEEDED` (with `context.backend`,
+`retryable: false`, and the half-written spool deleted); Node's `ENOSPC`
+maps to it too. It needs neither of the other two codes — no worker, so
+nothing to time out. Spools an interrupted page left behind are collected
+once per session by `sweepOpfsSpools()`, which only ever removes files
+older than 24 hours that OPFS is not holding a write lock on.
+
 **`shapefile` streams, but only where it has somewhere to spool to.** It
 writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
 a browser, a temp file in Node — and assembles the `.shp.zip` at `close()`,

@@ -45,6 +45,7 @@
 // A spool is written, then sealed, then read once, then disposed. It is
 // not a file system: no seeking, no re-reading, no second writer.
 
+import { CngError } from '@cngeo/spec';
 import { crc32Update, crc32Final } from './crc32.js';
 
 /** Bytes buffered before a spool write actually goes out, and the size of
@@ -54,6 +55,56 @@ export const CHUNK_BYTES = 1024 * 1024;
 
 /** The directory an OPFS spool creates under the origin's private root. */
 export const SPOOL_DIR = '.cng-shapefile-spool';
+
+/**
+ * How old a leftover spool must be before `sweepOpfsSpools` will collect
+ * it. This is the sweep's main interlock, and the reason this package
+ * needs nothing like @cngeo/format-gpkg's claim file: a spool's name
+ * begins with the `Date.now()` that created it, no download runs for a
+ * day, and a leak that is collected a day late is still collected.
+ *
+ * The write lock `createWritable()` holds is the second interlock, for the
+ * pathological case of a download that HAS run for a day.
+ */
+export const SPOOL_SWEEP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Maps a spool-write failure onto @cngeo/spec's taxonomy, or returns it
+ * unchanged.
+ *
+ * "Out of room" is the one failure a caller can act on -- offer another
+ * format, as @cngeo/format-gpkg's README says for the same code -- and it
+ * arrived here as a bare DOMException, which a consumer switching on
+ * `err.code` (AGENTS.md: "the code is the API") matched as nothing at
+ * all. PR #14 put `FORMAT_QUOTA_EXCEEDED` in the taxonomy for its own
+ * OPFS path; this is the same condition reached through a different API.
+ *
+ * `err.name` is the dependable signal in a browser, for the reason
+ * format-gpkg's worker documents at length: a DOMException from OPFS says
+ * 'QuotaExceededError' there and may say nothing about quota in its
+ * message, and its legacy numeric `code` is not one of ours. In Node the
+ * signal is `errno`'s string form.
+ *
+ * @param {any} err
+ * @param {'opfs'|'node'|'memory'} backend
+ * @returns {any}
+ */
+export function spoolWriteError(err, backend) {
+  const name = err?.name ? String(err.name) : '';
+  const code = typeof err?.code === 'string' ? err.code : '';
+  const outOfRoom =
+    name === 'QuotaExceededError' ||
+    code === 'ENOSPC' ||
+    code === 'EDQUOT' ||
+    /QuotaExceeded|No space available|no space left/i.test(String(err?.message ?? ''));
+  if (!outOfRoom) return err;
+  return new CngError(
+    `@cngeo/format-shapefile: ran out of room while spooling this Shapefile's components (${backend}). A format that streams straight to the sink -- GeoJSON, GeoParquet, or the raw parquet passthrough -- does not need this scratch space.`,
+    'FORMAT_QUOTA_EXCEEDED',
+    // Not retryable: the same run would need the same room.
+    { context: { backend }, retryable: false, cause: err },
+  );
+}
 
 /**
  * @typedef {Object} Spool
@@ -182,7 +233,11 @@ export async function nodeSpool(name) {
   return spoolOver({
     backend: 'node',
     async write(bytes) {
-      await handle.write(bytes);
+      try {
+        await handle.write(bytes);
+      } catch (err) {
+        throw spoolWriteError(err, 'node');
+      }
     },
     async *read() {
       let position = 0;
@@ -231,11 +286,27 @@ export async function opfsSpool(name, options = {}) {
   return spoolOver({
     backend: 'opfs',
     async write(bytes) {
-      await writable.write(bytes);
+      try {
+        await writable.write(bytes);
+      } catch (err) {
+        throw spoolWriteError(err, 'opfs');
+      }
     },
     async finish() {
-      await writable.close();
-      writable = null;
+      // `createWritable()` commits on close, so this is where a quota
+      // failure surfaces in some engines rather than at the write.
+      const stream = writable;
+      try {
+        await stream.close();
+        writable = null;
+      } catch (err) {
+        // Release the write lock before giving up, or `dispose()` cannot
+        // remove the entry and the failed run leaks the very space it ran
+        // out of.
+        await stream.abort?.().catch?.(() => {});
+        writable = null;
+        throw spoolWriteError(err, 'opfs');
+      }
     },
     async *read() {
       const file = await handle.getFile();
@@ -253,6 +324,103 @@ export async function opfsSpool(name, options = {}) {
       await dir.removeEntry(unique).catch(() => {});
     },
   });
+}
+
+/** @type {Promise<{ removed: number, kept: number, skipped: number }>|null} */
+let sweepPromise = null;
+
+/**
+ * Collects spool files no download owns any more, once per session.
+ *
+ * A page closed, reloaded or crashed mid-download leaves its spools in
+ * OPFS, and nothing else ever collects them: `dispose()` runs on success,
+ * on `abort()` and on a failure, but not on a navigation. Left alone that
+ * is an unbounded storage leak which eventually becomes
+ * `FORMAT_QUOTA_EXCEEDED` for every format on the origin.
+ *
+ * @cngeo/format-gpkg's sweep interlocks on a `.cng-claim` file held by a
+ * `FileSystemSyncAccessHandle`, because a VFS directory's name says
+ * nothing about when it was made and SQLite may hold one open
+ * indefinitely. Neither is true here, so the interlock is simpler and
+ * needs no worker:
+ *
+ *   1. AGE. A spool's name begins with the `Date.now()` that created it.
+ *      Nothing under `SPOOL_SWEEP_MIN_AGE_MS` is touched, and no download
+ *      runs for a day. This alone makes the sweep safe beside a
+ *      concurrent download -- its spool is minutes old.
+ *   2. THE WRITE LOCK. `createWritable()` holds one for the life of the
+ *      spool, and OPFS refuses to `removeEntry` a file that has one. So
+ *      even a download that HAS run for a day is skipped, by the storage
+ *      layer itself rather than by a convention.
+ *
+ * Only names this module's own `opfsSpool` would have produced are
+ * considered; anything else in the directory is counted as `skipped` and
+ * left where it is.
+ *
+ * Never rejects, and never fails a download: housekeeping that cannot run
+ * is housekeeping that did not run.
+ *
+ * @param {{ force?: boolean, root?: FileSystemDirectoryHandle, minAgeMs?: number, now?: number }} [options]
+ * @returns {Promise<{ removed: number, kept: number, skipped: number }>}
+ */
+export function sweepOpfsSpools(options = {}) {
+  if (options.force) sweepPromise = null;
+  if (sweepPromise) return sweepPromise;
+  const minAgeMs = options.minAgeMs ?? SPOOL_SWEEP_MIN_AGE_MS;
+  const now = options.now ?? Date.now();
+  sweepPromise = (async () => {
+    const tally = { removed: 0, kept: 0, skipped: 0 };
+    try {
+      const root = options.root ?? (await navigator.storage.getDirectory());
+      const dir = await root.getDirectoryHandle(SPOOL_DIR);
+      /** @type {string[]} */
+      const names = [];
+      for await (const name of dir.keys()) names.push(name);
+      for (const name of names) {
+        const created = createdAtOf(name);
+        if (created === null) {
+          tally.skipped += 1;
+          continue;
+        }
+        if (now - created < minAgeMs) {
+          tally.kept += 1;
+          continue;
+        }
+        try {
+          await dir.removeEntry(name);
+          tally.removed += 1;
+        } catch {
+          // A live writable, most likely -- interlock 2 above. Either way,
+          // not ours to force.
+          tally.kept += 1;
+        }
+      }
+    } catch {
+      /* no OPFS, no spool directory, or no permission to enumerate it */
+    }
+    return tally;
+  })();
+  return sweepPromise;
+}
+
+/** The component names `opfsSpool` is ever asked for -- the three bodies
+ *  the writer spools, and the probe's own round trip. */
+const SPOOL_BODY_NAMES = new Set(['body.shp', 'body.shx', 'body.dbf', 'probe']);
+
+/** The `Date.now()` encoded in a spool's name by `opfsSpool`, or `null`
+ *  for a name this module did not write.
+ *
+ *  The body name has to be one of ours, not merely "something after two
+ *  dashes": `something-else-entirely.txt` parses as a base-36 timestamp
+ *  perfectly well, and a sweep should not be guessing about a file it did
+ *  not create. */
+function createdAtOf(name) {
+  const match = /^([0-9a-z]+)-([0-9a-z]+)-(.+)$/.exec(name);
+  if (!match || !SPOOL_BODY_NAMES.has(match[3])) return null;
+  const created = parseInt(match[1], 36);
+  // A plausible millisecond timestamp: after 2001 and not absurdly future.
+  if (!Number.isFinite(created) || created < 1e12 || created > 1e14) return null;
+  return created;
 }
 
 /** @type {Promise<{ ok: boolean, reason: string|null }>|null} */
@@ -278,6 +446,11 @@ export function probeOpfs(options = {}) {
       let seen = 0;
       for await (const chunk of spool.read()) seen += chunk.length;
       if (seen !== 4) return { ok: false, reason: 'read-back-mismatch' };
+      // The one place per session that is known to have a usable OPFS, so
+      // the one place to collect spools an earlier page left behind.
+      // Deliberately NOT awaited: a download must never wait on
+      // housekeeping, and `sweepOpfsSpools()` never rejects.
+      void sweepOpfsSpools();
       return { ok: true, reason: null };
     } catch (err) {
       return { ok: false, reason: err?.name === 'SecurityError' ? 'opfs-blocked' : 'opfs-unusable' };

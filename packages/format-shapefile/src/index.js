@@ -52,7 +52,20 @@ export { writeDbf, dbfFields, dbfHeader, dbfRecord, dbfRecordLength, dbfHeaderLe
 export { SHAPE_TYPE, shapeFamilyOf, polygonRingsForShapefile, buildShapeRecordContent, assembleShpShx, shpHeader, shpRecordHeader, shxRecord } from './shp.js';
 export { writeZipStored, zipStoredStream } from './zip.js';
 export { crc32, crc32Update, crc32Final, crc32Combine } from './crc32.js';
-export { memorySpool, nodeSpool, opfsSpool, probeOpfs, probeNodeFs, probeSpoolBackend, spoolFactory, CHUNK_BYTES, SPOOL_DIR } from './spool.js';
+export {
+  memorySpool,
+  nodeSpool,
+  opfsSpool,
+  probeOpfs,
+  probeNodeFs,
+  probeSpoolBackend,
+  spoolFactory,
+  spoolWriteError,
+  sweepOpfsSpools,
+  CHUNK_BYTES,
+  SPOOL_DIR,
+  SPOOL_SWEEP_MIN_AGE_MS,
+} from './spool.js';
 export { wkbToGeoJson } from './wkb-decode.js';
 
 import { createShapefileFormat, estimateShapefileBytes, SPOOL_CAPABILITIES, MEMORY_CAPABILITIES } from './shapefile-writer.js';
