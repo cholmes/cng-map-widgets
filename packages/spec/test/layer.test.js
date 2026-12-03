@@ -6,8 +6,8 @@ const ok = { spec: 'cng-layer/1.0', id: 'a', title: 'A', kind: 'cog', source: { 
 
 test('the contract version and kinds are what the design names', () => {
   assert.equal(LAYER_SPEC, 'cng-layer/1.0');
-  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline', 'table', 'unsupported']);
-  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline']);
+  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
+  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
   assert.throws(() => LAYER_KINDS.push('wms'));
 });
 
@@ -123,3 +123,59 @@ test('layerSlug keeps ids usable as MapLibre ids', () => {
   assert.equal(layerSlug('ok_id-1'), 'ok_id-1');
   assert.equal(layerSlug('naip:overview_national'), 'naip-overview_national');
 });
+
+// --- iceberg ---------------------------------------------------------------
+// A kind whose whole source is one URL plus what to read of it, so the checks
+// are about what a WRONG value would do on the map: a snapshot id that lost
+// precision as a double would draw a different commit with no error, and a
+// local ref that is gone would draw nothing.
+
+const iceberg = (source) => ({ spec: 'cng-layer/1.0', id: 't', kind: 'iceberg', source });
+
+test('an iceberg spec needs only a metadata.json URL', () => {
+  const out = validateLayerSpec(iceberg({ url: 'https://h/t/metadata/v1.metadata.json' }));
+  assert.equal(out.kind, 'iceberg');
+  assert.equal(out.source.url, 'https://h/t/metadata/v1.metadata.json');
+  assert.ok(RENDERABLE_KINDS.includes('iceberg'), 'and it is drawable');
+});
+
+test('an iceberg spec carries what to read of the table', () => {
+  const out = validateLayerSpec(
+    iceberg({
+      url: 'https://h/t/metadata/v1.metadata.json',
+      snapshotId: '2423705212070091269',
+      geometryColumn: 'geom',
+      fields: ['id', 'name'],
+      maxFeatures: 1000,
+      followView: false,
+      rowCount: 20000,
+    }),
+  );
+  assert.equal(out.source.snapshotId, '2423705212070091269', 'kept as a string: 64-bit ids do not survive a double');
+  assert.deepEqual(out.source.fields, ['id', 'name']);
+  assert.equal(out.source.followView, false);
+});
+
+test('a dropped iceberg table names itself instead of a URL', () => {
+  const out = validateLayerSpec(iceberg({ local: true, ref: 'dropped:ch-aerodromes' }));
+  assert.equal(out.source.ref, 'dropped:ch-aerodromes');
+  assert.throws(() => validateLayerSpec(iceberg({ local: true })), (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.ref');
+});
+
+for (const [name, source, field] of [
+  ['no url at all', {}, 'source.url'],
+  ['an s3 url', { url: 's3://bucket/t/metadata/v1.metadata.json' }, 'source.url'],
+  ['a snapshot id that is not digits', { url: 'https://h/t/metadata/v1.metadata.json', snapshotId: 'latest' }, 'source.snapshotId'],
+  ['a snapshot id past the safe integer range', { url: 'https://h/t/metadata/v1.metadata.json', snapshotId: 2423705212070091269 }, 'source.snapshotId'],
+  ['an empty geometry column', { url: 'https://h/t/metadata/v1.metadata.json', geometryColumn: '' }, 'source.geometryColumn'],
+  ['fields that are not names', { url: 'https://h/t/metadata/v1.metadata.json', fields: [1, 2] }, 'source.fields'],
+  ['a maxFeatures of zero', { url: 'https://h/t/metadata/v1.metadata.json', maxFeatures: 0 }, 'source.maxFeatures'],
+  ['a followView that is not a boolean', { url: 'https://h/t/metadata/v1.metadata.json', followView: 'yes' }, 'source.followView'],
+]) {
+  test(`an iceberg spec with ${name} is refused, naming the field`, () => {
+    assert.throws(
+      () => validateLayerSpec(iceberg(source)),
+      (err) => err.code === 'LAYER_INVALID' && err.context.field === field,
+    );
+  });
+}

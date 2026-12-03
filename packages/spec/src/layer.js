@@ -22,13 +22,13 @@ import { CngError } from './errors.js';
 export const LAYER_SPEC = 'cng-layer/1.0';
 
 /** Every kind a LayerSpec may carry. */
-export const LAYER_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline', 'table', 'unsupported']);
+export const LAYER_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
 
 /** The kinds a map can draw. `table` and `unsupported` are described, not drawn. */
-export const RENDERABLE_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline']);
+export const RENDERABLE_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
 
 /**
- * @typedef {'pmtiles-vector'|'cog'|'scenes'|'geojson'|'timeline'|'table'|'unsupported'} LayerKind
+ * @typedef {'pmtiles-vector'|'cog'|'scenes'|'geojson'|'iceberg'|'timeline'|'table'|'unsupported'} LayerKind
  * @typedef {{ text?: string, license?: string, url?: string, shareAlike?: boolean, share_alike?: boolean }} LayerAttribution
  * @typedef {Object} LayerSpec
  * @property {'cng-layer/1.0'} spec
@@ -79,6 +79,54 @@ const SOURCE_CHECKS = {
     if (source.data && typeof source.data === 'object') return;
     if (source.url !== undefined) return;
     throw invalid('A geojson LayerSpec needs source.data (a GeoJSON object) or source.url', 'source');
+  },
+  // An Apache Iceberg table, read in the browser by @cngeo/stac (icebird) and
+  // drawn as GeoJSON. `url` is the table's metadata.json: the one file that
+  // names every snapshot, schema and manifest, so one URL IS the table. The
+  // rest is what to read of it, and all of it is optional -- a bare `{ url }`
+  // draws the current snapshot's first `maxFeatures` features.
+  //
+  // `snapshotId` is a decimal STRING, not a number: Iceberg ids are 64-bit
+  // and `2423705212070091269` does not survive a JSON round trip as a double
+  // (AGENTS.md pitfall 5 is the same hazard one layer down). A number is
+  // accepted when it is an exact integer, and a non-digit string is refused
+  // rather than silently ignored -- being shown the wrong commit is worse
+  // than being told the id is wrong.
+  iceberg(source) {
+    // A table a user DROPPED on the page is read from `File` objects the page
+    // holds, so there is no URL to put here and no spec to share: it names
+    // the table instead (`{ local: true, ref }`), and the renderer looks the
+    // ref up in what the page provided. Saving such a stack and reloading it
+    // gives a layer whose ref is gone, which the renderer reports as an error
+    // rather than drawing nothing -- the honest answer for a layer that only
+    // ever existed in one tab.
+    if (source.local === true) {
+      if (typeof source.ref !== 'string' || !source.ref) {
+        throw invalid('A local iceberg LayerSpec needs source.ref: the name the page provided its table under', 'source.ref');
+      }
+    } else {
+      requireUrl(source.url, 'source.url');
+    }
+    if (source.snapshotId !== undefined && source.snapshotId !== null) {
+      const id = source.snapshotId;
+      const fine = typeof id === 'string' ? /^\d+$/.test(id) : typeof id === 'number' && Number.isSafeInteger(id) && id >= 0;
+      if (!fine) throw invalid(`An iceberg LayerSpec's source.snapshotId must be a string of digits (a 64-bit Iceberg snapshot id), got ${JSON.stringify(id)}`, 'source.snapshotId');
+    }
+    if (source.geometryColumn !== undefined && (typeof source.geometryColumn !== 'string' || !source.geometryColumn)) {
+      throw invalid('An iceberg LayerSpec\'s source.geometryColumn must be a non-empty string', 'source.geometryColumn');
+    }
+    if (source.fields !== undefined && (!Array.isArray(source.fields) || source.fields.some((f) => typeof f !== 'string'))) {
+      throw invalid('An iceberg LayerSpec\'s source.fields must be an array of column names', 'source.fields');
+    }
+    if (source.maxFeatures !== undefined) {
+      const n = source.maxFeatures;
+      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+        throw invalid('An iceberg LayerSpec\'s source.maxFeatures must be a positive number of features', 'source.maxFeatures');
+      }
+    }
+    if (source.followView !== undefined && typeof source.followView !== 'boolean') {
+      throw invalid('An iceberg LayerSpec\'s source.followView must be a boolean', 'source.followView');
+    }
   },
   scenes(source) {
     requireUrl(source.collectionUrl, 'source.collectionUrl');

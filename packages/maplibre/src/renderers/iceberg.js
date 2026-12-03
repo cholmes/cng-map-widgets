@@ -1,0 +1,344 @@
+// @cngeo/maplibre -- renderer for `iceberg` layers: an Apache Iceberg table,
+// read in the browser by `@cngeo/stac` (over icebird) and drawn as a MapLibre
+// GeoJSON source with the default fill/line/circle style.
+//
+// It is a GeoJSON renderer with a reader in front of it, and three things
+// that the plain `geojson` renderer has no need for:
+//
+//   1. A SESSION. An Iceberg table has a history, and a user wants to move
+//      through it, so the renderer exposes a handle (`manager.handle(id)`,
+//      the same seam the timeline uses) with the snapshot list, the current
+//      snapshot, `setSnapshot()`, and `refresh()`. Changing the snapshot
+//      re-reads and swaps the source's data: the map IS the time machine.
+//   2. THE VIEW. A table can hold 58 million rows (the testbed's FIRMS
+//      table), so what is read is bounded by `maxFeatures` and, when
+//      `source.followView` is not false, narrowed to the map's own bounds --
+//      which lets whole data files be skipped from their manifest bounds
+//      before anything is opened. A `moveend` re-read is debounced and the
+//      one in flight is aborted, because panning fires a lot of them.
+//   3. HONESTY. When what is drawn is a sample rather than the table, the
+//      layer carries a `note` saying so ("the first 5,000 of 519,723 rows"),
+//      which the layer panel and the Iceberg control both show. A feature
+//      count that is really a limit is the one bug this widget could ship
+//      that nobody would notice.
+
+import { CngError } from '@cngeo/spec';
+import { defaultGeojsonLayers } from './style-plan.js';
+import { addPlan, removePlan, setPlanOpacity, setPlanVisible } from './style-layers.js';
+import { creditSources } from '../layer-attribution.js';
+import { loadIcebergReader } from '../iceberg-loader.js';
+import { utmDefinition, KNOWN_UTM_CODES } from '../projections.js';
+
+/** Features one read draws when the spec names no `maxFeatures`. */
+export const DEFAULT_MAX_FEATURES = 5000;
+
+/** How long panning must stop before the view is re-read. */
+export const VIEW_DEBOUNCE_MS = 400;
+
+const EMPTY = { type: 'FeatureCollection', features: [] };
+
+/**
+ * Tables the page already has open, by the `source.ref` a local spec names.
+ * The one way a layer can be drawn from `File` objects rather than a URL: a
+ * dropped table folder is read with no upload, so there is nothing to put in
+ * a spec, and a spec must stay plain data.
+ * @type {Map<string, any>}
+ */
+const PROVIDED = new Map();
+
+/**
+ * Hand an already-open `IcebergTable` to the renderer under `ref`, for a
+ * spec of the form `{ local: true, ref }`. `IcebergControl` does this for a
+ * dropped table; call it yourself to draw a table you opened.
+ * @param {string} ref
+ * @param {any} table An `IcebergTable` from `@cngeo/stac`.
+ * @returns {() => void} Forget it again (after `manager.remove()`).
+ */
+export function provideIcebergTable(ref, table) {
+  PROVIDED.set(ref, table);
+  return () => PROVIDED.delete(ref);
+}
+
+/** What `provideIcebergTable` holds, for a test or a panel. */
+export function providedIcebergTable(ref) {
+  return PROVIDED.get(ref) ?? null;
+}
+
+/**
+ * The proj4 definitions this package already generates, by code, so a table
+ * in a UTM zone draws without `@cngeo/stac` asking a third party (epsg.io)
+ * for a definition on the path to the first feature. 221 codes, from a table
+ * of eight rows -- see projections.js.
+ */
+function crsDefinitions() {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const code of KNOWN_UTM_CODES) {
+    const def = utmDefinition(code);
+    if (def) out[`EPSG:${code}`] = def;
+  }
+  return out;
+}
+
+/** `[w, s, e, n]` of what the map shows, clamped to the world. */
+export function viewBbox(map) {
+  const bounds = map.getBounds?.();
+  if (!bounds) return null;
+  const w = bounds.getWest();
+  const e = bounds.getEast();
+  const s = bounds.getSouth();
+  const n = bounds.getNorth();
+  if (![w, s, e, n].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  // A world-wrapping view (zoomed out past one world, or across the
+  // antimeridian) is no narrowing at all, and a box with w > e would prune
+  // every file. Read everywhere instead and let the limit bound it.
+  if (e - w >= 360 || w > e) return [-180, Math.max(-90, s), 180, Math.min(90, n)];
+  return [Math.max(-180, w), Math.max(-90, s), Math.min(180, e), Math.min(90, n)];
+}
+
+/**
+ * What a reader should be told to draw, from a spec's source. Split out so
+ * the model and the tests can read it without a map.
+ * @param {Record<string, any>} source
+ */
+export function readOptionsFrom(source) {
+  return {
+    limit: Number.isFinite(source.maxFeatures) && source.maxFeatures > 0 ? Math.trunc(source.maxFeatures) : DEFAULT_MAX_FEATURES,
+    fields: Array.isArray(source.fields) ? source.fields.filter((f) => typeof f === 'string') : [],
+    geometryColumn: typeof source.geometryColumn === 'string' ? source.geometryColumn : undefined,
+  };
+}
+
+/**
+ * The sentence a layer carries when what is drawn is not the whole table.
+ * Null when it is.
+ * @param {any} result A `features()` result.
+ */
+export function sampleNote(result) {
+  if (!result) return null;
+  const { counts } = result;
+  if (result.complete) {
+    return counts.filesPruned > 0 ? `${counts.features.toLocaleString()} features; ${counts.filesPruned} of ${counts.filesTotal} data files skipped by their bounds` : null;
+  }
+  const of = counts.rowsAvailable ? ` of ${counts.rowsAvailable.toLocaleString()} rows` : '';
+  return `Showing the first ${counts.features.toLocaleString()} features${of} — a sample, not the whole table`;
+}
+
+/** @param {import('../layer-manager.js').RendererContext} ctx */
+export function icebergRenderer(ctx) {
+  const sourceId = `cng-layer-${ctx.slug}--data`;
+  const spec = ctx.spec;
+  const read = readOptionsFrom(spec.source);
+  const followView = spec.source.followView !== false;
+  /** Set for a dropped table: the page owns it, so this renderer must not close it. */
+  const localRef = spec.source.local === true ? spec.source.ref : null;
+
+  const plan = {
+    sources: creditSources({ [sourceId]: { type: 'geojson', data: EMPTY } }, spec.attribution),
+    layers: defaultGeojsonLayers({ slug: ctx.slug, source: sourceId }),
+  };
+
+  /** @type {any} */
+  let table = null;
+  /** @type {AbortController|null} */
+  let reading = null;
+  let timer = null;
+  let destroyed = false;
+  let onMoveEnd = null;
+  const listeners = new Set();
+
+  const state = {
+    status: 'idle',
+    /** @type {CngError|null} */
+    error: null,
+    snapshots: [],
+    snapshotId: typeof spec.source.snapshotId === 'string' || typeof spec.source.snapshotId === 'number' ? String(spec.source.snapshotId) : null,
+    /** The table's schema at the snapshot being read. */
+    schema: null,
+    /** The last read's result, minus the features. */
+    result: null,
+    followView,
+    url: spec.source.url ?? null,
+    local: Boolean(localRef),
+    title: spec.title,
+    rowCount: Number.isFinite(spec.source.rowCount) ? spec.source.rowCount : null,
+    tableId: typeof spec.source.tableId === 'string' ? spec.source.tableId : null,
+    limit: read.limit,
+  };
+
+  const emit = () => {
+    for (const listener of [...listeners]) {
+      try {
+        listener({ ...state });
+      } catch {
+        /* a listener that throws must not break the read */
+      }
+    }
+  };
+
+  const setData = (features) => {
+    const source = ctx.map.getSource?.(sourceId);
+    if (source?.setData) source.setData({ type: 'FeatureCollection', features });
+  };
+
+  async function open() {
+    if (table) return table;
+    if (spec.source.local === true) {
+      const provided = PROVIDED.get(spec.source.ref);
+      if (!provided) {
+        throw new CngError(
+          `"${spec.title}" is a dropped Iceberg table, which only the page that read it can draw. Drop it again. (No table was provided under "${spec.source.ref}".)`,
+          'ICEBERG_READER_UNAVAILABLE',
+          { retryable: false, context: { id: spec.id, ref: spec.source.ref } },
+        );
+      }
+      table = provided;
+    } else {
+      const stac = await loadIcebergReader();
+      table = await stac.openIcebergTable(spec.source.url, { crsDefinitions: crsDefinitions() });
+    }
+    state.snapshots = table.snapshots;
+    state.snapshotId = table.resolveSnapshotId(state.snapshotId);
+    if (state.rowCount === null) state.rowCount = table.rowCount(state.snapshotId);
+    return table;
+  }
+
+  /** One read. Rejects with a CngError; an abort resolves quietly. */
+  async function load({ first = false } = {}) {
+    reading?.abort();
+    const controller = new AbortController();
+    reading = controller;
+    state.status = 'loading';
+    state.error = null;
+    emit();
+    try {
+      await open();
+      if (controller.signal.aborted || destroyed) return;
+      state.schema = table.schema({ snapshotId: state.snapshotId, geometryColumn: read.geometryColumn });
+      const bbox = state.followView ? viewBbox(ctx.map) : null;
+      const result = await table.features({
+        ...read,
+        ...(bbox ? { bbox } : {}),
+        snapshotId: state.snapshotId,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || destroyed) return;
+      setData(result.features);
+      const { features: _features, ...rest } = result;
+      state.result = rest;
+      state.rowCount = result.counts.rowsAvailable ?? state.rowCount;
+      state.status = 'ready';
+      const note = sampleNote(result);
+      if (note) ctx.note(note);
+      emit();
+    } catch (cause) {
+      if (controller.signal.aborted || destroyed) return;
+      const error =
+        cause instanceof CngError
+          ? cause
+          : new CngError(`The Iceberg table "${spec.title}" could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { id: spec.id, url: spec.source.url } });
+      state.status = 'error';
+      state.error = error;
+      emit();
+      // The FIRST read is the layer's `add()`: let it reject, so the manager
+      // marks the layer as failed and the panel says why. A later read -- a
+      // snapshot change, a pan -- must not take the layer down: the error is
+      // in `state` for the control to show, and what was drawn stays drawn.
+      if (first) throw error;
+    } finally {
+      if (reading === controller) reading = null;
+    }
+  }
+
+  return {
+    async add(mapState) {
+      addPlan(ctx.map, plan, mapState);
+      await load({ first: true });
+      if (state.followView && !onMoveEnd) {
+        onMoveEnd = () => {
+          if (destroyed) return;
+          clearTimeout(timer);
+          timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
+        };
+        ctx.map.on('moveend', onMoveEnd);
+      }
+    },
+    remove() {
+      destroyed = true;
+      clearTimeout(timer);
+      reading?.abort();
+      if (onMoveEnd) {
+        ctx.map.off('moveend', onMoveEnd);
+        onMoveEnd = null;
+      }
+      if (!localRef) table?.close?.();
+      table = null;
+      listeners.clear();
+      removePlan(ctx.map, plan);
+    },
+    // Called instead of remove() while the first read is still in flight:
+    // the bytes of a table nobody wants any more are bytes spent for nothing.
+    cancel() {
+      destroyed = true;
+      clearTimeout(timer);
+      reading?.abort();
+      if (onMoveEnd) {
+        ctx.map.off('moveend', onMoveEnd);
+        onMoveEnd = null;
+      }
+      if (!localRef) table?.close?.();
+      table = null;
+    },
+    setVisible: (visible) => setPlanVisible(ctx.map, plan, visible),
+    setOpacity: (opacity) => setPlanOpacity(ctx.map, plan, opacity),
+    styleLayerIds: () => plan.layers.map((l) => l.id),
+
+    /**
+     * The session a control drives this layer with: `manager.handle(id)`.
+     * Everything on it is safe to call at any time; a read in flight is
+     * aborted by the next one.
+     */
+    handle: () => ({
+      get state() {
+        return { ...state };
+      },
+      /** The table itself, for a UI that wants more than the state carries. Null before the first read. */
+      get table() {
+        return table;
+      },
+      on(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      /** Time travel. An id the table does not have reads the current snapshot. */
+      setSnapshot(id) {
+        const next = id === null || id === undefined ? null : String(id);
+        if (next === state.snapshotId) return Promise.resolve();
+        state.snapshotId = table ? table.resolveSnapshotId(next) : next;
+        return load().catch(() => {});
+      },
+      /** Follow the map's view, or read from everywhere (bounded by the limit). */
+      setFollowView(on) {
+        const next = Boolean(on);
+        if (next === state.followView) return Promise.resolve();
+        state.followView = next;
+        if (next && !onMoveEnd) {
+          onMoveEnd = () => {
+            if (destroyed) return;
+            clearTimeout(timer);
+            timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
+          };
+          ctx.map.on('moveend', onMoveEnd);
+        }
+        if (!next && onMoveEnd) {
+          ctx.map.off('moveend', onMoveEnd);
+          onMoveEnd = null;
+        }
+        return load().catch(() => {});
+      },
+      /** Read again: after a failure, or to pick up a new view. */
+      refresh: () => load().catch(() => {}),
+      retry: () => load().catch(() => {}),
+    }),
+  };
+}

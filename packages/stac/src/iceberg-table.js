@@ -1,0 +1,685 @@
+// @cngeo/stac -- an Apache Iceberg table, read in the browser.
+//
+// One class, `IcebergTable`, over icebird (MIT, hyparam). It answers the four
+// questions a map widget has about a published table, in the order they cost
+// money:
+//
+//   1. `snapshots` / `schema()` / `rowCount()` -- ONE read of metadata.json
+//      (~10 KB). Time travel, column names and types, row and file counts per
+//      commit: all of it is in that file.
+//   2. `files()` -- the manifests (a few tens of KB). Each data file with its
+//      row count, byte size and, for the geometry column, the BOUNDING BOX
+//      Iceberg v3 writers put in the manifest. No data file is opened.
+//   3. `features()` -- the data files that the view's bbox cannot rule out,
+//      read in order, stopped at `limit`. A file whose manifest bbox misses
+//      the view is never opened at all.
+//   4. ...and it says so: `complete` is false, with `reason`, whenever what
+//      came back is a sample rather than the answer. A widget that prints
+//      "4,183 features" when the table holds 11 million is lying, and the
+//      only thing this reader can do about it is refuse to let the caller
+//      not know.
+//
+// WHY A TABLE IS NEVER READ WHOLE: measured against the 20,000-row
+// `hilbert_sorted` fixture on 2026-12-03, icebird's documented query path
+// (`icebergDataSource` + `icebergQuery`, `SELECT geometry FROM t LIMIT 10`)
+// read all 495 KB of the table -- it has no way to be told which files to
+// open. This class drives `readDataFile` per file instead: 500 features from
+// the same table cost one request and 58 KB.
+//
+// Not here: writing, catalogs (REST, Glue, S3 Tables), row-level SQL. A
+// browser map reads static files; `icebird` itself has the rest if you need it.
+
+import { CngError } from '@cngeo/spec';
+import { loadIcebird } from './icebird-loader.js';
+import { locationPrefix, patchedResolver } from './icebird-patches/index.js';
+import { bboxToCrs, crsOfGeoType, lonLatTransform, reprojectGeometry } from './iceberg-crs.js';
+
+/** Features one `features()` call returns when the caller names no limit. */
+export const DEFAULT_FEATURE_LIMIT = 5000;
+
+/** How long a table's cached metadata and manifest reads stay good. A commit must not stay hidden. */
+export const CACHE_TTL_MS = 2 * 60 * 1000;
+
+const digits = /^\d+$/;
+
+function invalid(message, context) {
+  return new CngError(message, 'ICEBERG_INVALID_URL', { retryable: false, context });
+}
+
+/**
+ * Split a metadata.json URL into the table root and the file name. icebird
+ * addresses a table that way, joining them as `<table>/metadata/<file>`.
+ * Returns null for a URL that is not in that layout -- which every Iceberg
+ * writer produces.
+ * @param {unknown} url
+ * @returns {{ tableUrl: string, metadataFileName: string }|null}
+ */
+export function splitMetadataUrl(url) {
+  if (typeof url !== 'string' || !url || url.includes('?') || url.includes('#')) return null;
+  const match = url.match(/^(https?:\/\/.+)\/metadata\/([^/]+\.metadata\.json(?:\.gz)?)$/i);
+  if (!match) return null;
+  return { tableUrl: match[1], metadataFileName: match[2] };
+}
+
+/** A number from a snapshot summary, or null when the writer left it out. */
+function summaryCount(summary, key) {
+  const value = Number(summary?.[key]);
+  return summary?.[key] != null && Number.isFinite(value) ? value : null;
+}
+
+const asNumber = (v) => (typeof v === 'bigint' ? Number(v) : Number(v));
+
+/** A column's Iceberg type as text; a struct/list/map is an object, so its kind stands in. */
+function typeLabel(type) {
+  return typeof type === 'string' ? type : (type?.type ?? '');
+}
+
+/**
+ * The bounding box of a GeoJSON geometry, in the geometry's own coordinates.
+ * @param {any} geometry
+ * @returns {[number, number, number, number]|null}
+ */
+export function geometryBbox(geometry) {
+  if (!geometry) return null;
+  if (Array.isArray(geometry.geometries)) {
+    return geometry.geometries.reduce((box, member) => {
+      const next = geometryBbox(member);
+      if (!next) return box;
+      if (!box) return next;
+      return [Math.min(box[0], next[0]), Math.min(box[1], next[1]), Math.max(box[2], next[2]), Math.max(box[3], next[3])];
+    }, null);
+  }
+  if (!Array.isArray(geometry.coordinates)) return null;
+  let xmin = Infinity;
+  let ymin = Infinity;
+  let xmax = -Infinity;
+  let ymax = -Infinity;
+  const visit = (coords) => {
+    if (typeof coords[0] === 'number') {
+      xmin = Math.min(xmin, coords[0]);
+      xmax = Math.max(xmax, coords[0]);
+      ymin = Math.min(ymin, coords[1]);
+      ymax = Math.max(ymax, coords[1]);
+      return;
+    }
+    for (const part of coords) visit(part);
+  };
+  visit(geometry.coordinates);
+  return xmin === Infinity ? null : [xmin, ymin, xmax, ymax];
+}
+
+/** Do two `[xmin, ymin, xmax, ymax]` boxes touch? */
+export function boxesIntersect(a, b) {
+  return !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3]);
+}
+
+/**
+ * An Iceberg geometry bound from a manifest entry's `lower_bounds` /
+ * `upper_bounds`: a point, serialised as little-endian float64 x, y (then z, m
+ * when the column has them). Returns null when the writer published none, or
+ * published something this cannot read -- in which case the file is kept, the
+ * way every conservative pruning rule in these packages keeps what it cannot
+ * rule out.
+ * @param {Array<{key: number, value: Uint8Array}>|undefined} bounds
+ * @param {number} fieldId
+ */
+export function decodeGeoBound(bounds, fieldId) {
+  const found = (bounds ?? []).find((entry) => Number(entry?.key) === fieldId);
+  const value = found?.value;
+  if (!(value instanceof Uint8Array) || value.byteLength < 16) return null;
+  const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+  const x = view.getFloat64(0, true);
+  const y = view.getFloat64(8, true);
+  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+}
+
+/**
+ * Only scalars become feature properties: a struct or a list would bloat the
+ * GeoJSON source and MapLibre cannot match on one anyway. A BigInt is kept as
+ * one here; `settleIntegers` decides what the whole column becomes.
+ */
+function toPropertyValue(value) {
+  if (value === null || value === undefined) return undefined;
+  const type = typeof value;
+  if (type === 'string' || type === 'boolean' || type === 'bigint') return value;
+  if (type === 'number') return Number.isFinite(value) ? value : undefined;
+  if (value instanceof Date) return value.toISOString();
+  return undefined;
+}
+
+/**
+ * Turn each column's BigInts into numbers -- unless one value in the column is
+ * past the safe integer range, in which case every value in it becomes a
+ * string, so no id is silently rounded and the column has one type for a
+ * MapLibre expression. (AGENTS.md pitfall 5: one BigInt anywhere also makes
+ * `JSON.stringify` throw, which a GeoJSON source would hit.)
+ * @param {any[]} features
+ * @param {string[]} columns
+ */
+export function settleIntegers(features, columns) {
+  const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+  for (const name of columns) {
+    const unsafe = features.some(({ properties }) => {
+      const value = properties[name];
+      return typeof value === 'bigint' && (value > MAX_SAFE || value < -MAX_SAFE);
+    });
+    for (const { properties } of features) {
+      const value = properties[name];
+      if (typeof value === 'bigint') properties[name] = unsafe ? String(value) : Number(value);
+      else if (unsafe && typeof value === 'number' && Number.isInteger(value)) properties[name] = String(value);
+    }
+  }
+}
+
+/** A resolver that counts requests and bytes, and caches the small files. */
+function instrumentedResolver(base, stats) {
+  /** @type {Map<string, Promise<any>>} */
+  const sources = new Map();
+  const cacheable = (path) => /\.(avro|json)(\.gz)?(\?|$)/i.test(path);
+  return {
+    ...base,
+    reader(path, byteLength) {
+      const open = async () => {
+        const source = await base.reader(path, byteLength);
+        /** @type {Map<string, Promise<ArrayBuffer>>} */
+        const slices = new Map();
+        return {
+          ...source,
+          slice(start, end) {
+            const key = `${start}:${end ?? ''}`;
+            const held = cacheable(path) ? slices.get(key) : undefined;
+            if (held) return held;
+            const read = Promise.resolve(source.slice(start, end)).then((buffer) => {
+              stats.requests += 1;
+              stats.bytes += buffer.byteLength ?? 0;
+              return buffer;
+            });
+            if (cacheable(path)) {
+              slices.set(key, read);
+              read.catch(() => {
+                if (slices.get(key) === read) slices.delete(key);
+              });
+            }
+            return read;
+          },
+        };
+      };
+      if (!cacheable(path)) return open();
+      let opened = sources.get(path);
+      if (!opened) {
+        opened = open();
+        sources.set(path, opened);
+        opened.catch(() => {
+          if (sources.get(path) === opened) sources.delete(path);
+        });
+      }
+      return opened;
+    },
+  };
+}
+
+/**
+ * Open an Iceberg table for reading. One HTTP request: its metadata.json.
+ *
+ * @param {string} url The table's `metadata.json`, e.g.
+ *   `https://host/path/table/metadata/v4.metadata.json`. It must sit in a
+ *   `metadata/` folder under the table root, which is the layout every
+ *   Iceberg writer produces and the one icebird addresses.
+ * @param {Object} [options]
+ * @param {Record<string, string>} [options.crsDefinitions] proj4 definitions by EPSG code, for a
+ *   projected table (see `iceberg-crs.js`). @cngeo/maplibre passes the UTM families it already has.
+ * @param {AbortSignal} [options.signal]
+ * @returns {Promise<IcebergTable>}
+ */
+export async function openIcebergTable(url, options = {}) {
+  const split = splitMetadataUrl(url);
+  if (!split) {
+    throw invalid(`An Iceberg table is opened from its metadata.json: an http(s) URL ending in /metadata/<file>.metadata.json. Got ${JSON.stringify(url)}`, { url });
+  }
+  const icebird = await loadIcebird();
+  const stats = { requests: 0, bytes: 0 };
+  const { resolver, rebase } = patchedResolver(instrumentedResolver(icebird.urlResolver(), stats), split.tableUrl);
+  let metadata;
+  try {
+    metadata = await icebird.icebergMetadata({ tableUrl: split.tableUrl, metadataFileName: split.metadataFileName, resolver });
+  } catch (cause) {
+    throw new CngError(`The Iceberg table metadata at ${url} could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { url } });
+  }
+  // Only now is `location` known, which is what the rebase patch needs.
+  rebase.from = locationPrefix(metadata);
+  return new IcebergTable({ url, ...split, metadata, icebird, resolver, stats, options });
+}
+
+/**
+ * An `IcebergTable` over metadata and a resolver the caller already has --
+ * the dropped-file path. `iceberg-local.js` builds both from the `File`
+ * objects a user dropped, so a table folder on someone's disk reads with no
+ * upload and no server; a dropped metadata.json whose `location` is an
+ * http(s) URL reads its manifests and data files from there.
+ *
+ * The local patches are applied here too, around the resolver given, so a
+ * table whose recorded `location` is `s3://…` still maps onto `tableUrl`.
+ * @param {{ metadata: Record<string, any>, tableUrl: string, resolver: any, url?: string }} parts
+ * @param {Object} [options] As `openIcebergTable`.
+ */
+export async function openIcebergTableWith({ metadata, tableUrl, resolver: given, url }, options = {}) {
+  if (!metadata || typeof metadata !== 'object' || !metadata['format-version']) {
+    throw invalid('openIcebergTableWith() needs parsed Iceberg table metadata (a metadata.json document).', { url });
+  }
+  const icebird = await loadIcebird();
+  const stats = { requests: 0, bytes: 0 };
+  const { resolver, rebase } = patchedResolver(instrumentedResolver(given, stats), tableUrl);
+  rebase.from = locationPrefix(metadata);
+  return new IcebergTable({
+    url: url ?? `${tableUrl}/metadata/(dropped)`,
+    tableUrl,
+    metadataFileName: null,
+    metadata,
+    icebird,
+    resolver,
+    stats,
+    options,
+  });
+}
+
+export class IcebergTable {
+  /** @param {any} parts Built by `openIcebergTable`; not a public constructor. */
+  constructor({ url, tableUrl, metadataFileName, metadata, icebird, resolver, stats, options }) {
+    /** The metadata.json URL it was opened from. */
+    this.url = url;
+    /** The table root URL. */
+    this.tableUrl = tableUrl;
+    this.metadataFileName = metadataFileName;
+    /** The raw table metadata, for anything this class does not expose. */
+    this.metadata = metadata;
+    this.formatVersion = Number(metadata['format-version']) || null;
+    this.location = typeof metadata.location === 'string' ? metadata.location : null;
+    this._icebird = icebird;
+    this._resolver = resolver;
+    this._stats = stats;
+    this._options = options ?? {};
+    /** @type {Map<string, Promise<any>>} snapshot id (or '') -> manifests */
+    this._manifests = new Map();
+    /** @type {Map<string, any>} */
+    this._transforms = new Map();
+    this._closed = false;
+  }
+
+  /** The table's current snapshot id, as a decimal string, or null. */
+  get currentSnapshotId() {
+    const id = this.metadata['current-snapshot-id'];
+    return id === null || id === undefined ? null : String(id);
+  }
+
+  /**
+   * Every snapshot, newest first: what a time-travel picker shows. All of it
+   * comes from metadata.json, so this costs nothing beyond `open()`.
+   *
+   * `rows` is the LIVE row count: a merge-on-read writer hides rows with
+   * position deletes and leaves them in `total-records`, so the live count is
+   * `total-records` minus `total-position-deletes`. An equality delete hides
+   * rows by value and the summary cannot say how many, so `total-records`
+   * stands in there. Each count is null when the writer published no summary.
+   * @returns {Array<{id: string, timestamp: string|null, operation: string|null, rows: number|null, files: number|null, current: boolean, schemaId: number|null, sequence: number}>}
+   */
+  get snapshots() {
+    const current = this.currentSnapshotId;
+    const list = (this.metadata.snapshots ?? []).map((snapshot) => {
+      const total = summaryCount(snapshot.summary, 'total-records');
+      const positionDeletes = summaryCount(snapshot.summary, 'total-position-deletes') ?? 0;
+      const equalityDeletes = summaryCount(snapshot.summary, 'total-equality-deletes') ?? 0;
+      const committed = Number(snapshot['timestamp-ms']);
+      return {
+        id: String(snapshot['snapshot-id']),
+        timestamp: Number.isFinite(committed) ? new Date(committed).toISOString() : null,
+        operation: snapshot.summary?.operation ?? null,
+        rows: total !== null && equalityDeletes === 0 ? total - positionDeletes : total,
+        files: summaryCount(snapshot.summary, 'total-data-files'),
+        current: current !== null && String(snapshot['snapshot-id']) === current,
+        schemaId: snapshot['schema-id'] ?? null,
+        sequence: Number(snapshot['sequence-number']) || 0,
+      };
+    });
+    return list.sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? '') || b.sequence - a.sequence);
+  }
+
+  /**
+   * The snapshot id a read will use: the one asked for when the table still
+   * has it, else the current one. A stale pin -- a STAC document naming a
+   * snapshot a re-upload dropped -- must not turn a readable table into an
+   * error, so it is ignored rather than refused.
+   * @param {string|number|bigint|null|undefined} wanted
+   * @returns {string|null}
+   */
+  resolveSnapshotId(wanted) {
+    if (wanted === null || wanted === undefined || wanted === '') return this.currentSnapshotId;
+    const id = String(wanted);
+    if (!digits.test(id)) return this.currentSnapshotId;
+    const known = (this.metadata.snapshots ?? []).some((s) => String(s['snapshot-id']) === id);
+    return known ? id : this.currentSnapshotId;
+  }
+
+  /**
+   * The schema a snapshot was written with -- a table can change its columns,
+   * and each snapshot names its own schema by id. A snapshot that names none,
+   * a format-v1 table, and an id the table does not have all give the current
+   * schema.
+   * @param {string|number|null} [snapshotId]
+   */
+  rawSchema(snapshotId) {
+    const id = this.resolveSnapshotId(snapshotId);
+    if (id !== null) {
+      const snapshot = (this.metadata.snapshots ?? []).find((s) => String(s['snapshot-id']) === id);
+      const schemaId = snapshot?.['schema-id'];
+      const found = schemaId === undefined || schemaId === null ? null : (this.metadata.schemas ?? []).find((s) => s['schema-id'] === schemaId);
+      if (found) return found;
+    }
+    const currentId = this.metadata['current-schema-id'];
+    return (this.metadata.schemas ?? []).find((s) => s['schema-id'] === currentId) ?? this.metadata.schema ?? { fields: [] };
+  }
+
+  /**
+   * What a snapshot's columns are, and which of them is geometry.
+   *
+   * `geometry` is the primary geometry column: the one named in
+   * `options.geometryColumn` when the snapshot has it, else the first
+   * `geometry`/`geography` column in schema order. `crs` is what the type
+   * declares, normalised, with an Iceberg type that names none read as
+   * `OGC:CRS84` -- which is what the spec says it means.
+   * @param {Object} [options]
+   * @param {string|number|null} [options.snapshotId]
+   * @param {string} [options.geometryColumn]
+   */
+  schema(options = {}) {
+    const raw = this.rawSchema(options.snapshotId);
+    const fields = (raw.fields ?? []).map((field) => ({
+      id: field.id ?? null,
+      name: field.name,
+      type: typeLabel(field.type),
+      required: Boolean(field.required),
+      crs: crsOfGeoType(typeLabel(field.type)),
+    }));
+    const geometries = fields.filter((f) => f.crs !== null);
+    const geometry = geometries.find((f) => f.name === options.geometryColumn) ?? geometries[0] ?? null;
+    return {
+      schemaId: raw['schema-id'] ?? null,
+      fields,
+      geometry,
+      geometryColumns: geometries.map((f) => f.name),
+    };
+  }
+
+  /** The row count of a snapshot from its summary, or null. A table with deletes may hold fewer. */
+  rowCount(snapshotId) {
+    const id = this.resolveSnapshotId(snapshotId);
+    return this.snapshots.find((s) => s.id === id)?.rows ?? null;
+  }
+
+  /** Requests and bytes this table has pulled from object storage so far. */
+  get stats() {
+    return { requests: this._stats.requests, bytes: this._stats.bytes };
+  }
+
+  async _loadManifests(snapshotId) {
+    const key = snapshotId ?? '';
+    let held = this._manifests.get(key);
+    if (held && Date.now() - held.at > CACHE_TTL_MS) {
+      this._manifests.delete(key);
+      held = undefined;
+    }
+    if (!held) {
+      const promise = (async () => {
+        const manifests = await this._icebird.icebergManifests({
+          metadata: this.metadata,
+          resolver: this._resolver,
+          ...(snapshotId ? { snapshotId: BigInt(snapshotId) } : {}),
+        });
+        return this._icebird.splitManifestEntries(manifests);
+      })();
+      held = { at: Date.now(), promise };
+      this._manifests.set(key, held);
+      promise.catch(() => {
+        if (this._manifests.get(key) === held) this._manifests.delete(key);
+      });
+    }
+    try {
+      return await held.promise;
+    } catch (cause) {
+      if (cause instanceof CngError) throw cause;
+      throw new CngError(`The manifests of ${this.url} could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { url: this.url } });
+    }
+  }
+
+  /**
+   * The data files of a snapshot, in manifest (= scan) order, each with what
+   * the manifest says about it. The manifests are read; no data file is
+   * opened.
+   *
+   * `bbox` is the geometry column's bounding box IN THE TABLE'S OWN CRS, from
+   * the manifest's `lower_bounds`/`upper_bounds`, or null when the writer
+   * published none -- in which case the file can never be pruned and is
+   * always read.
+   * @param {Object} [options]
+   * @param {string|number|null} [options.snapshotId]
+   * @param {string} [options.geometryColumn]
+   * @returns {Promise<{ files: Array<{url: string, rows: number, bytes: number, bbox: [number,number,number,number]|null}>, rows: number, hasDeletes: boolean }>}
+   */
+  async files(options = {}) {
+    const snapshotId = this.resolveSnapshotId(options.snapshotId);
+    const { geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
+    const { dataEntries, deleteEntries } = await this._loadManifests(snapshotId);
+    const files = dataEntries.map((entry) => {
+      const file = entry.data_file;
+      const lower = geometry?.id == null ? null : decodeGeoBound(file.lower_bounds, geometry.id);
+      const upper = geometry?.id == null ? null : decodeGeoBound(file.upper_bounds, geometry.id);
+      return {
+        url: file.file_path,
+        rows: asNumber(file.record_count) || 0,
+        bytes: asNumber(file.file_size_in_bytes) || 0,
+        bbox: lower && upper ? [Math.min(lower[0], upper[0]), Math.min(lower[1], upper[1]), Math.max(lower[0], upper[0]), Math.max(lower[1], upper[1])] : null,
+        entry,
+      };
+    });
+    return {
+      files: files.map(({ entry: _entry, ...rest }) => rest),
+      entries: files,
+      rows: files.reduce((sum, f) => sum + f.rows, 0),
+      hasDeletes: deleteEntries.length > 0,
+    };
+  }
+
+  async _transformFor(crs) {
+    const key = String(crs ?? '');
+    if (!this._transforms.has(key)) {
+      this._transforms.set(key, await lonLatTransform(crs, { crsDefinitions: this._options.crsDefinitions }));
+    }
+    return this._transforms.get(key);
+  }
+
+  /**
+   * Read features of a snapshot as GeoJSON in lon/lat, reading as little as
+   * the request allows.
+   *
+   * The order of work, and what each step costs:
+   *   1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`);
+   *   2. drop every data file whose manifest bbox cannot touch `bbox`
+   *      -- zero requests, and the one thing that makes a huge table usable;
+   *   3. read the surviving files one at a time, in scan order, only the
+   *      geometry column and `fields`, and STOP at `limit`. A file is opened
+   *      only if the limit has not been reached, so a 2,000-file table
+   *      typically costs two or three file reads.
+   *
+   * `complete` is false when what came back is not everything that matches:
+   * the limit cut it, or a file could not be ruled in or out. `reason` says
+   * which. Show it; a count drawn from a sample is not the table's count.
+   *
+   * @param {Object} [options]
+   * @param {[number, number, number, number]} [options.bbox] `[w, s, e, n]` in lon/lat. Files that
+   *   cannot touch it are not opened; rows outside it are dropped.
+   * @param {number} [options.limit] Features, not rows. Default `DEFAULT_FEATURE_LIMIT`.
+   * @param {string|number|null} [options.snapshotId] Time travel. An unknown id reads the current snapshot.
+   * @param {string} [options.geometryColumn]
+   * @param {string[]} [options.fields] Attribute columns to carry as feature properties. A name the
+   *   snapshot does not have is reported in `missingFields`, not an error: a schema can evolve.
+   * @param {AbortSignal} [options.signal]
+   * @param {(features: any[]) => void} [options.onFeatures] Called with each file's features as they arrive.
+   */
+  async features(options = {}) {
+    const signal = options.signal;
+    const stop = () => {
+      if (signal?.aborted) throw new CngError('Iceberg read cancelled', 'CANCELLED', { retryable: false });
+    };
+    stop();
+    const snapshotId = this.resolveSnapshotId(options.snapshotId);
+    const { fields: schemaFields, geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
+    if (!geometry) {
+      throw new CngError(`This Iceberg table has no geometry or geography column${options.geometryColumn ? ` named "${options.geometryColumn}"` : ''}, so there is nothing to draw.`, 'ICEBERG_NO_GEOMETRY', {
+        retryable: false,
+        context: { url: this.url, columns: schemaFields.map((f) => f.name) },
+      });
+    }
+    const transform = await this._transformFor(geometry.crs);
+    stop();
+
+    const known = new Set(schemaFields.map((f) => f.name));
+    const requested = (options.fields ?? []).filter((name) => name !== geometry.name);
+    const attributes = requested.filter((name) => known.has(name));
+    const missingFields = requested.filter((name) => !known.has(name));
+
+    const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.trunc(options.limit) : DEFAULT_FEATURE_LIMIT;
+    const viewBbox = Array.isArray(options.bbox) && options.bbox.length === 4 ? options.bbox : null;
+    // File bounds and row coordinates are in the TABLE's CRS, so the view box
+    // moves into that CRS rather than every bound moving out of it.
+    const bboxInCrs = viewBbox ? bboxToCrs(viewBbox, transform) : null;
+
+    const { entries, rows: rowsAvailable, hasDeletes } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
+    stop();
+    const selected = bboxInCrs ? entries.filter((file) => !file.bbox || boxesIntersect(file.bbox, bboxInCrs)) : entries;
+    const withoutBounds = selected.filter((file) => !file.bbox).length;
+
+    const deleteMaps = hasDeletes
+      ? await this._icebird.fetchDeleteMaps((await this._loadManifests(snapshotId)).deleteEntries, this._resolver)
+      : { positionDeletesMap: new Map(), equalityDeleteGroups: [] };
+    stop();
+
+    const rawSchema = this.rawSchema(snapshotId);
+    const features = [];
+    let rowsScanned = 0;
+    let filesRead = 0;
+    let droppedFeatures = 0;
+    let outsideBbox = 0;
+    const before = { ...this._stats };
+
+    for (const file of selected) {
+      if (features.length >= limit) break;
+      stop();
+      filesRead += 1;
+      const batchStart = features.length;
+      try {
+        // With no bbox, the rows wanted are the file's FIRST rows, and saying
+        // so lets hyparquet plan only the row groups that hold them: on the
+        // 58-million-row testbed tables that is the difference between a few
+        // hundred KB and the whole column. With a bbox, matching rows can be
+        // anywhere in the file, so the range stays open and the loop below
+        // breaks out early instead -- which stops the generator, and with it
+        // any further range read.
+        const remaining = limit - features.length;
+        for await (const batch of this._icebird.readDataFile({
+          dataEntry: file.entry,
+          fileRowStart: 0,
+          fileRowEnd: bboxInCrs ? file.rows : Math.min(file.rows, remaining),
+          schema: rawSchema,
+          metadata: this.metadata,
+          resolver: this._resolver,
+          rowLineage: this.formatVersion >= 3,
+          positionDeletesMap: deleteMaps.positionDeletesMap,
+          equalityDeleteGroups: deleteMaps.equalityDeleteGroups,
+          wantedColumns: [geometry.name, ...attributes],
+          signal,
+        })) {
+          stop();
+          for (const row of batch) {
+            rowsScanned += 1;
+            const raw = row[geometry.name];
+            if (!raw) continue;
+            if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+              throw new CngError('This Iceberg table\'s geometry column came back as raw bytes rather than GeoJSON, which this reader cannot draw.', 'ICEBERG_READ_FAILED', {
+                retryable: false,
+                context: { url: this.url, column: geometry.name },
+              });
+            }
+            if (bboxInCrs) {
+              const box = geometryBbox(raw);
+              if (box && !boxesIntersect(box, bboxInCrs)) {
+                outsideBbox += 1;
+                continue;
+              }
+            }
+            const shape = transform ? reprojectGeometry(raw, transform) : raw;
+            if (!shape) {
+              droppedFeatures += 1;
+              continue;
+            }
+            const properties = {};
+            for (const name of attributes) {
+              const value = toPropertyValue(row[name]);
+              if (value !== undefined) properties[name] = value;
+            }
+            features.push({ type: 'Feature', geometry: shape, properties });
+            if (features.length >= limit) break;
+          }
+          if (features.length >= limit) break;
+        }
+      } catch (cause) {
+        if (cause instanceof CngError) throw cause;
+        throw new CngError(`An Iceberg data file of ${this.url} could not be read: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { url: this.url, file: file.url } });
+      }
+      if (options.onFeatures && features.length > batchStart) options.onFeatures(features.slice(batchStart));
+    }
+
+    settleIntegers(features, attributes);
+
+    const truncated = features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0));
+    const reason = truncated
+      ? `the first ${features.length} features of ${selected.length === entries.length ? 'the table' : `${selected.length} of ${entries.length} files`}, stopped at the limit`
+      : withoutBounds > 0 && bboxInCrs
+        ? `${withoutBounds} of the files read publish no geometry bounds, so they could not be narrowed to the view`
+        : null;
+
+    return {
+      type: 'FeatureCollection',
+      features,
+      /** False when this is a sample rather than everything that matches. */
+      complete: !truncated,
+      truncated,
+      reason,
+      limit,
+      counts: {
+        features: features.length,
+        rowsScanned,
+        rowsAvailable,
+        filesRead,
+        filesSelected: selected.length,
+        filesTotal: entries.length,
+        filesPruned: entries.length - selected.length,
+        outsideBbox,
+        droppedFeatures,
+      },
+      snapshotId,
+      geometryColumn: geometry.name,
+      crs: geometry.crs,
+      reprojectedFrom: transform ? transform.code : null,
+      missingFields,
+      hasDeletes,
+      /** Requests and bytes THIS call spent (the manifests may have been cached). */
+      read: { requests: this._stats.requests - before.requests, bytes: this._stats.bytes - before.bytes },
+    };
+  }
+
+  /** Drop the cached manifests. The metadata stays; re-`open()` for a new commit. */
+  close() {
+    this._closed = true;
+    this._manifests.clear();
+    this._transforms.clear();
+  }
+}

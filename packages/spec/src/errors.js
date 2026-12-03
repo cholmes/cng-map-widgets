@@ -19,6 +19,9 @@
  *   'DECK_LOAD_FAILED'|'DECK_MODULES_INVALID'|
  *   'LAYER_INVALID'|'LAYER_UNSUPPORTED'|'LAYER_LOAD_FAILED'|
  *   'SCENE_ASSETS_UNAVAILABLE'|'CATALOG_INDEX_INVALID'|'TIMELINE_INVALID'|
+ *   'ICEBERG_INVALID_URL'|'ICEBERG_NOT_A_TABLE'|'ICEBERG_METADATA_NOT_FOUND'|
+ *   'ICEBERG_FETCH_FAILED'|'ICEBERG_READ_FAILED'|'ICEBERG_NO_GEOMETRY'|
+ *   'ICEBERG_CRS_UNSUPPORTED'|'ICEBERG_LOCAL_PATHS'|'ICEBERG_READER_UNAVAILABLE'|
  *   'SINK_PERMISSION_DENIED'|'SINK_QUOTA_EXCEEDED'|'SINK_UNSUPPORTED'|
  *   'NETWORK'|'CORS'|'HTTP_STATUS'|'CANCELLED'|'INTERNAL'|
  *   'GEOCODER_NOT_LOADED'} CngErrorCode
@@ -43,6 +46,14 @@ const RETRYABLE_DEFAULTS = new Set([
   // (LAYER_INVALID and LAYER_UNSUPPORTED describe the layer itself and
   // are not retryable.)
   'LAYER_LOAD_FAILED',
+  // An Iceberg table's metadata, manifests or data files could not be read,
+  // or a URL a user typed could not be fetched: the same transient-failure
+  // shape as the two above. The codes that describe the TABLE --
+  // ICEBERG_NOT_A_TABLE, ICEBERG_NO_GEOMETRY, ICEBERG_CRS_UNSUPPORTED,
+  // ICEBERG_LOCAL_PATHS, ICEBERG_METADATA_NOT_FOUND, ICEBERG_INVALID_URL --
+  // are not retryable: the same table fails the same way.
+  'ICEBERG_READ_FAILED',
+  'ICEBERG_FETCH_FAILED',
 ]);
 
 export class CngError extends Error {

@@ -178,3 +178,91 @@ export function urlAddProvider(deps = {}) {
     },
   };
 }
+
+/**
+ * The "Add an Iceberg table" provider: one field that takes a table's
+ * metadata.json, a table ROOT, a STAC collection or a STAC catalog, told
+ * apart by what comes back rather than by how the URL is spelt.
+ *
+ * Given an `IcebergControl`, it simply opens it -- the same shape as
+ * `catalogAddProvider(control)`, and the better choice, because that panel
+ * also drives what it added (snapshots, counts, the sample warning). Given
+ * nothing, it builds a small form of its own, for a page with no Iceberg
+ * panel: it then resolves and adds, and whatever it added is driven through
+ * `manager.handle(id)`.
+ *
+ * `@cngeo/stac` is loaded lazily either way (`iceberg-loader.js`), so a page
+ * that never opens this provider never fetches a reader.
+ * @param {any} [control] An `IcebergControl`, or omit for the plain form.
+ * @param {{ label?: string, resolveInput?: Function, maxFeatures?: number }} [options]
+ */
+export function icebergAddProvider(control, options = {}) {
+  const label = options.label ?? 'Add an Iceberg table…';
+  if (control && typeof control.show === 'function') {
+    return {
+      id: 'iceberg',
+      label,
+      open({ close }) {
+        close?.();
+        control.show();
+      },
+    };
+  }
+  return {
+    id: 'iceberg',
+    label,
+    open({ manager, anchor, close }) {
+      const doc = anchor.ownerDocument;
+      const form = doc.createElement('form');
+      form.className = 'cng-layer-add-url cng-layer-add-iceberg';
+      const field = doc.createElement('label');
+      field.textContent = 'Iceberg table, STAC collection or catalog URL';
+      const input = doc.createElement('input');
+      input.type = 'text';
+      input.required = true;
+      input.placeholder = 'https://…/metadata/v1.metadata.json';
+      field.appendChild(input);
+      const submit = doc.createElement('button');
+      submit.type = 'submit';
+      submit.textContent = 'Add';
+      const cancel = doc.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => close());
+      const status = doc.createElement('div');
+      status.className = 'cng-layer-add-status';
+      status.setAttribute('role', 'status');
+      form.append(field, submit, cancel, status);
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        status.textContent = 'Looking for Iceberg tables…';
+        try {
+          const [{ createIcebergModel }, loader] = await Promise.all([import('./iceberg-model.js'), import('./iceberg-loader.js')]);
+          const resolveInput = options.resolveInput ?? (await loader.loadIcebergReader()).resolveIcebergInput;
+          const model = createIcebergModel({ manager, resolveInput, maxFeatures: options.maxFeatures });
+          try {
+            const resolved = await model.resolve(input.value.trim());
+            if (resolved.status === 'error') throw resolved.error;
+            if (!resolved.tables.length) throw new CngError('No Iceberg tables were found there.', 'ICEBERG_NOT_A_TABLE', { retryable: false });
+            model.selectAll(true);
+            const { added, skipped } = await model.add();
+            if (added.length && !skipped.length) return close();
+            status.textContent = [added.length ? `Added ${added.length}.` : 'Nothing could be added.', ...skipped.map((s) => `${s.title}: ${s.reason}`)].join(' ');
+          } finally {
+            model.destroy();
+          }
+        } catch (err) {
+          status.textContent = err?.message ?? String(err);
+        } finally {
+          submit.disabled = false;
+        }
+      });
+      form.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') close();
+      });
+      anchor.appendChild(form);
+      input.focus();
+    },
+  };
+}
