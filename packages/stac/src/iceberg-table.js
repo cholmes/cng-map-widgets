@@ -42,6 +42,25 @@ import { bboxToCrs, crsOfGeoType, lonLatTransform, projectBox, reprojectGeometry
 /** Features one `features()` call returns when the caller names no limit. */
 export const DEFAULT_FEATURE_LIMIT = 5000;
 
+/**
+ * Compressed bytes one `features()` call will pull from the columns it reads,
+ * before it stops and says it stopped.
+ *
+ * A row limit is NOT a byte limit, and on some real tables it is no
+ * protection at all. The Portolan testbed's `unosat-pakistan-flood-2025` is
+ * 45 rows in 554 MB: every row group holds ONE row of 14.6 MB. Asking it for
+ * 20 features asks for 20 row groups -- about 292 MB compressed, several
+ * times that once decoded into GeoJSON -- and measured on 2026-12-03 that
+ * killed Node with `Reached heap limit` after 100 s, which in a browser is
+ * the tab. The budget is what makes such a table openable: it reads what it
+ * can afford, draws that, and says so.
+ *
+ * 32 MiB is about what a map view may reasonably cost over a network a user
+ * is waiting on. Raise it with `features({ maxBytes })` or an `iceberg`
+ * LayerSpec's `source.maxBytes`; `Infinity` turns it off.
+ */
+export const DEFAULT_BYTE_BUDGET = 32 * 1024 * 1024;
+
 /** How long a table's cached metadata and manifest reads stay good. A commit must not stay hidden. */
 export const CACHE_TTL_MS = 2 * 60 * 1000;
 
@@ -124,6 +143,25 @@ export function geometryBbox(geometry) {
   return xmin === Infinity ? null : [xmin, ymin, xmax, ymax];
 }
 
+/**
+ * The first `rows` rows of a list of row ranges.
+ * @param {Array<[number, number]>} ranges
+ * @param {number} rows
+ * @returns {Array<[number, number]>}
+ */
+export function clipRanges(ranges, rows) {
+  if (!Number.isFinite(rows) || rows <= 0) return ranges;
+  const out = [];
+  let left = rows;
+  for (const [from, to] of ranges) {
+    if (left <= 0) break;
+    const take = Math.min(to - from, left);
+    out.push([from, from + take]);
+    left -= take;
+  }
+  return out;
+}
+
 /** Do two `[xmin, ymin, xmax, ymax]` boxes touch? */
 export function boxesIntersect(a, b) {
   return !(a[2] < b[0] || a[0] > b[2] || a[3] < b[1] || a[1] > b[3]);
@@ -167,9 +205,15 @@ export function decodeGeoBound(bounds, fieldId) {
  * @param {[number, number, number, number]} bbox In the table's own CRS.
  * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number }|null}
  */
-export function rowRangesForBbox(metadata, column, bbox) {
+export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   const groups = metadata?.row_groups;
   if (!Array.isArray(groups) || !groups.length) return null;
+  const budget = Number.isFinite(options.maxBytes) ? options.maxBytes : Infinity;
+  // "Always take the first group, however big" is about the READ, not about
+  // each file: a 13-file table whose every group is 14.6 MB would otherwise
+  // be allowed 13 of them (measured: 80 MB against a 48 MB budget).
+  const allowOverBudget = options.allowOverBudget !== false;
+  const wanted = Array.isArray(options.columns) && options.columns.length ? new Set(options.columns) : null;
   // The parquet column that carries geometry statistics. Prefer one whose
   // name is the table's -- a rename since the file was written would make
   // the names differ -- and otherwise take the one that has them, since a
@@ -179,20 +223,41 @@ export function rowRangesForBbox(metadata, column, bbox) {
   const statsOf = (col) => col?.meta_data?.geospatial_statistics?.bbox;
   const withStats = (groups[0].columns ?? []).filter((col) => statsOf(col));
   const chosen = withStats.find((col) => pathOf(col) === column) ?? (withStats.length === 1 ? withStats[0] : null);
-  if (!chosen) return null;
-  const path = pathOf(chosen);
+  // With no statistics there is nothing to prune BY, but there is still a
+  // budget to keep: the groups are then all of them, in order.
+  if (!chosen && budget === Infinity) return null;
+  const path = chosen ? pathOf(chosen) : null;
+  /** Compressed bytes of the columns this read will actually fetch. */
+  const bytesOf = (group) =>
+    (group.columns ?? []).reduce((sum, col) => {
+      const top = (col?.meta_data?.path_in_schema ?? [])[0];
+      if (wanted && !wanted.has(top)) return sum;
+      return sum + Number(col?.meta_data?.total_compressed_size ?? 0);
+    }, 0);
 
   /** @type {Array<[number, number]>} */
   const ranges = [];
   let rowStart = 0;
   let kept = 0;
+  let bytes = 0;
+  let budgetStopped = false;
   for (const group of groups) {
     const rows = Number(group.num_rows) || 0;
     const rowEnd = rowStart + rows;
-    const box = statsOf((group.columns ?? []).find((col) => pathOf(col) === path));
+    const box = path ? statsOf((group.columns ?? []).find((col) => pathOf(col) === path)) : null;
     const usable = box && [box.xmin, box.ymin, box.xmax, box.ymax].every((v) => typeof v === 'number' && Number.isFinite(v));
     // A group with no usable statistics cannot be ruled out, so it is kept.
-    if (!usable || boxesIntersect([box.xmin, box.ymin, box.xmax, box.ymax], bbox)) {
+    const inView = !bbox || !usable || boxesIntersect([box.xmin, box.ymin, box.xmax, box.ymax], bbox);
+    if (inView) {
+      const cost = bytesOf(group);
+      // Always take the first one, however big: a table whose every row
+      // group is bigger than the budget should still show a feature, with
+      // the truth beside it. After that, stop at the budget.
+      if ((kept > 0 || !allowOverBudget) && bytes + cost > budget) {
+        budgetStopped = true;
+        break;
+      }
+      bytes += cost;
       kept += 1;
       const last = ranges[ranges.length - 1];
       if (last && last[1] === rowStart) last[1] = rowEnd;
@@ -200,7 +265,7 @@ export function rowRangesForBbox(metadata, column, bbox) {
     }
     rowStart = rowEnd;
   }
-  return { ranges, groups: kept, groupsTotal: groups.length };
+  return { ranges, groups: kept, groupsTotal: groups.length, bytes, budgetStopped };
 }
 
 /**
@@ -387,11 +452,12 @@ async function explainFetchFailure(url, cause, options = {}) {
   if (typeof doFetch !== 'function') return String(cause?.message ?? cause);
   try {
     const response = await doFetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, cache: 'no-store', signal: options.signal });
-    if (response.status === 404) return 'the server answered 404 — the catalog may list a table whose files are not published yet';
-    if (!response.ok) return `the server answered ${response.status}`;
-    return String(cause?.message ?? cause);
+    const detail = String(cause?.message ?? cause);
+    if (response.status === 404) return `the server answered 404 — the catalog may list a table whose files are not published yet (${detail})`;
+    if (!response.ok) return `the server answered ${response.status} (${detail})`;
+    return detail;
   } catch {
-    return 'the request was blocked or the host could not be reached (a CORS header or a network failure, not an Iceberg problem)';
+    return `the request was blocked or the host could not be reached — a CORS header or a network failure, not an Iceberg problem (${String(cause?.message ?? cause)})`;
   }
 }
 
@@ -706,8 +772,11 @@ export class IcebergTable {
     const requested = (options.fields ?? []).filter((name) => name !== geometry.name);
     const attributes = requested.filter((name) => known.has(name));
     const missingFields = requested.filter((name) => !known.has(name));
+    /** Attribute columns that produced a value on at least one row. */
+    const delivered = new Set();
 
     const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.trunc(options.limit) : DEFAULT_FEATURE_LIMIT;
+    const maxBytes = options.maxBytes === Infinity || (Number.isFinite(options.maxBytes) && options.maxBytes > 0) ? options.maxBytes : DEFAULT_BYTE_BUDGET;
     const viewBbox = Array.isArray(options.bbox) && options.bbox.length === 4 ? options.bbox : null;
     // File bounds and row coordinates are in the TABLE's CRS, so the view box
     // moves into that CRS rather than every bound moving out of it. That
@@ -737,9 +806,16 @@ export class IcebergTable {
     let outsideBbox = 0;
     /** Rows whose bytes would not decode as WKB; a few are bad data, many mean the column is not geometry. */
     let wkbFailures = 0;
+    /** Compressed bytes of the row groups this read has planned to fetch. */
+    let bytesPlanned = 0;
+    let budgetStopped = false;
 
     for (const file of selected) {
       if (features.length >= limit) break;
+      // Once the budget is spent, another file can only make the answer
+      // bigger, not better -- whether or not anything was drawn. (A table of
+      // 45 enormous rows can spend it and draw two.)
+      if (budgetStopped && bytesPlanned > 0) break;
       stop();
       filesRead += 1;
       const batchStart = features.length;
@@ -757,16 +833,27 @@ export class IcebergTable {
       // pushdown there.
       /** @type {Array<[number, number]>} */
       let ranges = [[0, bboxInCrs ? file.rows : Math.min(file.rows, limit - features.length)]];
-      if (bboxInCrs && !hasDeletes) {
+      if (!hasDeletes) {
         try {
           const source = await this._resolver.reader(file.entry.data_file.file_path, asNumber(file.entry.data_file.file_size_in_bytes) || undefined);
           const footer = await this._icebird.readParquetMetadata(source);
-          const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs);
+          const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs, {
+            maxBytes: maxBytes === Infinity ? Infinity : Math.max(0, maxBytes - bytesPlanned),
+            columns: [geometry.name, ...attributes],
+            // Only the very first group of the whole read may go over.
+            allowOverBudget: bytesPlanned === 0,
+          });
           if (narrowed) {
             rowGroupsRead += narrowed.groups;
             rowGroupsTotal += narrowed.groupsTotal;
+            bytesPlanned += narrowed.bytes;
+            if (narrowed.budgetStopped) budgetStopped = true;
             if (!narrowed.ranges.length) continue; // every row group misses the view
-            ranges = narrowed.ranges;
+            // With no bbox the rows wanted are the FIRST ones, so the plan is
+            // clipped to how many are still needed: a row group of 200 rows
+            // is fetched either way, but only the rows asked for are decoded.
+            // With a bbox, matching rows can be anywhere in the group.
+            ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, remaining);
           }
         } catch {
           /* a footer this cannot read is a file read whole, not a failure */
@@ -836,7 +923,10 @@ export class IcebergTable {
               const properties = {};
               for (const name of attributes) {
                 const value = toPropertyValue(row[name]);
-                if (value !== undefined) properties[name] = value;
+                if (value !== undefined) {
+                  properties[name] = value;
+                  delivered.add(name);
+                }
               }
               features.push({ type: 'Feature', geometry: shape, properties });
               if (features.length >= limit) break;
@@ -853,8 +943,12 @@ export class IcebergTable {
 
     settleIntegers(features, attributes);
 
-    const truncated = features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0));
-    const reason = bboxUnusable
+    const truncated =
+      (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) ||
+      (budgetStopped && features.length > 0);
+    const reason = budgetStopped && features.length > 0
+      ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${(bytesPlanned / 1024 / 1024).toFixed(0)} MB of this table holds — the rest was not read`
+      : bboxUnusable
       ? `the view could not be expressed in the table's own CRS (${geometry.crs}), so the whole table was read up to the limit`
       : truncated
       ? `the first ${features.length} features of ${selected.length === entries.length ? 'the table' : `${selected.length} of ${entries.length} files`}, stopped at the limit`
@@ -872,6 +966,9 @@ export class IcebergTable {
       bboxUnusable,
       reason,
       limit,
+      maxBytes,
+      /** True when the byte budget, not the row limit, is what stopped the read. */
+      budgetStopped,
       counts: {
         features: features.length,
         rowsScanned,
@@ -885,6 +982,8 @@ export class IcebergTable {
         // Row groups, when a bbox let the read be narrowed inside a file.
         rowGroupsRead: rowGroupsTotal ? rowGroupsRead : null,
         rowGroupsTotal: rowGroupsTotal || null,
+        /** Compressed bytes of the row groups this read planned to fetch. */
+        bytesPlanned,
       },
       snapshotId,
       geometryColumn: geometry.name,
@@ -893,6 +992,17 @@ export class IcebergTable {
       crs: geometry.crs,
       reprojectedFrom: transform ? transform.code : null,
       missingFields,
+      /**
+       * Columns the snapshot HAS and this read could not turn into a feature
+       * property: a map, a struct, a list. Only scalars become properties --
+       * a MapLibre expression cannot match on anything else and a nested
+       * value would bloat the source -- but a column that silently vanishes
+       * is worse than one that is reported. (The testbed's
+       * `osm-airfield-features.source_tags` is a MAP, and used to disappear
+       * without a word.) Empty when nothing was drawn, since nothing can be
+       * said about a column no row was read from.
+       */
+      unusableFields: features.length ? attributes.filter((name) => !delivered.has(name)) : [],
       hasDeletes,
       /** Requests and bytes THIS call spent (the manifests may have been cached). */
       read: { requests: this._stats.requests - before.requests, bytes: this._stats.bytes - before.bytes },

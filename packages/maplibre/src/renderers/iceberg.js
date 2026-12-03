@@ -104,6 +104,7 @@ export function viewBbox(map) {
 export function readOptionsFrom(source) {
   return {
     limit: Number.isFinite(source.maxFeatures) && source.maxFeatures > 0 ? Math.trunc(source.maxFeatures) : DEFAULT_MAX_FEATURES,
+    ...(Number.isFinite(source.maxBytes) && source.maxBytes > 0 ? { maxBytes: source.maxBytes } : {}),
     fields: Array.isArray(source.fields) ? source.fields.filter((f) => typeof f === 'string') : [],
     geometryColumn: typeof source.geometryColumn === 'string' ? source.geometryColumn : undefined,
   };
@@ -128,6 +129,11 @@ export function sampleNote(result) {
   if (result.complete) {
     return counts.filesPruned > 0 ? `${counts.features.toLocaleString()} features; ${counts.filesPruned} of ${counts.filesTotal} data files skipped by their bounds` : null;
   }
+  // A read the BYTE budget stopped is a different story from one the row
+  // limit stopped, and the difference is what a reader needs to act on:
+  // "the first 2 of 45 rows" sounds like a bug until you know those two rows
+  // were 30 MB. `reason` is already that sentence.
+  if (result.budgetStopped) return `${result.reason} — zoom in, or raise the byte budget`;
   const of = counts.rowsAvailable ? ` of ${counts.rowsAvailable.toLocaleString()} rows` : '';
   return `Showing the first ${counts.features.toLocaleString()} features${of} — a sample, not the whole table`;
 }
@@ -167,11 +173,14 @@ export function icebergRenderer(ctx) {
     schema: null,
     /** The last read's result, minus the features. */
     result: null,
+    /** While a read is in flight: what has been drawn so far, or null. */
+    progress: null,
     followView,
     url: spec.source.url ?? null,
     local: Boolean(localRef),
     title: spec.title,
     rowCount: Number.isFinite(spec.source.rowCount) ? spec.source.rowCount : null,
+    maxBytes: read.maxBytes ?? null,
     /** `[w, s, e, n]` of the whole table, from the manifests -- what to frame the map on. */
     extent: Array.isArray(spec.bbox) ? [...spec.bbox] : null,
     tableId: typeof spec.source.tableId === 'string' ? spec.source.tableId : null,
@@ -265,12 +274,25 @@ export function icebergRenderer(ctx) {
         }
       }
       const bbox = state.followView ? viewBbox(ctx.map) : null;
+      // Drawn as they arrive, file by file. A table of 15 MB rows takes ten
+      // seconds a file, and a map that shows nothing until the last one is a
+      // map that looks broken. `state.progress` carries the running count so
+      // a panel can say what is happening rather than just "Reading…".
+      const drawn = [];
       const result = await table.features({
         ...read,
         ...(bbox ? { bbox } : {}),
         snapshotId: state.snapshotId,
         signal: controller.signal,
+        onFeatures: (batch) => {
+          if (controller.signal.aborted || destroyed) return;
+          drawn.push(...batch);
+          setData(drawn);
+          state.progress = { features: drawn.length };
+          emit();
+        },
       });
+      state.progress = null;
       if (controller.signal.aborted || destroyed) return;
       setData(result.features);
       loaded = true;

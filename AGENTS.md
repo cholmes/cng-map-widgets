@@ -1127,6 +1127,8 @@ fc.counts;                // { features: 200, rowsScanned: 200, rowsAvailable: 2
                           //   filesRead: 1, filesSelected: 3, filesTotal: 3,
                           //   filesPruned: 0, outsideBbox: 0, droppedFeatures: 0 }
 fc.read;                  // { requests: 1, bytes: 148830 } -- what THIS call spent
+fc.budgetStopped;         // true when BYTES, not the row limit, ended the read
+fc.unusableFields;        // columns the snapshot has that cannot be a property (a MAP, a struct)
 fc.crs;                   // 'OGC:CRS84'; `reprojectedFrom` names a transform, if one ran
 
 // A bbox narrows it twice: whole files go by their manifest bounds with no
@@ -1226,11 +1228,13 @@ Hard rules:
 - A **snapshot id is a string of digits**, everywhere, in the spec and in
   the API. It is 64-bit and does not survive a JSON round trip as a number
   (see pitfall 14).
-- `features()` is bounded by `limit` (default 5,000) and, when you pass one,
-  by `bbox`. Neither is optional on a big table: there is no streaming
-  back-pressure here, only a cap. **Pass the view's bbox** — it is what makes
-  the three pruning steps fire (partition/manifest bounds, then row groups,
-  then the row itself).
+- `features()` is bounded by `limit` (default 5,000), by `maxBytes` (default
+  32 MiB, `DEFAULT_BYTE_BUDGET`) and, when you pass one, by `bbox`. None is
+  optional on a big table: there is no streaming back-pressure here, only
+  caps. **Pass the view's bbox** — it is what makes the three pruning steps
+  fire (manifest bounds, then row groups, then the row itself).
+- **A row limit is not a byte limit** (pitfall 18). The byte budget is what
+  makes a table of megabyte rows openable at all.
 - A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`,
   and the message names the columns it does have.
 - **Any EPSG code draws.** lon/lat (4326, CRS84, NAD83, ETRS89, GDA94)
@@ -1658,6 +1662,56 @@ A folder **drag** needs `webkitGetAsEntry()` and a recursive walk whose
 until it comes back empty, or files go missing with no error.
 `getAsFileSystemHandle()` and `showDirectoryPicker()` are Chromium-only and
 nothing here depends on them.
+
+### 18. A row limit is no protection: the byte budget is
+
+`features({ limit })` counts FEATURES, and the smallest thing a parquet
+reader can fetch is a row group. On the Portolan testbed's
+`unosat-pakistan-flood-2025` — 45 rows in 554 MB — every row group holds
+**one row of 14.6 MB**, so asking for 20 features asks for about 300 MB.
+Measured on 2026-12-03, before the budget existed: Node died with `Reached
+heap limit` after 100 s, and a browser tab pulled **416 MB over 179 s and
+then crashed**, having drawn nothing.
+
+So every read also has `maxBytes` (`DEFAULT_BYTE_BUDGET`, 32 MiB), counted
+over the COMPRESSED size of the columns the read actually fetches, from each
+file's footer. The same table now draws in 11 s for 30 MB and says why it
+stopped:
+
+```
+2 features is what 28 MB of this table holds — the rest was not read
+  — zoom in, or raise the byte budget
+```
+
+Rules it follows, each of which was a bug first:
+
+- the budget is for the WHOLE read, not per file (13 files × "always allow
+  one group" was 80 MB against a 48 MB budget);
+- the very first row group is always allowed, however big, so a table whose
+  every group exceeds the budget still shows a feature rather than nothing;
+- `budgetStopped` is a separate field from `truncated`, and `reason` says
+  bytes rather than rows, because "the first 2 of 45 rows" reads as a bug
+  until you know those two rows were 30 MB;
+- an `iceberg` LayerSpec carries it as `source.maxBytes`, and
+  `IcebergControl` takes `maxBytes`.
+
+`maxBytes: Infinity` turns it off. Do that only where a user cannot be hurt
+by it.
+
+### 19. Only scalars become feature properties, and now they say so
+
+A `map`, `struct` or `list` column cannot be a MapLibre style value and would
+bloat a GeoJSON source, so it is dropped — the testbed's
+`osm-airfield-features.source_tags` is a MAP and used to vanish without a
+word. A read now reports those columns in **`unusableFields`**, which is a
+different thing from `missingFields` (names the snapshot does not have at
+all). Show both; a column that silently disappears is the kind of thing a
+user discovers a week later.
+
+Timestamps are not affected: `timestamp` and `timestamptz` arrive as ISO
+strings (`"2025-03-11T05:18:00.000Z"`), and an `int64` is a plain number
+unless the column holds one past the safe range, in which case the whole
+column becomes strings (pitfall 5).
 
 ### Pitfalls of the map widgets
 

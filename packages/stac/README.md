@@ -566,10 +566,13 @@ fc.counts;      // { features, rowsScanned, rowsAvailable, filesRead, filesSelec
                 //   filesTotal, filesPruned, outsideBbox, droppedFeatures,
                 //   rowGroupsRead, rowGroupsTotal }
 fc.read;        // { requests, bytes } -- what THIS call spent
+fc.budgetStopped;    // true when BYTES, not the row limit, ended the read
+fc.maxBytes;         // the budget it was given
 fc.crs;         // 'OGC:CRS84'
 fc.geometryEncoding; // 'native', or 'wkb' for a pre-v3 table (see above)
 fc.reprojectedFrom;  // the CRS it was reprojected from, or null
 fc.missingFields;    // names in `fields` the snapshot's schema does not have
+fc.unusableFields;   // names it HAS that cannot become a property: a map, a struct, a list
 ```
 
 The order of work, and what each step costs:
@@ -618,6 +621,17 @@ them reads the whole group: 200 features of `geometry_default_crs` cost
 it. With no `bbox`, the read asks for the file's first `limit` rows so
 hyparquet can plan only the row groups that hold them; with a `bbox`, matching
 rows can be anywhere, so the scan stays open and stops early instead.
+
+**A row limit is not a byte limit, so there is also `maxBytes`**
+(`DEFAULT_BYTE_BUDGET`, 32 MiB), counted over the compressed size of the
+columns the read fetches. The testbed's `unosat-pakistan-flood-2025` is 45
+rows in 554 MB — one row per 14.6 MB row group — and before the budget
+existed, asking it for 20 features pulled **416 MB over 179 s and crashed
+the browser tab** (and killed Node with `Reached heap limit`). It now draws
+in 11 s for 30 MB, with `budgetStopped: true` and a `reason` that says
+bytes rather than rows. The budget covers the whole read rather than each
+file, and the first row group is always allowed however big, so a table
+whose every group exceeds it still shows a feature. `Infinity` turns it off.
 
 **`complete: false` is the point of this function.** A widget that prints
 "2,000 features" for a table of 20,000,000 rows is lying, and the only thing

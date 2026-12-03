@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { parseIcebergJson } from 'icebird/src/json.js';
 import { clearIcebirdModules, loadIcebird, setIcebirdModules, ICEBIRD_MODULES, ICEBIRD_REQUIRED_EXPORTS, ICEBIRD_URLS } from '../src/icebird-loader.js';
 import {
+  DEFAULT_BYTE_BUDGET,
   DEFAULT_FEATURE_LIMIT,
   boxesIntersect,
   decodeGeoBound,
@@ -656,10 +657,11 @@ test('features: a plain read returns GeoJSON features and says it is the whole t
     filesPruned: 0,
     outsideBbox: 0,
     droppedFeatures: 0,
-    // No bbox, so no row-group narrowing was attempted: null means "not asked",
-    // which is what a consumer must not read as "nothing was pruned".
-    rowGroupsRead: null,
-    rowGroupsTotal: null,
+    // The default footer has two row groups and no geospatial statistics:
+    // nothing to prune BY, but the byte budget still plans by them.
+    rowGroupsRead: 2,
+    rowGroupsTotal: 2,
+    bytesPlanned: 220,  // the two groups' geometry (100 each) plus the id column (10)
   });
 });
 
@@ -772,6 +774,10 @@ test('features: with no bbox, the read is bounded to the rows the limit needs', 
   const { table, icebird } = await tableWith({
     dataEntries: [dataEntry('https://h/d/a.parquet', 58_352_900, [-180, -90, 180, 90])],
     rowsFor: () => pointBatches(50),
+    // One row group covering the whole file, which is what the footer of a
+    // file like this says. (A footer that disagreed with the manifest would
+    // be testing the fake, not the reader.)
+    footer: { row_groups: [{ num_rows: 58_352_900, columns: [{ meta_data: { path_in_schema: ['geometry'], total_compressed_size: 1000 } }] }] },
   });
   await table.features({ limit: 50 });
   assert.equal(icebird.calls.readDataFile[0].fileRowStart, 0);
@@ -1550,4 +1556,120 @@ test('features: a snapshot with delete files is not narrowed by row position', a
   assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[0, 200]], 'the whole file');
   assert.equal(out.counts.rowGroupsTotal, null);
   assert.equal(out.hasDeletes, true);
+});
+
+// --- the byte budget -------------------------------------------------------
+// A row limit is not a byte limit. The testbed's unosat-pakistan-flood-2025
+// is 45 rows in 554 MB -- one row per row group, 14.6 MB each -- and asking
+// it for 20 features asked for about 300 MB, which killed Node with "Reached
+// heap limit" and killed a browser tab outright (measured twice, 2026-12-03).
+
+/** A footer of `sizes.length` row groups, one row each, of the given compressed MB. */
+function fatFooter(sizes, { boxes = null } = {}) {
+  return {
+    row_groups: sizes.map((mb, i) => ({
+      num_rows: 1,
+      columns: [
+        { meta_data: { path_in_schema: ['geometry'], total_compressed_size: mb * 1e6, ...(boxes ? { geospatial_statistics: { bbox: { xmin: boxes[i][0], ymin: boxes[i][1], xmax: boxes[i][2], ymax: boxes[i][3] } } } : {}) } },
+        { meta_data: { path_in_schema: ['id'], total_compressed_size: 50 } },
+      ],
+    })),
+  };
+}
+
+test('rowRangesForBbox: the budget stops the plan, and always allows the first group', () => {
+  const footer = fatFooter([14.6, 14.6, 14.6, 14.6]);
+  const out = rowRangesForBbox(footer, 'geometry', null, { maxBytes: 32e6, columns: ['geometry'] });
+  assert.equal(out.groups, 2, '2 x 14.6 MB fits in 32 MB, a third does not');
+  assert.equal(out.budgetStopped, true);
+  assert.deepEqual(out.ranges, [[0, 2]]);
+
+  const huge = rowRangesForBbox(fatFooter([200, 200]), 'geometry', null, { maxBytes: 32e6, columns: ['geometry'] });
+  assert.equal(huge.groups, 1, 'one group bigger than the whole budget is still read, so something draws');
+  assert.equal(huge.budgetStopped, true);
+});
+
+test('rowRangesForBbox: the budget counts only the columns the read asks for', () => {
+  // The geometry is 14.6 MB a group; `id` is 50 bytes. A read of `id` alone
+  // is not stopped by a budget the geometry would blow.
+  const footer = fatFooter([14.6, 14.6, 14.6, 14.6]);
+  const out = rowRangesForBbox(footer, 'geometry', null, { maxBytes: 1e6, columns: ['id'] });
+  assert.equal(out.groups, 4);
+  assert.equal(out.budgetStopped, false);
+});
+
+test('features: a table of 15 MB rows draws what it can afford and says what it did', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 4, null, 60e6)],
+    rowsFor: () => [pointBatches(4)[0]],
+    footer: fatFooter([14.6, 14.6, 14.6, 14.6]),
+  });
+  const out = await table.features({ limit: 20, maxBytes: 32e6 });
+  assert.equal(out.budgetStopped, true);
+  assert.equal(out.complete, false, 'what came back is not everything that matches');
+  assert.match(out.reason, /the rest was not read/);
+  assert.match(out.reason, /MB of this table/);
+  assert.ok(out.counts.bytesPlanned <= 32e6 + 14.6e6, `planned ${out.counts.bytesPlanned}`);
+  assert.equal(out.maxBytes, 32e6);
+});
+
+test('features: the budget defaults on, and Infinity turns it off', async () => {
+  const make = () => tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 4, null, 60e6)],
+    rowsFor: () => [pointBatches(4)[0]],
+    footer: fatFooter([14.6, 14.6, 14.6, 14.6]),
+  });
+  const capped = await (await make()).table.features({ limit: 20 });
+  assert.equal(capped.maxBytes, DEFAULT_BYTE_BUDGET);
+  assert.equal(capped.budgetStopped, true);
+  const uncapped = await (await make()).table.features({ limit: 20, maxBytes: Infinity });
+  assert.equal(uncapped.budgetStopped, false, 'nothing stopped it');
+  assert.equal(uncapped.complete, true, 'it read the lot');
+  // With the budget off and no geospatial statistics there is nothing left
+  // to plan by, so the file is read as a whole and no row groups are counted.
+  assert.equal(uncapped.counts.rowGroupsRead, null);
+});
+
+test('features: a column that exists but cannot be a property is reported, not silently dropped', async () => {
+  // The testbed's osm-airfield-features.source_tags is a MAP. Only scalars
+  // become properties, and a column that just vanishes is worse than one
+  // that is named.
+  const metadata = metadataDoc({
+    'current-schema-id': 11,
+    schemas: [{
+      'schema-id': 11,
+      fields: [
+        { id: 1, name: 'id', type: 'string' },
+        { id: 2, name: 'tags', type: { type: 'map', 'key-id': 3, 'value-id': 4 } },
+        { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' },
+      ],
+    }],
+  });
+  const { table } = await tableWith({
+    metadata,
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => [[
+      { id: 'a', tags: { surface: 'grass' }, geometry: { type: 'Point', coordinates: [1, 2] } },
+      { id: 'b', tags: { surface: 'paved' }, geometry: { type: 'Point', coordinates: [3, 4] } },
+    ]],
+  });
+  const out = await table.features({ fields: ['id', 'tags', 'absent'] });
+  assert.deepEqual(out.unusableFields, ['tags'], 'it is in the schema, and it could not be drawn');
+  assert.deepEqual(out.missingFields, ['absent'], 'which is a different thing from not being there');
+  assert.deepEqual(Object.keys(out.features[0].properties), ['id']);
+});
+
+test('features: the budget is for the whole read, not one per file', async () => {
+  // A 13-file table whose every row group is 14.6 MB was allowed one group
+  // per file -- 80 MB against a 48 MB budget, measured in the browser.
+  const files = Array.from({ length: 13 }, (_, i) => dataEntry(`https://h/d/${i}.parquet`, 1, null, 15e6));
+  const { table } = await tableWith({
+    dataEntries: files,
+    rowsFor: () => [pointBatches(1)[0]],
+    footer: fatFooter([14.6]),
+  });
+  const out = await table.features({ limit: 20, maxBytes: 32e6 });
+  assert.ok(out.counts.bytesPlanned <= 32e6, `planned ${(out.counts.bytesPlanned / 1e6).toFixed(1)} MB`);
+  assert.ok(out.counts.filesRead < files.length, `${out.counts.filesRead} of ${files.length} files opened`);
+  assert.equal(out.budgetStopped, true);
 });

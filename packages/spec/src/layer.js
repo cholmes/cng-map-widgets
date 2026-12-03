@@ -124,6 +124,15 @@ const SOURCE_CHECKS = {
         throw invalid('An iceberg LayerSpec\'s source.maxFeatures must be a positive number of features', 'source.maxFeatures');
       }
     }
+    // A row limit is not a byte limit: a table can hold one row per row
+    // group of 15 MB, and asking it for 20 features asks for 300. This is
+    // the cap that makes such a table openable at all.
+    if (source.maxBytes !== undefined) {
+      const n = source.maxBytes;
+      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+        throw invalid('An iceberg LayerSpec\'s source.maxBytes must be a positive number of bytes', 'source.maxBytes');
+      }
+    }
     if (source.followView !== undefined && typeof source.followView !== 'boolean') {
       throw invalid('An iceberg LayerSpec\'s source.followView must be a boolean', 'source.followView');
     }

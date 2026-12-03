@@ -70,6 +70,7 @@ export function icebergSpecFromTable(entry, options = {}) {
         ...(Array.isArray(entry.fields) && entry.fields.length ? { fields: entry.fields.slice(0, 12) } : {}),
         ...(Number.isFinite(entry.rowCount) ? { rowCount: entry.rowCount } : {}),
         ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
+        ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
         ...(options.followView === false ? { followView: false } : {}),
       },
       attribution: Array.isArray(entry.attribution) ? entry.attribution : [],
@@ -98,6 +99,7 @@ export function icebergSpecFromTable(entry, options = {}) {
       ...(Number.isFinite(entry?.rowCount) ? { rowCount: entry.rowCount } : {}),
       ...(entry?.tableId ? { tableId: entry.tableId } : {}),
       ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
+      ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
       ...(options.followView === false ? { followView: false } : {}),
     },
     attribution: Array.isArray(entry?.attribution) ? entry.attribution : [],
@@ -121,7 +123,11 @@ export function icebergStatusOf(state) {
   }
   const layer = state.layers.find((l) => l.id === state.activeId);
   if (!layer) return 'Paste the URL of an Iceberg table, a STAC collection or a catalog — or drop one on the map.';
-  if (layer.status === 'loading') return `Reading ${layer.title}…`;
+  if (layer.status === 'loading') {
+    return layer.progress?.features
+      ? `Reading ${layer.title}… ${layer.progress.features.toLocaleString()} features so far`
+      : `Reading ${layer.title}…`;
+  }
   if (layer.status === 'error') return layer.error?.message ?? 'That table could not be read.';
   if (layer.status === 'ready') {
     const counts = layer.result?.counts;
@@ -281,6 +287,7 @@ export function createIcebergModel(options = {}) {
         snapshotId: session.snapshotId ?? null,
         schema: session.schema ?? null,
         result: session.result ?? null,
+        progress: session.progress ?? null,
         followView: session.followView ?? true,
         rowCount: session.rowCount ?? null,
         extent: session.extent ?? null,
@@ -452,7 +459,7 @@ export function createIcebergModel(options = {}) {
       const added = [];
       const skipped = [];
       for (const entry of chosen) {
-        const spec = icebergSpecFromTable(entry, { maxFeatures: options.maxFeatures });
+        const spec = icebergSpecFromTable(entry, { maxFeatures: options.maxFeatures, maxBytes: options.maxBytes });
         try {
           // A dropped table reads from Files this model holds, which no spec
           // can carry: the already-open table is handed to the renderer under

@@ -108,6 +108,11 @@ try {
     // A table can hold millions of rows; this is how many features one read
     // draws. The panel says when what is drawn is a sample.
     maxFeatures: 2000,
+    // And a row limit is no protection when the rows themselves are
+    // megabytes: the testbed's Pakistan flood table is 45 rows in 554 MB,
+    // one row per 14.6 MB row group, which pulled 416 MB and killed the tab
+    // before this cap existed.
+    maxBytes: 48 * 1024 * 1024,
     onError: (err) => {
       errors.push({ code: err.code, message: err.message });
       setStatus(`${err.code}: ${err.message}`, true);

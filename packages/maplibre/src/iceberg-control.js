@@ -92,6 +92,8 @@ export class IcebergControl {
    * @param {string} [options.url] A table, collection or catalog URL to resolve as soon as the control is added.
    * @param {boolean} [options.dropOnMap] Accept a drop anywhere on the map, not only on the panel. Default true.
    * @param {number} [options.maxFeatures] Features one read draws. Carried into every layer this control adds.
+   * @param {number} [options.maxBytes] Compressed bytes one read may pull before it stops and says so.
+   *   A row limit is no protection on a table whose rows are megabytes each.
    * @param {(err: CngError) => void} [options.onError] Also told about every failure. The panel always shows it.
    * @param {'auto'|'dark'|'light'} [options.theme]
    * @param {object} [options.model] A model made by `createIcebergModel` (a test, or a shared one).
