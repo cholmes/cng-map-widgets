@@ -1,6 +1,6 @@
 {
   "name": "@cngeo/format-gpkg",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "GeoPackage output for @cngeo/extract-core: a hand-written SQLite 'vector features' profile (gpkg_contents/gpkg_spatial_ref_sys/gpkg_geometry_columns + the feature table). Streams through SQLite on the opfs-sahpool VFS in a worker where OPFS is available, with the original in-memory sql.js writer as the fallback. The light path O5 chose over gdal3.js's 2-8MB wasm build -- see README.md.",
   "keywords": [
     "geopackage",
@@ -30,11 +30,11 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@cngeo/spec": "0.4.0"
+    "@cngeo/spec": "0.5.0"
   },
   "devDependencies": {
     "sql.js": "1.13.0",
-    "@cngeo/extract-core": "0.4.0",
+    "@cngeo/extract-core": "0.5.0",
     "hyparquet": "1.33.0",
     "hyparquet-compressors": "1.1.3"
   },

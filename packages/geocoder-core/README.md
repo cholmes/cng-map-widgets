@@ -48,7 +48,7 @@ has hyparquet, hand yours in instead — see
 [Node and bundlers](#node-and-bundlers).
 
 From npm: `npm i @cngeo/geocoder-core`, or the CDN form
-(`https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.4.0/src/index.js`).
+(`https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js`).
 
 ## Size
 
