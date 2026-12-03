@@ -154,6 +154,49 @@ function formatValue(value, spec, warnings, fieldName) {
 export const DBF_EOF = 0x1a;
 
 /**
+ * Collects warnings the way a streaming writer needs them: folded by code
+ * and field, counted, and so bounded by the SCHEMA rather than by the row
+ * count.
+ *
+ * `dbfRecord` raises a warning for every value it could not store as
+ * declared, and a column that always needs one -- a `timestamp` carrying a
+ * time-of-day, a numeric column wider than its field, a non-ASCII name
+ * column -- produces one per row. On a plain array that was measured at
+ * 5,000 warnings and 875 KB of JSON for 5,000 rows, growing with the
+ * download that the rewrite's whole point is to keep bounded (and
+ * `download()` re-emits each one as an event, so it was also 5,000
+ * events). The useful information is "this column needed it, N times".
+ *
+ * Anything with a `push` works where this does, so a caller that really
+ * wants every occurrence can still pass an array.
+ *
+ * @returns {{ push: (w: { code: string, message: string, context?: object }) => void, list: () => { code: string, message: string, context?: object }[] }}
+ */
+export function createWarningCollector() {
+  /** @type {Map<string, { code: string, message: string, context?: object, occurrences: number }>} */
+  const seen = new Map();
+  return {
+    push(warning) {
+      // The subject is the field, named `field` by a per-VALUE warning and
+      // `original` by the per-COLUMN rename one. Folding on the code alone
+      // would collapse two different columns' renames into one and lose a
+      // name the user needs.
+      const key = `${warning.code}\u0000${warning.context?.field ?? warning.context?.original ?? ''}`;
+      const found = seen.get(key);
+      if (found) found.occurrences += 1;
+      else seen.set(key, { ...warning, occurrences: 1 });
+    },
+    list() {
+      return [...seen.values()].map(({ occurrences, ...warning }) => ({
+        ...warning,
+        message: occurrences > 1 ? `${warning.message} (${occurrences.toLocaleString('en-US')} values in this download.)` : warning.message,
+        context: { ...warning.context, occurrences },
+      }));
+    },
+  };
+}
+
+/**
  * The field descriptors for a set of columns, decided from the DECLARED
  * column types alone -- never from the values. That is what lets the
  * streaming writer emit a correct .dbf header without having seen a row:

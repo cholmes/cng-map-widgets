@@ -48,7 +48,7 @@ export {
   MEMORY_CAPABILITIES,
   SHAPEFILE_SIZE_WARN_BYTES,
 } from './shapefile-writer.js';
-export { writeDbf, dbfFields, dbfHeader, dbfRecord, dbfRecordLength, dbfHeaderLength, DBF_EOF } from './dbf.js';
+export { writeDbf, dbfFields, dbfHeader, dbfRecord, dbfRecordLength, dbfHeaderLength, createWarningCollector, DBF_EOF } from './dbf.js';
 export { SHAPE_TYPE, shapeFamilyOf, polygonRingsForShapefile, buildShapeRecordContent, assembleShpShx, shpHeader, shpRecordHeader, shxRecord } from './shp.js';
 export { writeZipStored, zipStoredStream } from './zip.js';
 export { crc32, crc32Update, crc32Final, crc32Combine } from './crc32.js';

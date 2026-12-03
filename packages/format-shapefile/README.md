@@ -130,6 +130,15 @@ what doesn't fit. This package doesn't:
 | dBase field widths are **bytes**, not characters | a `C` value that does not fit its 80 bytes is cut on a character boundary — never mid-UTF-8-sequence, and never through half of a surrogate pair — and the warning says how many characters were kept. A 4 MB value costs no more than an 80-byte one | `shapefile-value-truncated` |
 | `INT64` arrives from hyparquet as a `BigInt` (AGENTS.md pitfall 5) | written through `BigInt` arithmetic, so a value past 2^53 is exact rather than rounded to the nearest double. The warning's `context.value` is a string for the same reason: a `BigInt` anywhere in a `DownloadResult` makes `JSON.stringify` throw | — |
 
+**A warning is per field, not per row.** A column that needs one on every
+row — a `timestamp` carrying a time-of-day, a numeric column wider than
+its field, a non-ASCII name column — would otherwise produce one warning
+object and one `'warning'` event per row (measured: 5,000 warnings and
+875 KB of JSON for 5,000 rows, growing with the download that the spool
+exists to keep bounded). They are folded by code and field, and
+`context.occurrences` counts how many values each one stood for; the
+message says so too, once there is more than one.
+
 These come back on `FormatWriter.close()`'s result as `{ rows, bytes,
 warnings }`; `extract-core`'s `download()` re-emits each one through its
 existing `'warning'` event and attaches them to the `DownloadResult` as

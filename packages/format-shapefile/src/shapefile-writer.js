@@ -43,7 +43,7 @@
 // hard refusal (`FORMAT_CAPABILITY`), not a warning: there's no way to
 // write it that isn't actively wrong.
 
-import { dbfFields, dbfHeader, dbfRecord, DBF_EOF } from './dbf.js';
+import { createWarningCollector, dbfFields, dbfHeader, dbfRecord, DBF_EOF } from './dbf.js';
 import { SHAPE_TYPE, shapeFamilyOf, buildShapeRecordContent, shpHeader, shpRecordHeader, shxRecord } from './shp.js';
 import { zipStoredStream } from './zip.js';
 import { crc32, crc32Combine } from './crc32.js';
@@ -183,8 +183,12 @@ export function createShapefileFormat(options = {}) {
       const dbfBody = await makeSpool('body.dbf');
       const spools = [shpBody, shxBody, dbfBody];
 
-      /** @type {{ code: string, message: string, context?: object }[]} */
-      const warnings = [...fieldWarnings];
+      // Folded by code + field, so a column that needs a warning on every
+      // row costs one warning and a count, not one per row (see
+      // `createWarningCollector`). Peak memory here has to be bounded by
+      // the schema for the rest of this file's streaming to mean anything.
+      const warnings = createWarningCollector();
+      for (const w of fieldWarnings) warnings.push(w);
       let rows = 0;
       let shapeFamily = null; // set from the first non-null geometry
       let overallBbox = null;
@@ -259,11 +263,11 @@ export function createShapefileFormat(options = {}) {
 
           const totalBytes = 100 + shpBody.size + 100 + shxBody.size + headers.dbf.length + dbfBody.size;
           if (totalBytes > SHAPEFILE_SIZE_WARN_BYTES) {
-            warnings.push({
+            warnings.push(/** @type {any} */ ({
               code: 'shapefile-size-ceiling',
               message: `This Shapefile is ${(totalBytes / 1024 ** 3).toFixed(2)} GiB, past the ~2GiB size many Shapefile readers (including older ArcGIS versions) handle reliably. Consider GeoParquet or GeoPackage for this download instead.`,
               context: { bytes: totalBytes },
-            });
+            }));
           }
 
           const layerName = ctx.options?.layerName || 'features';
@@ -297,7 +301,7 @@ export function createShapefileFormat(options = {}) {
             await disposeSpools();
           }
 
-          return { rows, bytes, warnings };
+          return { rows, bytes, warnings: warnings.list() };
         },
         async abort() {
           if (!closed) await disposeSpools();
