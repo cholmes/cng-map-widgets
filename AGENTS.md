@@ -1225,9 +1225,20 @@ Hard rules:
 - `features()` is bounded by `limit` (default 5,000) and, when you pass one,
   by `bbox`. Neither is optional on a big table: there is no streaming
   back-pressure here, only a cap.
-- A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`.
-  A CRS that cannot be turned into lon/lat is `ICEBERG_CRS_UNSUPPORTED` —
-  refused, never drawn near 0/0.
+- A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`,
+  and the message names the columns it does have. A CRS that cannot be turned
+  into lon/lat is `ICEBERG_CRS_UNSUPPORTED` — refused, never drawn near 0/0.
+- **A pre-v3 table has no geometry type**, so one is guessed: a `binary`
+  column named `geometry`, `geom`, `wkb_geometry`, `the_geom`, `geography`
+  or `shape` (or the one `table:primary_geometry` names) is read as WKB, and
+  `schema().geometry.encoding` is `'wkb'` rather than `'native'` to say that
+  it was a guess. A declared geo type is never second-guessed, so a stray
+  `binary` column called `shape` beside a real geometry column stays an
+  ordinary column. The decoder is the one `@cngeo/extract-core` uses for
+  GeoParquet: Point, MultiPoint, Polygon and MultiPolygon. A column that
+  turns out not to hold WKB at all fails with `ICEBERG_NO_GEOMETRY` after ten
+  rows rather than quietly drawing nothing — but a pre-v3 table of
+  LINESTRINGs is **not supported**, and that is how it reports.
 - **Writing is not implemented, and neither are catalogs.** This reads
   static files. A table whose `iceberg:catalog_type` is not `static` is
   still offered, with `unsupported` set to a sentence saying the read may

@@ -30,6 +30,11 @@
 // browser map reads static files; `icebird` itself has the rest if you need it.
 
 import { CngError } from '@cngeo/spec';
+// The WKB decoder `@cngeo/extract-core` already uses for GeoParquet, rather
+// than `@cngeo/spec`'s, which is polygons only. It covers Point, MultiPoint,
+// Polygon and MultiPolygon; a pre-v3 table whose binary column holds a
+// LINESTRING is refused (below) rather than half-drawn.
+import { decodeWkbGeometry } from '@cngeo/extract-core';
 import { loadIcebird } from './icebird-loader.js';
 import { locationPrefix, patchedResolver } from './icebird-patches/index.js';
 import { bboxToCrs, crsOfGeoType, lonLatTransform, reprojectGeometry } from './iceberg-crs.js';
@@ -68,6 +73,17 @@ function summaryCount(summary, key) {
 }
 
 const asNumber = (v) => (typeof v === 'bigint' ? Number(v) : Number(v));
+
+/**
+ * Column names a pre-v3 table keeps its geometry in. Iceberg gained a native
+ * `geometry` type in format-version 3; before that a geometry column is a
+ * `binary` column holding WKB, by a convention the table cannot state. So a
+ * binary column with one of these names -- or the one a STAC document's
+ * `table:primary_geometry` names, which is the only authority there is -- is
+ * read as WKB rather than refused. It is a guess, and `schema().geometry`
+ * says so: `encoding: 'wkb'`, against `'native'` for a real geo type.
+ */
+export const WKB_COLUMN_NAMES = Object.freeze(['geometry', 'geom', 'wkb_geometry', 'the_geom', 'geography', 'shape']);
 
 /** A column's Iceberg type as text; a struct/list/map is an object, so its kind stands in. */
 function typeLabel(type) {
@@ -413,13 +429,22 @@ export class IcebergTable {
       required: Boolean(field.required),
       crs: crsOfGeoType(typeLabel(field.type)),
     }));
-    const geometries = fields.filter((f) => f.crs !== null);
-    const geometry = geometries.find((f) => f.name === options.geometryColumn) ?? geometries[0] ?? null;
+    const geometries = fields.filter((f) => f.crs !== null).map((f) => ({ ...f, encoding: 'native' }));
+    // Only when the table declares no geo type at all: a v3 table that has
+    // one is never second-guessed, and a stray `binary` column named `shape`
+    // beside a real geometry column stays an ordinary column.
+    const wkb = geometries.length
+      ? []
+      : fields
+          .filter((f) => /^(binary|fixed)/i.test(f.type) && (f.name === options.geometryColumn || WKB_COLUMN_NAMES.includes(f.name.toLowerCase())))
+          .map((f) => ({ ...f, crs: 'OGC:CRS84', encoding: 'wkb' }));
+    const candidates = [...geometries, ...wkb];
+    const geometry = candidates.find((f) => f.name === options.geometryColumn) ?? candidates[0] ?? null;
     return {
       schemaId: raw['schema-id'] ?? null,
       fields,
       geometry,
-      geometryColumns: geometries.map((f) => f.name),
+      geometryColumns: candidates.map((f) => f.name),
     };
   }
 
@@ -589,10 +614,14 @@ export class IcebergTable {
     const snapshotId = this.resolveSnapshotId(options.snapshotId);
     const { fields: schemaFields, geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
     if (!geometry) {
-      throw new CngError(`This Iceberg table has no geometry or geography column${options.geometryColumn ? ` named "${options.geometryColumn}"` : ''}, so there is nothing to draw.`, 'ICEBERG_NO_GEOMETRY', {
-        retryable: false,
-        context: { url: this.url, columns: schemaFields.map((f) => f.name) },
-      });
+      throw new CngError(
+        `This Iceberg table has no geometry or geography column${options.geometryColumn ? ` named "${options.geometryColumn}"` : ''}, and no binary column named like one, so there is nothing to draw. Its columns: ${schemaFields.map((f) => f.name).join(', ')}`,
+        'ICEBERG_NO_GEOMETRY',
+        {
+          retryable: false,
+          context: { url: this.url, columns: schemaFields.map((f) => f.name) },
+        },
+      );
     }
     const transform = await this._transformFor(geometry.crs);
     stop();
@@ -624,6 +653,8 @@ export class IcebergTable {
     let filesRead = 0;
     let droppedFeatures = 0;
     let outsideBbox = 0;
+    /** Rows whose bytes would not decode as WKB; a few are bad data, many mean the column is not geometry. */
+    let wkbFailures = 0;
 
     for (const file of selected) {
       if (features.length >= limit) break;
@@ -655,13 +686,33 @@ export class IcebergTable {
           stop();
           for (const row of batch) {
             rowsScanned += 1;
-            const raw = row[geometry.name];
+            let raw = row[geometry.name];
             if (!raw) continue;
             if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
-              throw new CngError('This Iceberg table\'s geometry column came back as raw bytes rather than GeoJSON, which this reader cannot draw.', 'ICEBERG_READ_FAILED', {
-                retryable: false,
-                context: { url: this.url, column: geometry.name },
-              });
+              // A pre-v3 table's geometry: bytes, by convention, which only
+              // `schema()` can have decided are WKB (see WKB_COLUMN_NAMES).
+              // Bytes in a column nothing said was geometry are a read this
+              // cannot draw, and saying so beats drawing nothing.
+              if (geometry.encoding !== 'wkb') {
+                throw new CngError(`This Iceberg table's "${geometry.name}" column came back as raw bytes rather than geometry, which this reader cannot draw.`, 'ICEBERG_READ_FAILED', {
+                  retryable: false,
+                  context: { url: this.url, column: geometry.name },
+                });
+              }
+              try {
+                raw = decodeWkbGeometry(raw instanceof Uint8Array ? raw : new Uint8Array(raw));
+              } catch (cause) {
+                wkbFailures += 1;
+                if (wkbFailures > 10) {
+                  throw new CngError(`This Iceberg table's "${geometry.name}" column is binary, but it does not hold WKB geometry: ${cause?.message ?? cause}`, 'ICEBERG_NO_GEOMETRY', {
+                    retryable: false,
+                    cause,
+                    context: { url: this.url, column: geometry.name },
+                  });
+                }
+                droppedFeatures += 1;
+                continue;
+              }
             }
             if (bboxInCrs) {
               const box = geometryBbox(raw);
@@ -722,6 +773,8 @@ export class IcebergTable {
       },
       snapshotId,
       geometryColumn: geometry.name,
+      /** 'native' for a v3 geo type, 'wkb' for a pre-v3 binary column read by convention. */
+      geometryEncoding: geometry.encoding,
       crs: geometry.crs,
       reprojectedFrom: transform ? transform.code : null,
       missingFields,

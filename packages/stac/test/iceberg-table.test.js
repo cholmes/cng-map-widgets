@@ -1329,3 +1329,100 @@ test('live: the snapshots_basic fixture reads end to end, with real icebird', { 
     clearIcebirdModules();
   }
 });
+
+// --- a table written before Iceberg had a geometry type --------------------
+// Format-version 1 and 2 have no `geometry` type at all, so a geometry
+// column is a `binary` column holding WKB by a convention the table cannot
+// state. Guessing is the only option, and it has to be a narrow guess.
+
+/** Little-endian WKB for POINT(x y). */
+function wkbPoint(x, y) {
+  const buffer = new ArrayBuffer(21);
+  const view = new DataView(buffer);
+  view.setUint8(0, 1); // little endian
+  view.setUint32(1, 1, true); // point
+  view.setFloat64(5, x, true);
+  view.setFloat64(13, y, true);
+  return new Uint8Array(buffer);
+}
+
+const V2_SCHEMA = [
+  {
+    'schema-id': 0,
+    fields: [
+      { id: 1, name: 'id', type: 'string' },
+      { id: 2, name: 'geom', type: 'binary' },
+      { id: 3, name: 'notes', type: 'binary' },
+    ],
+  },
+];
+
+function v2Metadata() {
+  return {
+    'format-version': 2,
+    location: 'https://h/warehouse/t',
+    'current-schema-id': 0,
+    'current-snapshot-id': 40,
+    schemas: V2_SCHEMA,
+    snapshots: [{ 'snapshot-id': 40, 'timestamp-ms': 1000, 'sequence-number': 1, summary: { operation: 'append', 'total-records': '3', 'total-data-files': '1' } }],
+    'partition-specs': [{ 'spec-id': 0, fields: [] }],
+  };
+}
+
+test('a pre-v3 table\'s binary column named like a geometry is read as WKB', async () => {
+  const rows = [{ id: 'a', geom: wkbPoint(7, 47) }, { id: 'b', geom: wkbPoint(8, 46) }];
+  setIcebirdModules(fakeIcebird({ metadata: v2Metadata(), dataEntries: [dataEntry('https://h/warehouse/t/data/1.parquet', 2, null)], rowsFor: () => [rows] }));
+  const table = await openIcebergTable('https://h/warehouse/t/metadata/v2.metadata.json');
+
+  const schema = table.schema();
+  assert.equal(schema.geometry.name, 'geom');
+  assert.equal(schema.geometry.encoding, 'wkb', 'and it says the encoding is a guess, not a declaration');
+  assert.equal(schema.geometry.crs, 'OGC:CRS84');
+  assert.deepEqual(schema.geometryColumns, ['geom'], '`notes` is binary too, and is not a geometry column');
+
+  const fc = await table.features({ limit: 10 });
+  assert.equal(fc.geometryEncoding, 'wkb');
+  assert.deepEqual(fc.features.map((f) => f.geometry), [
+    { type: 'Point', coordinates: [7, 47] },
+    { type: 'Point', coordinates: [8, 46] },
+  ]);
+  clearIcebirdModules();
+});
+
+test('a v3 geo type is never second-guessed by the WKB convention', async () => {
+  // `shape` is in WKB_COLUMN_NAMES, but this table declares a real geometry
+  // column, so `shape` stays an ordinary column.
+  const metadata = metadataDoc({
+    'current-schema-id': 9,
+    schemas: [{ 'schema-id': 9, fields: [{ id: 1, name: 'shape', type: 'binary' }, { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' }] }],
+  });
+  setIcebirdModules(fakeIcebird({ metadata, dataEntries: [], rowsFor: () => [] }));
+  const table = await openIcebergTable('https://h/warehouse/t/metadata/v4.metadata.json');
+  assert.equal(table.schema().geometry.name, 'geometry');
+  assert.equal(table.schema().geometry.encoding, 'native');
+  assert.deepEqual(table.schema().geometryColumns, ['geometry']);
+  clearIcebirdModules();
+});
+
+test('a binary column that does not hold WKB is reported, not drawn as nothing', async () => {
+  const junk = () => new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]);
+  const rows = Array.from({ length: 20 }, (_, i) => ({ id: String(i), geom: junk() }));
+  setIcebirdModules(fakeIcebird({ metadata: v2Metadata(), dataEntries: [dataEntry('https://h/warehouse/t/data/1.parquet', 20, null)], rowsFor: () => [rows] }));
+  const table = await openIcebergTable('https://h/warehouse/t/metadata/v2.metadata.json');
+  await assert.rejects(() => table.features({ limit: 20 }), (err) => err.code === 'ICEBERG_NO_GEOMETRY' && /does not hold WKB/.test(err.message));
+  clearIcebirdModules();
+});
+
+test('a table with no geometry column at all names its columns in the refusal', async () => {
+  const metadata = metadataDoc({
+    'current-schema-id': 7,
+    schemas: [{ 'schema-id': 7, fields: [{ id: 1, name: 'id', type: 'string' }, { id: 2, name: 'count', type: 'long' }] }],
+  });
+  setIcebirdModules(fakeIcebird({ metadata, dataEntries: [], rowsFor: () => [] }));
+  const table = await openIcebergTable('https://h/warehouse/t/metadata/v4.metadata.json');
+  await assert.rejects(
+    () => table.features({}),
+    (err) => err.code === 'ICEBERG_NO_GEOMETRY' && /id, count/.test(err.message) && err.retryable === false,
+  );
+  clearIcebirdModules();
+});
