@@ -92,7 +92,7 @@ import { download, registerLazyFormat, effectiveCeiling } from '@cngeo/extract-c
 import { fileSystemSink } from '/packages/extract-core/src/sinks.js';
 import { boundedExact } from '/packages/extract-core/src/bounded.js';
 import { defaultCeiling } from '/packages/extract-core/src/ceiling.js';
-import { shapefileFormatDescriptor, probeShapefilePath, SPOOL_DIR, MEMORY_CAPABILITIES, SPOOL_CAPABILITIES } from '/packages/format-shapefile/src/index.js';
+import { shapefileFormatDescriptor, probeShapefilePath, sweepOpfsSpools, SPOOL_DIR, SPOOL_SWEEP_MIN_AGE_MS, MEMORY_CAPABILITIES, SPOOL_CAPABILITIES } from '/packages/format-shapefile/src/index.js';
 
 registerLazyFormat(shapefileFormatDescriptor);
 
@@ -290,6 +290,64 @@ window.__capRefusal = async () => {
   }
 };
 
+// The sweep's two interlocks, against real OPFS rather than the unit
+// tests' fake -- which is the point: the claim that a live spool cannot be
+// removed is a claim about a browser's storage layer, and only a browser
+// can confirm it.
+window.__sweep = async () => {
+  await clearOpfs();
+  const dir = await (await opfsRoot()).getDirectoryHandle(SPOOL_DIR, { create: true });
+  // No template literals in here: this whole harness is itself a template
+  // literal in the .mjs file, so an interpolation would be evaluated in
+  // Node rather than in the page.
+  const nameFor = (ageMs, body) => (Date.now() - ageMs).toString(36) + '-abc123-' + body;
+
+  // 1. A real write lock: a file with an open writable cannot be removed.
+  const lockedName = nameFor(SPOOL_SWEEP_MIN_AGE_MS + 3600_000, 'body.shp');
+  const lockedHandle = await dir.getFileHandle(lockedName, { create: true });
+  const heldWritable = await lockedHandle.createWritable();
+  await heldWritable.write(new Uint8Array([1, 2, 3]));
+  let removeThrew = null;
+  try {
+    await dir.removeEntry(lockedName);
+  } catch (err) {
+    removeThrew = err?.name ?? String(err);
+  }
+
+  // 2. Age: an old spool goes, a fresh one stays, a foreign name is left.
+  const staleName = nameFor(SPOOL_SWEEP_MIN_AGE_MS + 60_000, 'body.dbf');
+  const freshName = nameFor(60_000, 'body.shx');
+  const foreignName = nameFor(SPOOL_SWEEP_MIN_AGE_MS + 60_000, 'notours.bin');
+  for (const name of [staleName, freshName, foreignName]) {
+    const h = await dir.getFileHandle(name, { create: true });
+    const w = await h.createWritable();
+    await w.write(new Uint8Array([7]));
+    await w.close();
+  }
+
+  // 3. Chromium's own .crswap swap file. createWritable() writes into a
+  // sibling named <file>.crswap and renames it over the target at
+  // close() -- so an interrupted page leaves one behind holding every
+  // byte it had written, and it is the larger of the two leaks. The live
+  // writable above has already created one (asserted through
+  // beforeSweep); an ABANDONED one has no lock on it, which a page reload
+  // produces and one evaluate() cannot, so the orphaned state is written
+  // here directly.
+  const beforeSweep = await spoolDirEntries();
+  const orphanName = nameFor(SPOOL_SWEEP_MIN_AGE_MS + 60_000, 'body.shp.crswap');
+  {
+    const h = await dir.getFileHandle(orphanName, { create: true });
+    const w = await h.createWritable();
+    await w.write(new Uint8Array(1024));
+    await w.close();
+  }
+
+  const swept = await sweepOpfsSpools({ force: true });
+  const after = await spoolDirEntries();
+  await heldWritable.abort().catch(() => {});
+  return { removeThrew, swept, beforeSweep, after, lockedName, staleName, freshName, foreignName, orphanName };
+};
+
 document.getElementById('ready').textContent = 'ready';
 </script>
 `;
@@ -375,6 +433,23 @@ async function main() {
     const cap = await page.evaluate(() => window.__capRefusal());
     console.log('\n--- 2 GiB cap ---\n' + JSON.stringify(cap, null, 2));
     check(cap.refused && cap.code === 'CEILING_EXCEEDED', `an outputBytes breach still rejects with CEILING_EXCEEDED (${JSON.stringify(cap)})`);
+
+    const sweep = await page.evaluate(() => window.__sweep());
+    console.log('\n--- sweep ---\n' + JSON.stringify(sweep, null, 2));
+    check(
+      sweep.removeThrew === 'NoModificationAllowedError',
+      `real OPFS refuses to remove a file with an open writable, which is interlock 2 (got ${JSON.stringify(sweep.removeThrew)})`,
+    );
+    check(
+      sweep.beforeSweep.some((n) => n.endsWith('.crswap')),
+      `Chromium's createWritable() really does leave a .crswap sibling, which is what the sweep has to collect (dir was ${JSON.stringify(sweep.beforeSweep)})`,
+    );
+    check(sweep.swept.removed === 2, `the sweep removed the stale spool AND the orphaned .crswap (got ${JSON.stringify(sweep.swept)})`);
+    check(!sweep.after.includes(sweep.orphanName), 'an abandoned .crswap was collected, not skipped as a foreign name');
+    check(sweep.after.includes(sweep.lockedName), 'a spool a download still holds open survived the sweep');
+    check(sweep.after.includes(sweep.freshName), 'a spool younger than the age floor survived the sweep');
+    check(sweep.after.includes(sweep.foreignName), 'a name this module did not write was left alone');
+    check(!sweep.after.includes(sweep.staleName), 'the stale spool was collected');
 
     check(consoleErrors.length === 0, `no console errors (${consoleErrors.join(' | ')})`);
   } finally {

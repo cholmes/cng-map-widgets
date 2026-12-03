@@ -128,6 +128,13 @@ interlocks are why this needs nothing like `@cngeo/format-gpkg`'s claim
 file: a spool's name carries the `Date.now()` that created it, and no
 download runs for a day.
 
+Chromium's `.crswap` siblings are collected with them. `createWritable()`
+there writes into `<file>.crswap` and renames it over the target at
+`close()`, so an interrupted page leaves both an empty spool file *and* a
+`.crswap` holding every byte it had written — the larger of the two
+leaks, and one only a real browser reveals (the unit tests' fake OPFS has
+no such file; `test/browser/opfs-spool.verify.mjs` is what found it).
+
 ## Why a `.shp.zip`, not four separate files
 
 A Shapefile is really five sibling files (`.shp`/`.shx`/`.dbf`/`.prj`/

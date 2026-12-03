@@ -413,10 +413,20 @@ const SPOOL_BODY_NAMES = new Set(['body.shp', 'body.shx', 'body.dbf', 'probe']);
  *  The body name has to be one of ours, not merely "something after two
  *  dashes": `something-else-entirely.txt` parses as a base-36 timestamp
  *  perfectly well, and a sweep should not be guessing about a file it did
- *  not create. */
+ *  not create.
+ *
+ *  `.crswap` is Chromium's own doing and has to be collected too.
+ *  `createWritable()` there writes into a sibling swap file named
+ *  `<file>.crswap` and renames it over the target at `close()`, so an
+ *  interrupted download leaves BOTH the empty spool file and a `.crswap`
+ *  holding every byte it had written -- which is the larger of the two
+ *  leaks. Found by running the sweep against real OPFS rather than the
+ *  unit tests' fake, which has no such file. */
 function createdAtOf(name) {
   const match = /^([0-9a-z]+)-([0-9a-z]+)-(.+)$/.exec(name);
-  if (!match || !SPOOL_BODY_NAMES.has(match[3])) return null;
+  if (!match) return null;
+  const body = match[3].endsWith('.crswap') ? match[3].slice(0, -'.crswap'.length) : match[3];
+  if (!SPOOL_BODY_NAMES.has(body)) return null;
   const created = parseInt(match[1], 36);
   // A plausible millisecond timestamp: after 2001 and not absurdly future.
   if (!Number.isFinite(created) || created < 1e12 || created > 1e14) return null;

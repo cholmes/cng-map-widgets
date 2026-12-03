@@ -144,6 +144,26 @@ test('the sweep collects a spool old enough to be nobody\'s', async () => {
   }
 });
 
+test("the sweep collects Chromium's orphaned .crswap sibling too", async () => {
+  // `createWritable()` in Chromium writes into `<file>.crswap` and renames
+  // it over the target at `close()`. An interrupted page therefore leaves
+  // BOTH the spool file and a `.crswap` holding every byte it had written
+  // -- the larger of the two leaks, and one the first version of this
+  // sweep skipped as a foreign name. Found by running the sweep against
+  // real OPFS (test/browser/opfs-spool.verify.mjs), which this fake has no
+  // way to produce on its own.
+  const fake = installFakeOpfs();
+  try {
+    const spool = await plant(fake.root, 'body.shp', SPOOL_SWEEP_MIN_AGE_MS + 60_000);
+    const swap = await plant(fake.root, 'body.shp.crswap', SPOOL_SWEEP_MIN_AGE_MS + 60_000);
+    const swept = await sweepOpfsSpools({ force: true });
+    assert.deepEqual(swept, { removed: 2, kept: 0, skipped: 0 }, `${spool} and ${swap} should both go`);
+    assert.deepEqual(await spoolNames(fake.root), []);
+  } finally {
+    uninstallFakeOpfs(fake);
+  }
+});
+
 test('the sweep never touches a spool a download still holds open', async () => {
   const fake = installFakeOpfs();
   try {
