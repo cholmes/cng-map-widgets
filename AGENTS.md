@@ -149,7 +149,19 @@ setMinisearchModules({ MiniSearch });                      // catalog search (re
 //   setPmtilesModules(pmtiles)                pmtiles 4.5.0
 //   setLayerControlModules({ LayerControl })  maplibre-gl-layer-control 0.18.3; its stylesheet is then yours to load
 //   setTimelineModules(await import('@cngeo/timeline'))
+
+// @cngeo/format-gpkg has TWO, one per writer:
+import initSqlJs from 'sql.js';                            // 1.13.0
+import { setSqlJsModule, setSqliteWasmModules } from '@cngeo/format-gpkg';
+setSqlJsModule(await initSqlJs());                         // the in-memory fallback
+setSqliteWasmModules({ sqliteUrl: '/vendor/sqlite-wasm/index.mjs' });  // the OPFS path
 ```
+
+`setSqliteWasmModules` is the odd one out: it takes a **URL**, not a
+module. The OPFS path runs SQLite inside the worker that owns the sync
+access handles, and a module object cannot cross `postMessage` — so what
+a host can replace is the URL the worker `import()`s, or (`spawnWorker`)
+the worker itself. Call it before the first `probeGpkgPath()`/`load()`.
 
 `@cngeo/stac` reads parquet through `@cngeo/extract-core`, so the
 `setDownloadModules` call above covers it.
@@ -581,8 +593,15 @@ overrides: options.ceiling })`:
     that is what both this cap and the buffering clamp below use (an
     explicit `ceiling.blobBytes` override still wins).
   - **buffering** (`memoryFactor` absent on a `streaming: false` format
-    defaults to `3`; `gpkg` declares `2.9`. `geoparquet` used to be here at
-    `2` and has streamed since issue #4):
+    defaults to `3`; `gpkg` declares `3.0` — but **only on its fallback
+    path**: where OPFS is available (every current Chromium and Firefox)
+    `@cngeo/format-gpkg` runs SQLite on the `opfs-sahpool` VFS in a worker
+    and is `streaming: true` / `memoryFactor: 0`, i.e. in the bullet above
+    this one. Which it is depends on a capability probe, so **call
+    `probeGpkgPath()` from `@cngeo/format-gpkg` once at startup if you show
+    a size estimate before the first download** — until it has run, the
+    lazy descriptor deliberately reports the conservative fallback numbers.
+    `geoparquet` used to be here at `2` and has streamed since issue #4):
     `outputBytes = memoryBudget / memoryFactor` — `memoryBudget` defaults to
     **1 GiB** — because the cost is spent inside the writer (row arrays, a
     wasm heap, an export copy), not in where the bytes land, this derivation
@@ -591,8 +610,8 @@ overrides: options.ceiling })`:
     additionally clamps the result to `blobBytes`
     (`Math.min(derived, blobBytes)`): `blobSink` genuinely refuses above 256
     MiB at write time regardless of what a format's memory factor would
-    otherwise allow, so `gpkg` (~353 MiB derived) would otherwise pass this
-    gate only to die at the sink's own
+    otherwise allow, so `gpkg` on its fallback path (~341 MiB derived)
+    would otherwise pass this gate only to die at the sink's own
     limit later, with no `suggestedFormats` on that late failure. A `memory`
     sink is exempt from BOTH the budget (when `memoryFactor === 0`) AND the
     `blobBytes` clamp (always) — it is not a loophole for a buffering
@@ -607,6 +626,20 @@ overrides: options.ceiling })`:
   readable around there — a fact about the file format, true on a server
   writing straight to disk, and the honest thing to refuse a large
   Shapefile for. `maxOutputBytesOf(format)` reads it.
+
+**A streaming format's "unbounded" is this package's honesty, not the
+world's.** `gpkg` on the OPFS path writes its database into OPFS before
+copying it to the sink, so the browser's storage quota bounds it where no
+`Ceiling` can see: running out raises `FORMAT_QUOTA_EXCEEDED` (the file is
+deleted), and a UI should offer `geojson` or `parquet-raw` rather than
+report an internal error. Two more codes of its own on that path:
+`FORMAT_WORKER_TIMEOUT` (retryable — its worker stopped answering;
+`context.step` names the stage) and `FORMAT_CAPABILITY` when the chunked
+read cannot recognize sqlite-wasm's pool layout *and* the database is too
+big for the one-piece fallback. Measured (2026-12-02, medians of 3):
+a 1.2 GB GeoPackage writes in Chromium at ~228 MB/s holding ~337 MB, and
+peak memory grows by 0.30 bytes per output byte against sql.js's 2.99.
+`suggestedFormats` never names the raw path (see pitfall 11).
 
 **`shapefile` streams, but only where it has somewhere to spool to.** It
 writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
@@ -1542,7 +1575,8 @@ try {
 **The `code` is the API. Messages are for humans and may be reworded; codes may
 not.** `retryable` is `true` by default for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
-`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`. A failed lazy
+`FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`,
+`FORMAT_WORKER_TIMEOUT`. A failed lazy
 load of pmtiles, the layer panel or hyparquet is `NETWORK` (retryable, and
 not remembered: the next call tries again); the deck.gl bundle is
 `DECK_LOAD_FAILED`. One `DATASET_UNRESOLVED` sub-case opts out:
@@ -1592,6 +1626,14 @@ node examples/timeline-firms/verify.mjs 8000     # recipe 9
 # dialog. Drives the real `download()` into a real OPFS writable, which has
 # the same swap-file commit semantics a picker handle does.
 node packages/extract-core/test/browser/filesystem-sink.verify.mjs
+
+# Same shape, same reason: `opfs-sahpool` needs a dedicated worker and a
+# `FileSystemSyncAccessHandle`, which no Node runtime has. Drives the real
+# `download()` for format: 'gpkg' through the real OPFS VFS and the real
+# sqlite-wasm from the CDN, validates the bytes with ogrinfo + DuckDB, and
+# checks that an abort leaves no OPFS directory behind. `--measure` adds
+# the peak-memory table for both writers, `--large` a 1.2 GB download.
+node packages/format-gpkg/test/browser/opfs-writer.verify.mjs
 
 # Same shape, same reason: `@cngeo/format-shapefile` spools its component
 # files to OPFS, which no Node runtime has. Drives the real `download()`

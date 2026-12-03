@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { runTool } from './helpers/run-tool.js';
 import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,7 +97,7 @@ test(
     const path = join(dir, 'li-fields.gpkg');
     writeFileSync(path, buf);
 
-    const ogrOut = execFileSync('ogrinfo', ['-al', '-so', path]).toString();
+    const ogrOut = runTool('ogrinfo', ['-al', '-so', path]);
     assert.match(ogrOut, /using driver `GPKG' successful/);
     assert.match(ogrOut, /Feature Count: 100/);
     assert.match(ogrOut, /Geometry: (Polygon|Multi Polygon)/);
@@ -105,20 +106,20 @@ test(
 
     // Attributes: every row's confidence satisfies the filter, as a real
     // value (not dropped/mis-typed) -- read back via duckdb's ST_Read.
-    const confCsv = execFileSync('duckdb', [
+    const confCsv = runTool('duckdb', [
       '-csv', '-c',
       `INSTALL spatial; LOAD spatial; SELECT min(confidence), count(*) FILTER (WHERE confidence < 0.5) FROM ST_Read('${path}', layer='fields');`,
-    ]).toString().trim().split('\n')[1];
+    ]).trim().split('\n')[1];
     const [minConf, belowThreshold] = confCsv.split(',');
     assert.ok(Number(minConf) >= 0.5, `expected every row's confidence >= 0.5, min was ${minConf}`);
     assert.equal(belowThreshold, '0');
 
     // Geometry: every row has real, non-degenerate polygon area, and the
     // layer's geometry type matches what ogrinfo reported.
-    const geomCsv = execFileSync('duckdb', [
+    const geomCsv = runTool('duckdb', [
       '-csv', '-c',
       `INSTALL spatial; LOAD spatial; SELECT count(*) FILTER (WHERE ST_Area(geom) > 0), count(DISTINCT ST_GeometryType(geom)) FROM ST_Read('${path}', layer='fields');`,
-    ]).toString().trim().split('\n')[1];
+    ]).trim().split('\n')[1];
     const [positiveArea, distinctTypes] = geomCsv.split(',');
     assert.equal(positiveArea, '100', 'every one of the 100 rows should have positive polygon area');
     assert.ok(Number(distinctTypes) <= 2, 'at most POLYGON and MULTIPOLYGON, no decode corruption producing something else');

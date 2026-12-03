@@ -61,7 +61,7 @@ function baseCeiling() {
  * default is 0 for a streaming format (it writes bytes as they arrive,
  * holding nothing beyond one batch) and 3 for a buffering one (the
  * generic "accumulates the whole output, plus working copies" case --
- * `format-gpkg`'s measured 2.9 is why this is a per-format override, not
+ * `format-gpkg`'s measured 3.0 is why this is a per-format override, not
  * a constant).
  *
  * @param {{ streaming?: boolean, capabilities?: { memoryFactor?: number } }} format
@@ -155,7 +155,7 @@ export function effectiveCeiling({ format, sink, overrides = {} } = {}) {
       // But `blobSink` genuinely refuses to write above `blobBytes`
       // (`SINK_QUOTA_EXCEEDED` in sinks.js) regardless of what the
       // format's own memory factor would otherwise allow -- without this,
-      // gpkg (factor 2.9) passes the gate up to ~353 MiB while the sink
+      // gpkg (factor 3.0) passes the gate up to ~341 MiB while the sink
       // itself dies at 256 MiB (geoparquet was the other example, at factor
       // 2 and 512 MiB, until it began streaming in GitHub issue #4),
       // so a user waits through the whole read-and-encode only to hit a
