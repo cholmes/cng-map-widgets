@@ -113,8 +113,11 @@ try {
       `features span ${box?.map((n) => n.toFixed(1)).join(', ')}`);
     check('the geometry column and its CRS are read from the table, not guessed', session?.geometry?.name === 'geometry' && session?.crs === 'OGC:CRS84',
       `${session?.geometry?.name} (${session?.geometry?.type}), crs ${session?.crs}`);
-    check('the first draw costs a handful of range requests against the table itself', cost.length <= 12 && bytes < 4_000_000,
-      `${cost.length} requests to data.source.coop, ${kb(bytes)}, ${ms(Date.now() - t1)} (metadata.json, the manifests, then one data file)`);
+    // A budget, not a contract: metadata.json, the manifest list and its
+    // manifests, each selected file's footer (the panel follows the view, so
+    // the read is narrowed by one), and the row groups the box can touch.
+    check('the first draw costs a handful of range requests against the table itself', cost.length <= 16 && bytes < 4_000_000,
+      `${cost.length} requests to data.source.coop, ${kb(bytes)}, ${ms(Date.now() - t1)} (metadata.json, the manifests, a file footer, then its row groups)`);
 
     // --- 2. The snapshot picker, and time travel --------------------------
     const picker = await page.evaluate(() => window.DEMO.snapshotPicker());

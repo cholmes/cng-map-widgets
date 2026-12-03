@@ -149,6 +149,60 @@ export function decodeGeoBound(bounds, fieldId) {
   return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
 }
 
+
+/**
+ * The row ranges of a data file whose geometry could be inside `bbox`, from
+ * the file footer's native Parquet GeospatialStatistics -- a per-row-group
+ * bounding box that DuckDB and every other GeoParquet 2.0 writer publishes
+ * for a `GEOMETRY` column. Adjacent surviving groups are merged, so a
+ * clustered file becomes one or two ranges.
+ *
+ * Returns null when there is nothing to prune by (no statistics, or no
+ * column that carries them), which means "read the whole file" -- the same
+ * conservative answer every other pruning step here gives when it cannot
+ * rule something out.
+ *
+ * @param {any} metadata A parquet `FileMetaData`.
+ * @param {string} column The geometry column's name, as the TABLE names it.
+ * @param {[number, number, number, number]} bbox In the table's own CRS.
+ * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number }|null}
+ */
+export function rowRangesForBbox(metadata, column, bbox) {
+  const groups = metadata?.row_groups;
+  if (!Array.isArray(groups) || !groups.length) return null;
+  // The parquet column that carries geometry statistics. Prefer one whose
+  // name is the table's -- a rename since the file was written would make
+  // the names differ -- and otherwise take the one that has them, since a
+  // file with two geometry columns and a rename is beyond what a bounding
+  // box should guess at.
+  const pathOf = (col) => (col?.meta_data?.path_in_schema ?? []).join('.');
+  const statsOf = (col) => col?.meta_data?.geospatial_statistics?.bbox;
+  const withStats = (groups[0].columns ?? []).filter((col) => statsOf(col));
+  const chosen = withStats.find((col) => pathOf(col) === column) ?? (withStats.length === 1 ? withStats[0] : null);
+  if (!chosen) return null;
+  const path = pathOf(chosen);
+
+  /** @type {Array<[number, number]>} */
+  const ranges = [];
+  let rowStart = 0;
+  let kept = 0;
+  for (const group of groups) {
+    const rows = Number(group.num_rows) || 0;
+    const rowEnd = rowStart + rows;
+    const box = statsOf((group.columns ?? []).find((col) => pathOf(col) === path));
+    const usable = box && [box.xmin, box.ymin, box.xmax, box.ymax].every((v) => typeof v === 'number' && Number.isFinite(v));
+    // A group with no usable statistics cannot be ruled out, so it is kept.
+    if (!usable || boxesIntersect([box.xmin, box.ymin, box.xmax, box.ymax], bbox)) {
+      kept += 1;
+      const last = ranges[ranges.length - 1];
+      if (last && last[1] === rowStart) last[1] = rowEnd;
+      else ranges.push([rowStart, rowEnd]);
+    }
+    rowStart = rowEnd;
+  }
+  return { ranges, groups: kept, groupsTotal: groups.length };
+}
+
 /**
  * Only scalars become feature properties: a struct or a list would bloat the
  * GeoJSON source and MapLibre cannot match on one anyway. A BigInt is kept as
@@ -649,6 +703,8 @@ export class IcebergTable {
 
     const rawSchema = this.rawSchema(snapshotId);
     const features = [];
+    let rowGroupsRead = 0;
+    let rowGroupsTotal = 0;
     let rowsScanned = 0;
     let filesRead = 0;
     let droppedFeatures = 0;
@@ -661,80 +717,106 @@ export class IcebergTable {
       stop();
       filesRead += 1;
       const batchStart = features.length;
+
+      // Narrow the read INSIDE the file, when there is a bbox to narrow by
+      // and position-based reads are sound. A file's footer carries a
+      // bounding box per row group, and a row group is a contiguous run of
+      // rows -- so the boxes turn into row ranges. Measured on the
+      // 58-million-row FIRMS testbed table, a Bay Area box: 17.8 MB read
+      // without this, 1.2 MB with it.
+      //
+      // Not when the snapshot has delete files: `readDataFile`'s row
+      // positions are then pre-delete coordinates that do not line up with
+      // the rows it emits, which is why icebird itself drops position
+      // pushdown there.
+      /** @type {Array<[number, number]>} */
+      let ranges = [[0, bboxInCrs ? file.rows : Math.min(file.rows, limit - features.length)]];
+      if (bboxInCrs && !hasDeletes) {
+        try {
+          const source = await this._resolver.reader(file.entry.data_file.file_path, asNumber(file.entry.data_file.file_size_in_bytes) || undefined);
+          const footer = await this._icebird.readParquetMetadata(source);
+          const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs);
+          if (narrowed) {
+            rowGroupsRead += narrowed.groups;
+            rowGroupsTotal += narrowed.groupsTotal;
+            if (!narrowed.ranges.length) continue; // every row group misses the view
+            ranges = narrowed.ranges;
+          }
+        } catch {
+          /* a footer this cannot read is a file read whole, not a failure */
+        }
+        stop();
+      }
+
       try {
-        // With no bbox, the rows wanted are the file's FIRST rows, and saying
-        // so lets hyparquet plan only the row groups that hold them: on the
-        // 58-million-row testbed tables that is the difference between a few
-        // hundred KB and the whole column. With a bbox, matching rows can be
-        // anywhere in the file, so the range stays open and the loop below
-        // breaks out early instead -- which stops the generator, and with it
-        // any further range read.
-        const remaining = limit - features.length;
-        for await (const batch of this._icebird.readDataFile({
-          dataEntry: file.entry,
-          fileRowStart: 0,
-          fileRowEnd: bboxInCrs ? file.rows : Math.min(file.rows, remaining),
-          schema: rawSchema,
-          metadata: this.metadata,
-          resolver: this._resolver,
-          rowLineage: this.formatVersion >= 3,
-          positionDeletesMap: deleteMaps.positionDeletesMap,
-          equalityDeleteGroups: deleteMaps.equalityDeleteGroups,
-          wantedColumns: [geometry.name, ...attributes],
-          signal,
-        })) {
-          stop();
-          for (const row of batch) {
-            rowsScanned += 1;
-            let raw = row[geometry.name];
-            if (!raw) continue;
-            if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
-              // A pre-v3 table's geometry: bytes, by convention, which only
-              // `schema()` can have decided are WKB (see WKB_COLUMN_NAMES).
-              // Bytes in a column nothing said was geometry are a read this
-              // cannot draw, and saying so beats drawing nothing.
-              if (geometry.encoding !== 'wkb') {
-                throw new CngError(`This Iceberg table's "${geometry.name}" column came back as raw bytes rather than geometry, which this reader cannot draw.`, 'ICEBERG_READ_FAILED', {
-                  retryable: false,
-                  context: { url: this.url, column: geometry.name },
-                });
-              }
-              try {
-                raw = decodeWkbGeometry(raw instanceof Uint8Array ? raw : new Uint8Array(raw));
-              } catch (cause) {
-                wkbFailures += 1;
-                if (wkbFailures > 10) {
-                  throw new CngError(`This Iceberg table's "${geometry.name}" column is binary, but it does not hold WKB geometry: ${cause?.message ?? cause}`, 'ICEBERG_NO_GEOMETRY', {
+        for (const [from, to] of ranges) {
+          if (features.length >= limit) break;
+          for await (const batch of this._icebird.readDataFile({
+            dataEntry: file.entry,
+            fileRowStart: from,
+            fileRowEnd: to,
+            schema: rawSchema,
+            metadata: this.metadata,
+            resolver: this._resolver,
+            rowLineage: this.formatVersion >= 3,
+            positionDeletesMap: deleteMaps.positionDeletesMap,
+            equalityDeleteGroups: deleteMaps.equalityDeleteGroups,
+            wantedColumns: [geometry.name, ...attributes],
+            signal,
+          })) {
+            stop();
+            for (const row of batch) {
+              rowsScanned += 1;
+              let raw = row[geometry.name];
+              if (!raw) continue;
+              if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+                // A pre-v3 table's geometry: bytes, by convention, which only
+                // `schema()` can have decided are WKB (see WKB_COLUMN_NAMES).
+                // Bytes in a column nothing said was geometry are a read this
+                // cannot draw, and saying so beats drawing nothing.
+                if (geometry.encoding !== 'wkb') {
+                  throw new CngError(`This Iceberg table's "${geometry.name}" column came back as raw bytes rather than geometry, which this reader cannot draw.`, 'ICEBERG_READ_FAILED', {
                     retryable: false,
-                    cause,
                     context: { url: this.url, column: geometry.name },
                   });
                 }
+                try {
+                  raw = decodeWkbGeometry(raw instanceof Uint8Array ? raw : new Uint8Array(raw));
+                } catch (cause) {
+                  wkbFailures += 1;
+                  if (wkbFailures > 10) {
+                    throw new CngError(`This Iceberg table's "${geometry.name}" column is binary, but it does not hold WKB geometry: ${cause?.message ?? cause}`, 'ICEBERG_NO_GEOMETRY', {
+                      retryable: false,
+                      cause,
+                      context: { url: this.url, column: geometry.name },
+                    });
+                  }
+                  droppedFeatures += 1;
+                  continue;
+                }
+              }
+              if (bboxInCrs) {
+                const box = geometryBbox(raw);
+                if (box && !boxesIntersect(box, bboxInCrs)) {
+                  outsideBbox += 1;
+                  continue;
+                }
+              }
+              const shape = transform ? reprojectGeometry(raw, transform) : raw;
+              if (!shape) {
                 droppedFeatures += 1;
                 continue;
               }
-            }
-            if (bboxInCrs) {
-              const box = geometryBbox(raw);
-              if (box && !boxesIntersect(box, bboxInCrs)) {
-                outsideBbox += 1;
-                continue;
+              const properties = {};
+              for (const name of attributes) {
+                const value = toPropertyValue(row[name]);
+                if (value !== undefined) properties[name] = value;
               }
+              features.push({ type: 'Feature', geometry: shape, properties });
+              if (features.length >= limit) break;
             }
-            const shape = transform ? reprojectGeometry(raw, transform) : raw;
-            if (!shape) {
-              droppedFeatures += 1;
-              continue;
-            }
-            const properties = {};
-            for (const name of attributes) {
-              const value = toPropertyValue(row[name]);
-              if (value !== undefined) properties[name] = value;
-            }
-            features.push({ type: 'Feature', geometry: shape, properties });
             if (features.length >= limit) break;
           }
-          if (features.length >= limit) break;
         }
       } catch (cause) {
         if (cause instanceof CngError) throw cause;
@@ -770,6 +852,9 @@ export class IcebergTable {
         filesPruned: entries.length - selected.length,
         outsideBbox,
         droppedFeatures,
+        // Row groups, when a bbox let the read be narrowed inside a file.
+        rowGroupsRead: rowGroupsTotal ? rowGroupsRead : null,
+        rowGroupsTotal: rowGroupsTotal || null,
       },
       snapshotId,
       geometryColumn: geometry.name,

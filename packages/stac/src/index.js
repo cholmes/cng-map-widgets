@@ -21,7 +21,7 @@ export { ImagerySearch, sortScenes } from './imagery-search.js';
 export { CatalogIndex } from './catalog-index.js';
 export { RENDER_FIELDS, renderFromLayers, layersFromRender } from './render-column.js';
 export { chunksFromStac } from './chunks-from-stac.js';
-export { openIcebergTable, openIcebergTableWith, IcebergTable, splitMetadataUrl, geometryBbox, boxesIntersect, decodeGeoBound, settleIntegers, DEFAULT_FEATURE_LIMIT } from './iceberg-table.js';
+export { openIcebergTable, openIcebergTableWith, IcebergTable, splitMetadataUrl, geometryBbox, boxesIntersect, decodeGeoBound, rowRangesForBbox, settleIntegers, WKB_COLUMN_NAMES, DEFAULT_FEATURE_LIMIT } from './iceberg-table.js';
 export { ICEBERG_MEDIA_TYPE, isIcebergAsset, icebergAssetOf, icebergLayerSource, openIcebergFromCollection } from './iceberg-asset.js';
 export { crsOfGeoType, isLonLat, lonLatTransform, reprojectGeometry, bboxToCrs, LONLAT_CRS, PROJ4_CDN, loadProj4, setProj4Module, clearProj4Module } from './iceberg-crs.js';
 export { classifyIcebergDocument, resolveIcebergInput, walkStacCatalog, metadataFileNamesFor } from './iceberg-input.js';

@@ -480,8 +480,9 @@ table.currentSnapshotId;   // '2423705212070091269' -- a STRING; see below
 table.snapshots;           // newest first: [{ id, timestamp, operation, rows, files, current, schemaId, sequence }, …]
 table.rowCount();          // 20000, from the snapshot summary
 table.schema();            // { schemaId, fields: [{ id, name, type, required, crs }], geometry, geometryColumns }
-table.schema().geometry;   // { id: 5, name: 'geometry', type: 'geometry', required: false, crs: 'OGC:CRS84' }
-table.stats;               // { requests: 1, bytes: 9588 } -- what it has read so far
+table.schema().geometry;   // { id: 5, name: 'geometry', type: 'geometry', required: false,
+                           //   crs: 'OGC:CRS84', encoding: 'native' }
+table.stats;               // { requests: 1, bytes: 3769 } -- what it has read so far
 ```
 
 `url` must be the `metadata.json` itself, in the `metadata/` folder under the
@@ -513,13 +514,27 @@ the current commit beats an error.
 `rawSchema(snapshotId)` follow the snapshot's `schema-id`, so a table whose
 columns were renamed four commits ago still reads correctly at commit one.
 
+**A pre-v3 table can still be drawn, as a guess that says it is one.**
+Iceberg gained a native `geometry` type in format-version 3; before that a
+geometry column is a `binary` column holding WKB, by a convention the table
+cannot state. So when a table declares no geo type at all, a `binary` or
+`fixed` column named one of `WKB_COLUMN_NAMES` (`geometry`, `geom`,
+`wkb_geometry`, `the_geom`, `geography`, `shape`) — or the one
+`options.geometryColumn` names, which a STAC document's
+`table:primary_geometry` supplies and is the only authority there is — is read
+as WKB in `OGC:CRS84`. `schema().geometry.encoding` is `'wkb'` there against
+`'native'` for a real geo type, and `features()` reports the same as
+`geometryEncoding`. A v3 table that declares a geo type is never
+second-guessed, so a stray `binary` column named `shape` beside a real
+geometry column stays an ordinary column.
+
 ### `table.files()` and `table.extent()`
 
 The manifests, and nothing else: no data file is opened.
 
 ```js
 const { files, rows, hasDeletes } = await table.files();
-files[0];   // { url, rows: 20000, bytes: 485175, bbox: [-174.2, 18.0, -66.5, 71.3] }
+files[0];   // { url, rows: 6667, bytes: 148830, bbox: [-159.49678, 17.97833, -66.48, 71.266667] }
 
 await table.extent();   // [w, s, e, n] in lon/lat over every file, or null
 ```
@@ -548,9 +563,11 @@ fc.type;        // 'FeatureCollection'
 fc.complete;    // false when this is a SAMPLE rather than everything that matches
 fc.reason;      // why: 'the first 2000 features of the table, stopped at the limit'
 fc.counts;      // { features, rowsScanned, rowsAvailable, filesRead, filesSelected,
-                //   filesTotal, filesPruned, outsideBbox, droppedFeatures }
+                //   filesTotal, filesPruned, outsideBbox, droppedFeatures,
+                //   rowGroupsRead, rowGroupsTotal }
 fc.read;        // { requests, bytes } -- what THIS call spent
 fc.crs;         // 'OGC:CRS84'
+fc.geometryEncoding; // 'native', or 'wkb' for a pre-v3 table (see above)
 fc.reprojectedFrom;  // the CRS it was reprojected from, or null
 fc.missingFields;    // names in `fields` the snapshot's schema does not have
 ```
@@ -559,14 +576,39 @@ The order of work, and what each step costs:
 
 1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`, two minutes);
 2. every data file whose manifest bbox cannot touch `bbox` is dropped — zero
-   requests, and the one thing that makes a large table usable. Measured on
-   `snapshots_schema_evolution` against a Hawaii box: 3 of 4 files skipped;
-3. the surviving files, one at a time in scan order, only the geometry column
-   and `fields`, stopping at `limit`.
+   requests, and the first thing that makes a large table usable. Measured on
+   `snapshots_schema_evolution` against a Hawaii box: 3 of 4 files skipped
+   (`counts.filesPruned`);
+3. inside each surviving file, only the ROW GROUPS whose own bounding box
+   touches `bbox` are read. The box comes from the file footer's native
+   Parquet `GeospatialStatistics`, which every GeoParquet 2.0 writer
+   publishes for a `GEOMETRY` column, and a row group is a contiguous run of
+   rows — so the boxes become row ranges. One extra read per file buys it
+   (`counts.rowGroupsRead` of `rowGroupsTotal`, or `null` when there was
+   nothing to narrow by). It is skipped when the snapshot has **delete
+   files**: `readDataFile`'s row positions are then pre-delete coordinates
+   that do not line up with the rows it emits, which is why icebird itself
+   drops position pushdown there;
+4. the surviving ranges, one file at a time in scan order, only the geometry
+   column and `fields`, stopping at `limit`; each row's own geometry is then
+   tested against the box (`counts.outsideBbox`).
+
+Each step keeps whatever it cannot rule out: a file or a row group that
+publishes no bounds is read.
+
+**Measured on the Iceberg testbed** (DuckDB-written v3 tables), 1,000
+features for a bbox, with step 3 and without it:
+
+| table | rows | files | without | with |
+|---|---|---|---|---|
+| firms-detections-2025 | 58,352,900 | 18 | 17.8 MB, 2.2 M rows scanned | **1.3 MB, 18 k** |
+| census-blocks-ca | 519,723 | 10 | 14.8 MB | **2.3 MB** |
+| geoboundaries-adm2 | 49,349 | 4 | 95.5 MB | **10.9 MB** |
+| osm-airfield-features | 527,293 | 3 | 53.4 MB | **4.9 MB** |
 
 **Measured first draw**, `snapshots_basic` (20,000 rows in 3 data files, a
-2,000-feature limit), in a real browser: 12 range requests to
-data.source.coop, 179 KB, 6.4 s. Most of that is latency, not bytes —
+2,000-feature limit), in a real browser: 13 range requests to
+data.source.coop, 183 KB, 7.6 s. Most of that is latency, not bytes —
 source.coop answers in about 0.6 to 1.5 s.
 
 **A row limit is only as good as the file's row groups.** The polygon

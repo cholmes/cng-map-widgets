@@ -1129,10 +1129,14 @@ fc.counts;                // { features: 200, rowsScanned: 200, rowsAvailable: 2
 fc.read;                  // { requests: 1, bytes: 148830 } -- what THIS call spent
 fc.crs;                   // 'OGC:CRS84'; `reprojectedFrom` names a transform, if one ran
 
-// A bbox narrows it, and whole files go with no data request at all.
+// A bbox narrows it twice: whole files go by their manifest bounds with no
+// data request at all, and inside a surviving file only the row groups whose
+// own bounding box touches the view are read.
 const box = await table.features({ limit: 500, bbox: [-160, 18, -154, 23] });
 box.features.length;      // 18
 box.complete;             // true  <- under the limit, so this IS every feature in the box
+box.counts.filesPruned;   // files ruled out by the manifests
+box.counts.rowGroupsRead; // of `rowGroupsTotal` -- null when nothing could be narrowed
 await table.extent();     // [w, s, e, n] of the whole table, from the manifests
 ```
 
@@ -1224,7 +1228,9 @@ Hard rules:
   (see pitfall 14).
 - `features()` is bounded by `limit` (default 5,000) and, when you pass one,
   by `bbox`. Neither is optional on a big table: there is no streaming
-  back-pressure here, only a cap.
+  back-pressure here, only a cap. **Pass the view's bbox** — it is what makes
+  the three pruning steps fire (partition/manifest bounds, then row groups,
+  then the row itself).
 - A table with **no geometry or geography column** is `ICEBERG_NO_GEOMETRY`,
   and the message names the columns it does have. A CRS that cannot be turned
   into lon/lat is `ICEBERG_CRS_UNSUPPORTED` — refused, never drawn near 0/0.
@@ -1566,6 +1572,37 @@ nothing the reader can do about it. For point tables written in sensible
 groups the limit does what you would hope: 200 features of
 `snapshots_basic` cost 149 KB, and 500 of `hilbert_unsorted` cost 58 KB of
 one file out of eight.
+
+**A bbox is pruned at three levels, and you want all three.** Measured on
+the local Iceberg testbed (DuckDB-written, format-version 3), reading 1,000
+features for a bbox, before and after row-group narrowing was added:
+
+| table | rows | files | bbox read before | after |
+|---|---|---|---|---|
+| firms-detections-2025 | 58,352,900 | 18 | 17.8 MB, 2.2 M rows scanned | **1.3 MB, 18 k** |
+| census-blocks-ca | 519,723 | 10 | 14.8 MB | **2.3 MB** |
+| geoboundaries-adm2 | 49,349 | 4 | 95.5 MB | **10.9 MB** |
+| osm-airfield-features | 527,293 | 3 | 53.4 MB | **4.9 MB** |
+
+A read with no bbox at all is cheaper still (the first rows of the first
+file: 0.8 MB for FIRMS), and useless for a map that is looking somewhere in
+particular. The three levels, in order, each with its count in
+`counts`:
+
+1. **files**, from the manifests' own geometry bounds — zero data requests
+   (`filesPruned`; 16 of 18 FIRMS files for a Bay Area box);
+2. **row groups**, from each surviving file's footer: native Parquet
+   `GeospatialStatistics`, one bbox per group, which is a contiguous run of
+   rows and therefore a row range (`rowGroupsRead` of `rowGroupsTotal`; 5 of
+   91). One extra read per file buys this. It is skipped when the snapshot
+   has **delete files**, because `readDataFile`'s row positions are then
+   pre-delete coordinates that no longer line up — which is why icebird
+   itself drops position pushdown there;
+3. **rows**, by decoding each surviving geometry (`outsideBbox`).
+
+A level that cannot rule something out keeps it: a file or a group with no
+bounds is read, and `rowGroupsTotal: null` means "nothing was narrowed", not
+"nothing was pruned".
 
 Two more things about what is read:
 

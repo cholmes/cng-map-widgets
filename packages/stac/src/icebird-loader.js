@@ -55,7 +55,12 @@ export const ICEBIRD_MODULES = Object.freeze({
   // as a BigInt, and `openIcebergTableWith` uses it for a dropped file.
   'src/json.js': ['parseIcebergJson'],
   'src/manifest.js': ['splitManifestEntries'],
-  'src/fetch.js': ['fetchDeleteMaps'],
+  // `readParquetMetadata` is what makes a bbox read affordable on a big
+  // table: the footer carries a per-ROW-GROUP geometry bbox (native Parquet
+  // GeospatialStatistics), so a view can be narrowed inside a file and not
+  // only between files. Measured on the 58-million-row FIRMS testbed table:
+  // a Bay Area box went from 17.8 MB to 1.2 MB.
+  'src/fetch.js': ['fetchDeleteMaps', 'readParquetMetadata'],
 });
 
 /** Every name `loadIcebird()` resolves, flattened -- what `setIcebirdModules` must supply. */

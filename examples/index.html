@@ -300,6 +300,30 @@
   </div>
 
   <div class="card">
+    <div class="body">
+      <h3><a href="iceberg-viewer/index.html">iceberg-viewer</a></h3>
+      <p>
+        Apache Iceberg v3 tables on a map, read in the browser over range requests &mdash; no catalog
+        service, no query engine. Paste a table's <code>metadata.json</code>, a bare table folder, a STAC
+        collection or a whole catalog; the panel works out which it is from what comes back. Then move
+        through the table's snapshots: each one re-reads and redraws. A table bigger than the row limit
+        says it is showing a sample rather than reporting the sample as the answer, and data files whose
+        manifest bounds miss the view are never opened. Drop a table folder on the map to read it from
+        disk with no upload at all.
+      </p>
+      <div class="links">
+        <a href="iceberg-viewer/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="iceberg-viewer/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <img class="shot" src="catalog-search/screenshot.png" alt="A map of Berlin covered in green dots for trees, with a search panel listing collections found for the word Bäume in the Portolan registry, one of them added." loading="lazy" />
     <div class="body">
       <h3><a href="catalog-search/index.html">catalog-search</a></h3>
@@ -392,6 +416,7 @@
     <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added and its pixels on the map.</td></tr>
     <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer.</td></tr>
     <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>
+    <tr><td><code>node examples/iceberg-viewer/verify.mjs 8000</code></td><td>icebird loaded from its pinned CDN, a live Iceberg v3 table drawn from its own manifests, a snapshot picked and the map redrawn, a sample declared as one, a bare table root resolved through <code>version-hint.text</code>, a catalog walked to seven tables, and a dropped table folder read with no request for the table at all.</td></tr>
   </tbody>
 </table>
 

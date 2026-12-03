@@ -9,6 +9,7 @@ import {
   geometryBbox,
   openIcebergTable,
   openIcebergTableWith,
+  rowRangesForBbox,
   settleIntegers,
   splitMetadataUrl,
 } from '../src/iceberg-table.js';
@@ -306,7 +307,31 @@ const point = (x, y) => ({ type: 'Point', coordinates: [x, y] });
  * yields; every read goes through the resolver it was handed, so the table's
  * own request and byte counters move exactly as they would for real.
  */
-function fakeIcebird({ dataEntries = [], deleteEntries = [], rowsFor = () => [], metadata = metadataDoc(), deleteMaps } = {}) {
+/**
+ * A parquet footer with `rowGroups` groups of `rowsPer` rows, each carrying
+ * a native GeospatialStatistics bbox from `boxes[i]` -- what the row-group
+ * narrowing reads. `boxes: null` is a footer with no statistics at all.
+ */
+function fakeFooter({ rowsPer = 100, boxes = null, column = 'geometry' } = {}) {
+  const count = boxes ? boxes.length : 2;
+  return {
+    row_groups: Array.from({ length: count }, (_, i) => ({
+      num_rows: rowsPer,
+      columns: [
+        { meta_data: { path_in_schema: ['id'], total_compressed_size: 10 } },
+        {
+          meta_data: {
+            path_in_schema: [column],
+            total_compressed_size: 100,
+            ...(boxes ? { geospatial_statistics: { bbox: { xmin: boxes[i][0], ymin: boxes[i][1], xmax: boxes[i][2], ymax: boxes[i][3] } } } : {}),
+          },
+        },
+      ],
+    })),
+  };
+}
+
+function fakeIcebird({ dataEntries = [], deleteEntries = [], rowsFor = () => [], metadata = metadataDoc(), deleteMaps, footer } = {}) {
   const calls = { metadata: [], manifests: [], readDataFile: [], deleteMaps: [] };
   const resolver = fakeResolver();
   return {
@@ -332,6 +357,12 @@ function fakeIcebird({ dataEntries = [], deleteEntries = [], rowsFor = () => [],
       return { fake: 'manifest list' };
     },
     splitManifestEntries: () => ({ dataEntries, deleteEntries }),
+    readParquetMetadata: async (file) => {
+      calls.footers = calls.footers ?? [];
+      calls.footers.push(file);
+      if (footer === null) throw new Error('no footer here');
+      return footer ?? fakeFooter();
+    },
     fetchDeleteMaps: async (entries) => {
       calls.deleteMaps.push(entries);
       return deleteMaps ?? { positionDeletesMap: new Map(), equalityDeleteGroups: [] };
@@ -625,6 +656,10 @@ test('features: a plain read returns GeoJSON features and says it is the whole t
     filesPruned: 0,
     outsideBbox: 0,
     droppedFeatures: 0,
+    // No bbox, so no row-group narrowing was attempted: null means "not asked",
+    // which is what a consumer must not read as "nothing was pruned".
+    rowGroupsRead: null,
+    rowGroupsTotal: null,
   });
 });
 
@@ -1284,8 +1319,8 @@ test('live: the snapshots_basic fixture reads end to end, with real icebird', { 
   const icebird = await import('icebird');
   const { readDataFile } = await import('icebird/src/read.js');
   const { splitManifestEntries } = await import('icebird/src/manifest.js');
-  const { fetchDeleteMaps } = await import('icebird/src/fetch.js');
-  setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
+  const { fetchDeleteMaps, readParquetMetadata } = await import('icebird/src/fetch.js');
+  setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
   try {
     const table = await openIcebergTable(SNAPSHOTS_BASIC);
     assert.equal(table.formatVersion, 3);
@@ -1425,4 +1460,94 @@ test('a table with no geometry column at all names its columns in the refusal', 
     (err) => err.code === 'ICEBERG_NO_GEOMETRY' && /id, count/.test(err.message) && err.retryable === false,
   );
   clearIcebirdModules();
+});
+
+// --- narrowing the read INSIDE a file -------------------------------------
+// A data file's footer carries a bounding box per row group (native Parquet
+// GeospatialStatistics), and a row group is a contiguous run of rows -- so
+// those boxes become row ranges. On the 58-million-row FIRMS testbed table
+// this is the difference between 17.8 MB and 1.3 MB for one Bay Area box.
+
+test('rowRangesForBbox: surviving row groups become merged row ranges', () => {
+  const footer = fakeFooter({ rowsPer: 100, boxes: [[0, 0, 1, 1], [10, 10, 11, 11], [2, 2, 3, 3], [2.5, 2.5, 4, 4]] });
+  const out = rowRangesForBbox(footer, 'geometry', [1.5, 1.5, 5, 5]);
+  assert.deepEqual(out.ranges, [[200, 400]], 'groups 2 and 3 survive and are adjacent, so one range');
+  assert.equal(out.groups, 2);
+  assert.equal(out.groupsTotal, 4);
+});
+
+test('rowRangesForBbox: no row group in the box is an empty list, not everything', () => {
+  const footer = fakeFooter({ rowsPer: 50, boxes: [[0, 0, 1, 1], [2, 2, 3, 3]] });
+  assert.deepEqual(rowRangesForBbox(footer, 'geometry', [100, 100, 101, 101]).ranges, []);
+});
+
+test('rowRangesForBbox: a group with no usable statistics is kept, never ruled out', () => {
+  const footer = fakeFooter({ rowsPer: 10, boxes: [[0, 0, 1, 1], [2, 2, 3, 3]] });
+  delete footer.row_groups[1].columns[1].meta_data.geospatial_statistics;
+  const out = rowRangesForBbox(footer, 'geometry', [50, 50, 60, 60]);
+  assert.deepEqual(out.ranges, [[10, 20]], 'the one that cannot be checked is read');
+});
+
+test('rowRangesForBbox: a footer with no statistics at all means read the whole file', () => {
+  assert.equal(rowRangesForBbox(fakeFooter({ boxes: null }), 'geometry', [0, 0, 1, 1]), null);
+  assert.equal(rowRangesForBbox({ row_groups: [] }, 'geometry', [0, 0, 1, 1]), null);
+  assert.equal(rowRangesForBbox(undefined, 'geometry', [0, 0, 1, 1]), null);
+});
+
+test('rowRangesForBbox: statistics on a column the table renamed are still used when there is only one', () => {
+  const footer = fakeFooter({ rowsPer: 5, boxes: [[0, 0, 1, 1]], column: 'geom_old' });
+  assert.deepEqual(rowRangesForBbox(footer, 'geometry', [0, 0, 1, 1]).ranges, [[0, 5]]);
+});
+
+test('features: a bbox read asks only for the row groups the box can touch', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 300, [-100, 0, 100, 50])],
+    rowsFor: () => pointBatches(3),
+    footer: fakeFooter({ rowsPer: 100, boxes: [[-100, 0, -90, 10], [-10, 10, 10, 20], [90, 40, 100, 50]] }),
+  });
+  const out = await table.features({ bbox: [-12, 8, 12, 22] });
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[100, 200]], 'one range: the middle group');
+  assert.equal(out.counts.rowGroupsRead, 1);
+  assert.equal(out.counts.rowGroupsTotal, 3);
+});
+
+test('features: a file whose every row group misses the box is not read at all', async () => {
+  const { table, icebird } = await tableWith({
+    // The manifest bbox cannot rule this file out; the row groups can.
+    dataEntries: [dataEntry('https://h/d/a.parquet', 200, [-100, 0, 100, 50])],
+    rowsFor: () => pointBatches(2),
+    footer: fakeFooter({ rowsPer: 100, boxes: [[-100, 0, -90, 10], [90, 40, 100, 50]] }),
+  });
+  const out = await table.features({ bbox: [0, 20, 1, 21] });
+  assert.deepEqual(icebird.calls.readDataFile, [], 'no data read at all');
+  assert.equal(out.features.length, 0);
+  assert.equal(out.counts.rowGroupsRead, 0);
+});
+
+test('features: a footer that cannot be read falls back to reading the file', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 10, [-100, 0, 100, 50])],
+    rowsFor: () => pointBatches(3),
+    footer: null, // readParquetMetadata throws
+  });
+  const out = await table.features({ bbox: [-180, -90, 180, 90] });
+  assert.equal(icebird.calls.readDataFile.length, 1);
+  assert.deepEqual([icebird.calls.readDataFile[0].fileRowStart, icebird.calls.readDataFile[0].fileRowEnd], [0, 10]);
+  assert.equal(out.counts.rowGroupsTotal, null, 'nothing was narrowed, and it does not pretend otherwise');
+  assert.equal(out.features.length, 3);
+});
+
+test('features: a snapshot with delete files is not narrowed by row position', async () => {
+  // readDataFile's row positions are pre-delete coordinates there, so a
+  // position-based range would drop rows that survive the deletes.
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 200, [-100, 0, 100, 50])],
+    deleteEntries: [{ data_file: { content: 1, file_path: 'https://h/d/del.parquet' } }],
+    rowsFor: () => pointBatches(2),
+    footer: fakeFooter({ rowsPer: 100, boxes: [[-100, 0, -90, 10], [-10, 10, 10, 20]] }),
+  });
+  const out = await table.features({ bbox: [-12, 8, 12, 22] });
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[0, 200]], 'the whole file');
+  assert.equal(out.counts.rowGroupsTotal, null);
+  assert.equal(out.hasDeletes, true);
 });

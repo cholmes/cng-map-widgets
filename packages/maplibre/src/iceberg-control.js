@@ -387,7 +387,11 @@ export class IcebergControl {
           const label = this._el('label');
           const box = this._el('input');
           box.type = 'checkbox';
-          box.disabled = Boolean(table.unsupported);
+          // A table whose `iceberg:catalog_type` is not `static` is NOT
+          // disabled: the warning beside it says the read may fail for want
+          // of credentials, and it may well not. Refusing to let someone try
+          // would be this panel deciding something it cannot know.
+          if (table.unsupported) box.setAttribute('aria-describedby', 'cng-ib-unsupported');
           box.addEventListener('change', () => this._model.toggle(table.url));
           this._boxes.set(table.url, box);
           label.append(box, this._el('span', null, table.title ?? table.url));
@@ -396,7 +400,11 @@ export class IcebergControl {
             table.rowCount !== null && table.rowCount !== undefined ? `${table.rowCount.toLocaleString()} rows` : null,
             table.unsupported ?? null,
           ].filter(Boolean);
-          if (meta.length) li.appendChild(this._el('span', 'cng-ib-meta', meta.join(' · ')));
+          if (meta.length) {
+            const note = this._el('span', 'cng-ib-meta', meta.join(' · '));
+            if (table.unsupported) note.id = 'cng-ib-unsupported';
+            li.appendChild(note);
+          }
           this._found.appendChild(li);
         }
       }

@@ -799,6 +799,101 @@ factory)` adds one for `chunk.format: name`: a `ChunkFormat` from
 `@cngeo/timeline` whose mounts also return `layers(state, beforeId)` (deck.gl
 layers). `pmtilesChunkFormat()` is exported as the example.
 
+### An Iceberg layer, and `new IcebergControl({ manager, url?, maxFeatures?, dropOnMap?, onError?, theme?, model? })`
+
+An Apache Iceberg table on the map, and a panel to open one and travel
+through its snapshots. Working example:
+[`examples/iceberg-viewer`](../../examples/iceberg-viewer/index.html), checked
+against the live iceberg-go fixtures by its `verify.mjs` (25 checks).
+
+```js
+import { LayerManager, LayerControl, IcebergControl, icebergAddProvider } from '@cngeo/maplibre';
+
+const manager = new LayerManager(map);
+const iceberg = new IcebergControl({ manager, maxFeatures: 2000 });
+map.addControl(iceberg, 'top-left');
+// The layer panel's "Add" button leads to it.
+map.addControl(new LayerControl({ manager, addProviders: [icebergAddProvider(iceberg)] }), 'top-right');
+
+iceberg.openUrl('https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_basic/collection.json');
+```
+
+The panel has two halves. **Open**: one field that takes a table's
+`metadata.json`, a table *root*, a STAC collection or a STAC catalog to walk —
+told apart by what comes back, never by how the URL is spelt (that is
+`@cngeo/stac`'s `resolveIcebergInput`) — plus a drop target, a file input and
+a directory input. **Drive**, for the Iceberg layer on the map: its snapshot
+list, what was read and whether it is the whole table or a sample,
+follow-the-view, refresh, remove, and errors with a retry.
+
+Reading is bounded two ways. `maxFeatures` caps one read, and the view narrows
+it: when `source.followView` is not false, a `moveend` re-reads the table for
+the new bounds, debounced by `VIEW_DEBOUNCE_MS` (400 ms) with the read in
+flight aborted. The narrowing is what lets whole data files be skipped from
+their manifest bounds before any of them is opened. Hiding the layer stops the
+painting, not the fetching; remove it to stop the reads.
+
+**When what is drawn is a sample, the layer says so.** `manager.list()`'s
+`note` carries the sentence (`Showing the first 2,000 features of 20,000
+rows — a sample, not the whole table`), and the panel shows it. A feature
+count that is really a limit is the one bug this widget could ship that
+nobody would notice.
+
+A layer is added once and then framed: `IcebergTable.extent()` reads the
+table's bounds from the manifests, with no data file opened, and the model
+fits the map to them. Without that, a dropped Swiss table on a map of the
+United States read correctly and drew nothing.
+
+**The session**, the same seam the timeline uses:
+
+```js
+const session = manager.handle(layerId);
+session.state;              // { status, snapshots, snapshotId, schema, result, followView, extent, error, … }
+session.on((state) => …);   // every read, every snapshot change
+await session.setSnapshot('4298204015066639315');   // time travel: re-reads and redraws
+await session.setFollowView(false);                 // read everywhere, bounded by the limit
+await session.refresh();
+```
+
+The first read is the layer's `add()`: if it fails, `add()` rejects and the
+layer stays in `manager.list()` with `status: 'error'` and its own
+`ICEBERG_*` code. A *later* read — a snapshot change, a pan — does not take
+the layer down: what was drawn stays drawn and the error is on the session,
+for the panel to show.
+
+`createIcebergModel({ manager, map?, resolveInput?, openLocal?, classifyLocal?, openTableWith?, maxFeatures? })`
+is the panel without the DOM: `resolve()`, `drop()`, `toggle()`,
+`selectAll()`, `add()`, `select()`, `setSnapshot()`, `setFollowView()`,
+`refresh()`, `remove()`, `destroy()`, with `state` and `on()`. Everything the
+panel decides is there and is tested in Node;
+`icebergStatusOf(state)` is the one line it prints.
+
+`icebergSpecFromTable(entry, { maxFeatures?, followView? })` turns a resolved
+table into a validated `iceberg` `LayerSpec`. Its `id` is the metadata URL's
+host and path, so two tables never claim one id, and the same table added
+twice is refused by the manager rather than drawn twice.
+
+A **dropped** table is read from `File` objects the page holds, which no spec
+can carry, so the spec is `{ local: true, ref }` and the open table is handed
+over separately: `provideIcebergTable(ref, table)`. Call it yourself to draw a
+table you opened. `entriesFromDataTransfer(dataTransfer)` is the drop walk —
+a dropped folder is not in `dataTransfer.files` at all, only in
+`webkitGetAsEntry()`, whose `readEntries()` returns at most 100 entries per
+call in Chromium and must be called until it comes back empty.
+
+The drop handling is this control's own rather than
+`@cngeo/upload-core`'s `attachDropTarget`, whose contract is "a dropped file
+becomes an `Area`" and which parses what it is given as GeoJSON. What is
+borrowed is its two hard-won rules: a drop target with no error path silently
+does nothing, so `onError` is not optional; and a hidden `<input
+type="file">` must be wired to the same handler, because it is the only path
+browser automation can drive — here there are two, one of them a directory
+input.
+
+`icebergAddProvider(control)` opens the panel, the shape
+`catalogAddProvider` already has. `icebergAddProvider()` with no control
+builds a small form of its own, for a page with no Iceberg panel.
+
 ### Loaders
 
 Three third-party modules load lazily, each from an exact pinned URL, each
@@ -811,6 +906,18 @@ other two — and is not remembered, so the next call tries again.
 it; the same object again is a no-op, and `clearDeckModules()` resets. `@cngeo/timeline` loads
 the same way, the first time a timeline layer is added, by the bare
 specifier the page's import map resolves: `setTimelineModules()`.
+
+`@cngeo/stac` loads the same way again, the first time an `iceberg` layer is
+added or the Iceberg panel resolves a URL: `setIcebergModules(stac)`. So a
+page with an Iceberg layer **must** map `@cngeo/stac` — and
+`@cngeo/extract-core` and `@cngeo/spec`, which it imports — or the layer fails
+when it is added, not at page load, with `ICEBERG_READER_UNAVAILABLE`.
+Importing `@cngeo/stac` fetches no Iceberg code: icebird is loaded by that
+package, from its own pinned URLs, when a table is first opened.
+
+The renderer hands `@cngeo/stac` the 221 UTM definitions `projections.js`
+already generates, so an Iceberg table in a UTM zone is reprojected without
+asking epsg.io for a definition on the path to the first feature.
 
 ---
 
