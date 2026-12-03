@@ -370,24 +370,39 @@ export class IcebergControl {
     const showFound = state.status === 'resolved' && state.tables.length > 1;
     this._found.hidden = !showFound;
     this._foundRow.hidden = !showFound;
+    if (!showFound) this._foundKey = null;
     if (showFound) {
-      this._found.textContent = '';
-      for (const table of state.tables) {
-        const li = this._el('li');
-        const label = this._el('label');
-        const box = this._el('input');
-        box.type = 'checkbox';
-        box.checked = state.selected.includes(table.url);
-        box.disabled = Boolean(table.unsupported);
-        box.addEventListener('change', () => this._model.toggle(table.url));
-        label.append(box, this._el('span', null, table.title ?? table.url));
-        li.appendChild(label);
-        const meta = [
-          table.rowCount !== null && table.rowCount !== undefined ? `${table.rowCount.toLocaleString()} rows` : null,
-          table.unsupported ?? null,
-        ].filter(Boolean);
-        if (meta.length) li.appendChild(this._el('span', 'cng-ib-meta', meta.join(' · ')));
-        this._found.appendChild(li);
+      // Rebuilt ONLY when the list itself changed. Ticking a box emits, which
+      // re-renders -- and rebuilding here then replaced every <input> with a
+      // new one, so a second click landed on a detached node and was lost
+      // (the browser check caught exactly that: two boxes ticked, one table
+      // added). Now a re-render only syncs what is checked.
+      const key = state.tables.map((t) => t.url).join('\n');
+      if (this._foundKey !== key) {
+        this._foundKey = key;
+        this._boxes = new Map();
+        this._found.textContent = '';
+        for (const table of state.tables) {
+          const li = this._el('li');
+          const label = this._el('label');
+          const box = this._el('input');
+          box.type = 'checkbox';
+          box.disabled = Boolean(table.unsupported);
+          box.addEventListener('change', () => this._model.toggle(table.url));
+          this._boxes.set(table.url, box);
+          label.append(box, this._el('span', null, table.title ?? table.url));
+          li.appendChild(label);
+          const meta = [
+            table.rowCount !== null && table.rowCount !== undefined ? `${table.rowCount.toLocaleString()} rows` : null,
+            table.unsupported ?? null,
+          ].filter(Boolean);
+          if (meta.length) li.appendChild(this._el('span', 'cng-ib-meta', meta.join(' · ')));
+          this._found.appendChild(li);
+        }
+      }
+      for (const [url, box] of this._boxes) {
+        const checked = state.selected.includes(url);
+        if (box.checked !== checked) box.checked = checked;
       }
       this._addButton.textContent = `Add ${state.selected.length || ''}`.trim();
     }

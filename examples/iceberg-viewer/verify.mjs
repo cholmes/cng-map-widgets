@@ -1,0 +1,286 @@
+#!/usr/bin/env node
+// Drives examples/iceberg-viewer with Playwright against the LIVE Iceberg v3
+// test fixtures on Source Cooperative (iceberg-go, geometry + geography,
+// multiple snapshots, schema evolution).
+//
+// It is the test of what unit tests cannot reach: that icebird loads from its
+// pinned CDN in a real browser and reads a published table over range
+// requests; that the avro-deflate patch is what makes an iceberg-go manifest
+// readable at all; that one URL field copes with a collection, a catalog and
+// a bare table root; that picking a snapshot really redraws the map; and that
+// a table bigger than the row limit says so instead of reporting its sample
+// as the answer.
+//
+// Every assertion is on the REAL data MapLibre holds for the layer
+// (`map.getSource(id)._data`), never on the library's own bookkeeping.
+//
+// Usage: python3 serve.py 8123 &  node examples/iceberg-viewer/verify.mjs 8123
+//
+// A folder-drop pass runs too when the local Iceberg testbed is present
+// (/Users/cholmes/repos/iceberg-testbed/build/tables): it drives the panel's
+// directory input with a real table folder, which reads the whole table from
+// `File` objects with no network at all. It is skipped, not failed, when that
+// folder is absent.
+
+import { existsSync, readdirSync } from 'node:fs';
+import { chromium } from 'playwright';
+
+const port = process.argv[2] ?? '8123';
+const base = `http://localhost:${port}/examples/iceberg-viewer/index.html?verify=1`;
+const FIXTURES = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures';
+const TESTBED = '/Users/cholmes/repos/iceberg-testbed/build/tables';
+
+const ms = (t) => `${(t / 1000).toFixed(1)} s`;
+const kb = (n) => `${(n / 1000).toFixed(0)} KB`;
+
+const results = [];
+let failed = false;
+function check(name, ok, detail) {
+  results.push({ name, ok });
+  if (!ok) failed = true;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} — ${detail}`);
+}
+
+const browser = await chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+const consoleErrors = [];
+page.on('console', (m) => {
+  if (m.type() === 'error') consoleErrors.push(m.text());
+});
+page.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+/** Every request the page made, to show what reading a table really costs. */
+const network = [];
+page.on('requestfinished', async (request) => {
+  const url = request.url();
+  if (!url.startsWith('http://localhost')) {
+    let bytes = 0;
+    try {
+      bytes = (await request.sizes()).responseBodySize ?? 0;
+    } catch {
+      /* a request that was cancelled reports nothing */
+    }
+    network.push({ url, range: request.headers().range ?? null, bytes });
+  }
+});
+
+/** Wait until a predicate holds on the page, or time out. */
+async function until(fn, { timeout = 60_000, every = 250, what = 'a condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = await page.evaluate(fn);
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, every));
+  }
+}
+
+const layerReady = (id) => until(
+  // eslint-disable-next-line no-new-func -- the predicate runs in the page
+  new Function('return (window.DEMO.layers().find((l) => l.id === ' + JSON.stringify(id) + ') ?? {}).status === "ready"'),
+  { what: `layer ${id} to be ready` },
+);
+
+try {
+  const t0 = Date.now();
+  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await until(() => Boolean(window.DEMO?.ready), { what: 'the page to be ready' });
+  check('the page loads with no Iceberg code fetched yet', (await page.evaluate(() => window.DEMO.layers().length)) === 0 && !network.some((r) => /icebird/.test(r.url)), `${ms(Date.now() - t0)}; ${network.length} requests so far, none for icebird`);
+
+  // --- 1. A STAC collection with an Iceberg asset ---------------------------
+  {
+    const t1 = Date.now();
+    const before = network.length;
+    await page.evaluate((url) => window.DEMO.open(url), `${FIXTURES}/snapshots_basic/collection.json`);
+    const layers = await until(() => {
+      const list = window.DEMO.layers();
+      return list.length && list[0].status !== 'loading' ? list : null;
+    }, { what: 'the table to be added' });
+    const id = layers[0].id;
+    await layerReady(id);
+    // Only the table's own host: the basemap's tiles and icebird's own
+    // modules are not what reading a table costs.
+    const cost = network.slice(before).filter((r) => r.url.startsWith('https://data.source.coop/'));
+    const bytes = cost.reduce((sum, r) => sum + r.bytes, 0);
+
+    check('a collection with an Iceberg asset becomes one drawable layer', layers.length === 1 && layers[0].kind === 'iceberg' && layers[0].error === null, `"${layers[0].title}" (${layers[0].kind})`);
+
+    const data = await page.evaluate((layerId) => window.DEMO.sourceData(layerId), id);
+    const session = await page.evaluate((layerId) => window.DEMO.session(layerId), id);
+    check('the map really holds the table\'s features', data?.type === 'FeatureCollection' && data.features > 0 && data.first?.geometry?.type === 'Point',
+      `${data?.features} features in the MapLibre source; the first is a ${data?.first?.geometry?.type} at ${data?.first?.geometry?.coordinates?.map((n) => n.toFixed(2)).join(', ')}`);
+    const box = await page.evaluate((layerId) => window.DEMO.featureBbox(layerId), id);
+    check('every drawn feature is inside the collection\'s declared extent', Boolean(box) && box[0] >= -175 && box[2] <= -66 && box[1] >= 17 && box[3] <= 72,
+      `features span ${box?.map((n) => n.toFixed(1)).join(', ')}`);
+    check('the geometry column and its CRS are read from the table, not guessed', session?.geometry?.name === 'geometry' && session?.crs === 'OGC:CRS84',
+      `${session?.geometry?.name} (${session?.geometry?.type}), crs ${session?.crs}`);
+    check('the first draw costs a handful of range requests against the table itself', cost.length <= 12 && bytes < 4_000_000,
+      `${cost.length} requests to data.source.coop, ${kb(bytes)}, ${ms(Date.now() - t1)} (metadata.json, the manifests, then one data file)`);
+
+    // --- 2. The snapshot picker, and time travel --------------------------
+    const picker = await page.evaluate(() => window.DEMO.snapshotPicker());
+    check('the panel offers every snapshot, newest first, with the current one marked',
+      picker && picker.options.length === 3 && /current/.test(picker.options[0].label) && picker.value === picker.options[0].value,
+      `${picker?.options.length} snapshots: ${picker?.options.map((o) => o.label.replace(/^\S+\s/, '')).join(' | ')}`);
+
+    const oldest = picker.options.at(-1).value;
+    const chose = await page.evaluate((snap) => window.DEMO.pickSnapshot(snap), oldest);
+    await until(() => window.DEMO.session(window.DEMO.layers()[0].id)?.status === 'ready', { what: 'the older snapshot to draw' });
+    const after = await page.evaluate((layerId) => ({ data: window.DEMO.sourceData(layerId), session: window.DEMO.session(layerId) }), id);
+    check('picking an older snapshot re-reads the table and redraws the map', chose && after.session.snapshotId === oldest && after.data.features > 0 && after.data.first?.geometry,
+      `snapshot ${oldest} drew ${after.data.features} features (rows at that commit: ${after.session.snapshots.at(-1).rows})`);
+    check('the older snapshot holds fewer rows than the newest', after.session.snapshots.at(-1).rows < after.session.snapshots[0].rows,
+      `${after.session.snapshots.at(-1).rows} then, ${after.session.snapshots[0].rows} now`);
+
+    // --- 3. Honesty about a sample ----------------------------------------
+    const back = await page.evaluate((args) => {
+      window.DEMO.pickSnapshot(args.snap);
+      return true;
+    }, { snap: picker.value });
+    await until(() => window.DEMO.session(window.DEMO.layers()[0].id)?.status === 'ready', { what: 'the current snapshot to draw again' });
+    const sampled = await page.evaluate((layerId) => ({ session: window.DEMO.session(layerId), layer: window.DEMO.layers().find((l) => l.id === layerId), status: window.DEMO.panelStatus() }), id);
+    check('a table bigger than the row limit says what it is showing',
+      back && sampled.session.complete === false && /sample/i.test(sampled.layer.note ?? '') && /sample/i.test(sampled.status),
+      `note: "${sampled.layer.note}"; panel: "${sampled.status}"`);
+    check('the counts say how much of the table was touched',
+      sampled.session.counts?.rowsAvailable === 20000 && sampled.session.counts.features === 2000 && sampled.session.counts.filesRead >= 1,
+      JSON.stringify(sampled.session.counts));
+
+    await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
+  }
+
+  // --- 4. A bare table root, resolved through version-hint.text -------------
+  {
+    const before = network.length;
+    await page.evaluate((url) => window.DEMO.open(url), `${FIXTURES}/warehouse/fixtures/hilbert_sorted`);
+    const layers = await until(() => {
+      const list = window.DEMO.layers();
+      return list.length && list[0].status !== 'loading' ? list : null;
+    }, { what: 'the table root to resolve' });
+    await layerReady(layers[0].id);
+    const hint = network.slice(before).find((r) => /version-hint\.text$/.test(r.url));
+    const session = await page.evaluate((id) => window.DEMO.session(id), layers[0].id);
+    check('a URL that is only a table folder resolves its current metadata itself',
+      layers.length === 1 && layers[0].status === 'ready' && Boolean(hint),
+      `read ${hint ? 'metadata/version-hint.text' : 'NO version-hint'}, then drew ${session?.counts?.features} features of ${session?.counts?.rowsAvailable} rows`);
+    await page.evaluate((id) => window.DEMO.manager.remove(id), layers[0].id);
+  }
+
+  // --- 5. A whole STAC catalog --------------------------------------------
+  {
+    await page.evaluate((url) => window.DEMO.open(url), `${FIXTURES}/catalog.json`);
+    const state = await until(() => {
+      const s = window.DEMO.model();
+      return s.status === 'resolved' || s.status === 'error' ? s : null;
+    }, { what: 'the catalog walk', timeout: 90_000 });
+    check('a catalog is walked for the collections that have Iceberg tables', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length === 7,
+      `${state.tables.length} tables${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}: ${state.tables.map((t) => t.title).slice(0, 3).join(', ')}…`);
+    const list = await page.evaluate(() => [...document.querySelectorAll('.cng-ib-found li')].map((li) => li.textContent.trim()));
+    check('the panel lists them to choose from', list.length === state.tables.length, `${list.length} rows in the panel`);
+
+    // Add two of them, the way a user does: tick, then Add.
+    const added = await page.evaluate(async () => {
+      const boxes = [...document.querySelectorAll('.cng-ib-found input[type="checkbox"]')];
+      boxes.forEach((box) => { if (box.checked) box.click(); });
+      boxes[0].click();
+      boxes[1].click();
+      document.querySelector('.cng-ib-found')?.parentElement?.querySelector('button');
+      const add = [...document.querySelectorAll('.cng-iceberg button')].find((b) => /^Add/.test(b.textContent));
+      add.click();
+      await new Promise((r) => setTimeout(r, 50));
+      return window.DEMO.layers().map((l) => l.id);
+    });
+    await until(() => window.DEMO.layers().every((l) => l.status !== 'loading'), { what: 'both tables to draw', timeout: 90_000 });
+    const drawn = await page.evaluate(() => window.DEMO.layers().map((l) => ({ id: l.id, status: l.status, features: window.DEMO.sourceData(l.id)?.features ?? 0 })));
+    check('two tables from one catalog draw side by side in one stack', drawn.length === 2 && drawn.every((l) => l.status === 'ready' && l.features > 0),
+      drawn.map((l) => `${l.id.split('/').pop()}: ${l.features} features`).join('; '));
+    check('the two layers have different ids', new Set(drawn.map((l) => l.id)).size === 2, drawn.map((l) => l.id).join(', '));
+    for (const l of drawn) await page.evaluate((id) => window.DEMO.manager.remove(id), l.id);
+  }
+
+  // --- 6. Errors say what was tried ---------------------------------------
+  {
+    const cases = [
+      [`${FIXTURES}/nope/collection.json`, 'ICEBERG_METADATA_NOT_FOUND', 'a URL that is nothing'],
+      ['https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/hilbert_sorted/thumbnail.png', 'ICEBERG_METADATA_NOT_FOUND', 'a URL that is not JSON'],
+    ];
+    for (const [url, code, what] of cases) {
+      await page.evaluate((u) => window.DEMO.open(u), url);
+      const state = await until(() => {
+        const s = window.DEMO.model();
+        return s.status === 'error' || s.status === 'resolved' ? s : null;
+      }, { what: `${what} to be refused` });
+      const said = await page.evaluate(() => ({ text: window.DEMO.panelStatus(), toned: Boolean(document.querySelector('.cng-ib-status.is-error')), told: window.DEMO.errors.at(-1)?.code ?? null }));
+      check(`${what} is refused with a code and a sentence that says what was tried`, state.status === 'error' && state.error?.code === code && said.text.length > 20,
+        `${state.error?.code}: "${said.text.slice(0, 160)}"`);
+      check(`${what} is shown in the panel's error tone and handed to onError`, said.toned && said.told === code, `is-error: ${said.toned}; onError got ${said.told}`);
+    }
+  }
+
+  // --- 7. The drop surfaces ------------------------------------------------
+  {
+    const inputs = await page.evaluate(() => window.DEMO.fileInputs());
+    check('the panel has a file input and a directory input (the paths automation can drive)',
+      inputs.length === 2 && inputs.some((i) => i.directory) && inputs.every((i) => i.multiple), JSON.stringify(inputs));
+
+    const tables = existsSync(TESTBED) ? readdirSync(TESTBED).filter((name) => existsSync(`${TESTBED}/${name}/metadata`)) : [];
+    const folder = tables.includes('ch-aerodromes') ? `${TESTBED}/ch-aerodromes` : null;
+    if (!folder) {
+      console.log(`SKIP  a dropped table folder reads with no network — ${TESTBED}/ch-aerodromes is not on this machine`);
+    } else {
+      const before = network.length;
+      await page.setInputFiles('.cng-iceberg input[webkitdirectory]', folder);
+      const state = await until(() => {
+        const s = window.DEMO.model();
+        return s.status === 'error' || window.DEMO.layers().length ? { status: s.status, error: s.error?.code ?? null, kind: s.kind } : null;
+      }, { what: 'the dropped folder to be read' });
+      if (state.status === 'error') {
+        check('a dropped table folder is read from the files, with no upload', false, `${state.error}`);
+      } else {
+        // The map is framed on the table once it is added (a dropped table is
+        // somewhere in particular), and that view is what gets read -- so
+        // wait for the features, not merely for the layer to stop loading.
+        const layers = await until(() => {
+          const list = window.DEMO.layers();
+          if (!list.length) return null;
+          if (list[0].status === 'error') return list;
+          return window.DEMO.sourceData(list[0].id)?.features ? list : null;
+        }, { what: 'the dropped table to draw', timeout: 90_000 });
+        const data = (await page.evaluate((id) => window.DEMO.sourceData(id), layers[0].id)) ?? { features: 0 };
+        // Nothing of the TABLE may be fetched. Its recorded location is
+        // under /iceberg-testbed/ (these tables were built to be published
+        // there), so a request for any of its files would name that path --
+        // and none may appear. The basemap, icebird's own modules, and the
+        // deliberate 404s of the section above are the page, not the table.
+        const remote = network.slice(before).filter((r) => /iceberg-testbed/.test(r.url));
+        check('a dropped table folder is read from the files, with no upload and no data request',
+          layers[0].status === 'ready' && data.features > 0 && remote.length === 0,
+          `${layers[0].status}${layers[0].error ? ` (${layers[0].error})` : ''}: ${data.features} features drawn from ${folder.split('/').pop()}; ${remote.length} remote request(s) for the table${remote.length ? `: ${remote.slice(0, 2).map((r) => r.url).join(', ')}` : ''}`);
+        const session = await page.evaluate((id) => window.DEMO.session(id), layers[0].id);
+        check('a dropped table keeps every digit of its 64-bit snapshot id',
+          /^\d+$/.test(session?.snapshotId ?? '') && session.snapshotId === session.snapshots[0].id && session.snapshotId.length >= 19 && !session.snapshotId.endsWith('000'),
+          `snapshot ${session?.snapshotId} (JSON.parse would have made it ${session?.snapshotId ? String(Number(session.snapshotId)) : '?'})`);
+        await page.evaluate((id) => window.DEMO.manager.remove(id), layers[0].id);
+      }
+    }
+  }
+
+  // --- 8. Hygiene ----------------------------------------------------------
+  {
+    const aria = await page.evaluate(() => [...document.querySelectorAll('.cng-iceberg button')].every((b) => !b.disabled));
+    check('the panel\'s buttons use aria-disabled, not disabled, so they keep focus', aria, 'no button sets the disabled property');
+    const hostTrouble = (e) => /Failed to load resource: (net::ERR_|the server responded with a status of [45]\d\d)/.test(e);
+    const own = consoleErrors.filter((e) => !hostTrouble(e));
+    check('no console errors', own.length === 0, own.length ? own.join(' | ').slice(0, 600) : `none of the page's own${consoleErrors.length ? `; ${consoleErrors.length} from a data host (the deliberate 404s above)` : ''}`);
+    const icebird = network.filter((r) => /esm\.sh/.test(r.url));
+    console.log(`\nicebird came from ${icebird.length} esm.sh request(s), ${kb(icebird.reduce((s, r) => s + r.bytes, 0))} in all.`);
+  }
+} catch (err) {
+  check('the run got to the end', false, String(err?.message ?? err).split('\n')[0].slice(0, 300));
+} finally {
+  await page.close();
+  await browser.close();
+}
+
+const bad = results.filter((r) => !r.ok);
+console.log(bad.length ? `\n${bad.length} of ${results.length} checks FAILED:\n${bad.map((r) => `  ${r.name}`).join('\n')}` : `\niceberg-viewer: all ${results.length} checks passed.`);
+process.exit(failed ? 1 : 0);

@@ -18,6 +18,7 @@
 import { CngError, LAYER_SPEC } from '@cngeo/spec';
 import { loadIcebergReader } from './iceberg-loader.js';
 import { provideIcebergTable } from './renderers/iceberg.js';
+import { fitAreaBounds } from './fit-bounds.js';
 
 /** How many tables a resolved catalog offers before the list is cut. */
 export const MAX_LISTED_TABLES = 200;
@@ -190,6 +191,8 @@ export async function entriesFromDataTransfer(dataTransfer) {
  * @param {(entries: any[], opts: any) => Promise<any>} [options.openLocal] `localIcebergSource` from
  *   `@cngeo/stac`, for a dropped file or folder. Default: loaded lazily.
  * @param {(entries: any[], opts: any) => Promise<any>} [options.classifyLocal] `classifyLocalDrop`. Default: lazy.
+ * @param {(source: any) => Promise<any>} [options.openTableWith] `openIcebergTableWith`, for a dropped
+ *   table. Default: lazy. Supply this one with `classifyLocal` and `openLocal` and a drop fetches nothing.
  * @param {number} [options.maxFeatures] Carried into every spec this model adds.
  */
 export function createIcebergModel(options = {}) {
@@ -197,7 +200,7 @@ export function createIcebergModel(options = {}) {
   if (!manager) throw new CngError('createIcebergModel needs a LayerManager', 'LAYER_INVALID', { retryable: false, context: { field: 'manager' } });
 
   const listeners = new Set();
-  /** @type {Map<string, () => void>} per-layer session unsubscribes */
+  /** @type {Map<string, {handle: any, off: () => void}>} per-layer session subscriptions */
   const sessions = new Map();
   /** @type {AbortController|null} */
   let resolving = null;
@@ -247,21 +250,24 @@ export function createIcebergModel(options = {}) {
     if (destroyed) return;
     const entries = manager.list().filter((entry) => entry.kind === 'iceberg');
     const ids = new Set(entries.map((e) => e.id));
-    for (const [id, off] of [...sessions]) {
+    for (const [id, held] of [...sessions]) {
       if (!ids.has(id)) {
-        off();
+        held.off();
         sessions.delete(id);
       }
     }
     state.layers = entries.map((entry) => {
       const handle = manager.handle(entry.id);
-      if (handle && !sessions.has(entry.id)) {
-        sessions.set(
-          entry.id,
-          handle.on(() => {
-            syncLayers();
-          }),
-        );
+      // Subscribe per HANDLE, not per id. Removing a layer and adding it
+      // again under the same id -- the documented way to retry one -- gives a
+      // new renderer with a new session, and a subscription kept by id alone
+      // stayed attached to the renderer that was gone, so nothing the new one
+      // did ever reached the panel. (`handle()` returns one stable object per
+      // renderer, which is what makes this comparison meaningful.)
+      const held = sessions.get(entry.id);
+      if (handle && held?.handle !== handle) {
+        held?.off();
+        sessions.set(entry.id, { handle, off: handle.on(() => syncLayers()) });
       }
       const session = handle?.state ?? {};
       return {
@@ -277,6 +283,7 @@ export function createIcebergModel(options = {}) {
         result: session.result ?? null,
         followView: session.followView ?? true,
         rowCount: session.rowCount ?? null,
+        extent: session.extent ?? null,
         url: session.url ?? entry.spec?.source?.url ?? null,
         limit: session.limit ?? null,
       };
@@ -316,7 +323,13 @@ export function createIcebergModel(options = {}) {
       resolving?.abort();
       const controller = new AbortController();
       resolving = controller;
-      state.input = text(input);
+      // `input` is usually a URL string, but a dropped STAC document arrives
+      // as `{ url, document }` -- which the resolver takes and must be handed
+      // on WHOLE. It used to be resolved as `state.input`, i.e. as
+      // `text(input)`, which is `''` for an object: the document the drop had
+      // already parsed was dropped on the floor and nothing was resolved. So
+      // `state.input` is for the field to show, and `input` is what resolves.
+      state.input = typeof input === 'string' ? input : text(input?.url);
       state.status = 'resolving';
       state.error = null;
       state.tables = [];
@@ -326,7 +339,7 @@ export function createIcebergModel(options = {}) {
       emit();
       try {
         const { resolveIcebergInput } = options.resolveInput ? { resolveIcebergInput: options.resolveInput } : await reader();
-        const found = await resolveIcebergInput(state.input, { signal: controller.signal, maxCollections: MAX_LISTED_TABLES });
+        const found = await resolveIcebergInput(input, { signal: controller.signal, maxCollections: MAX_LISTED_TABLES });
         if (controller.signal.aborted || destroyed) return modelState();
         state.kind = found.kind;
         state.tables = (found.tables ?? []).slice(0, MAX_LISTED_TABLES);
@@ -369,9 +382,14 @@ export function createIcebergModel(options = {}) {
       state.tables = [];
       emit();
       try {
-        const mod = await reader();
+        // The reader is loaded only for the parts that were not handed in:
+        // a host (or a test) that supplies all three never fetches
+        // `@cngeo/stac` here, which is what the injection is for.
+        const needed = !options.classifyLocal || !options.openLocal || !options.openTableWith;
+        const mod = needed ? await reader() : {};
         const classify = options.classifyLocal ?? mod.classifyLocalDrop;
         const open = options.openLocal ?? mod.localIcebergSource;
+        const openTableWith = options.openTableWith ?? mod.openIcebergTableWith;
         const seen = await classify(entries);
         if (seen.kind === 'stac') {
           const document = JSON.parse(await seen.doc.file.text());
@@ -381,7 +399,7 @@ export function createIcebergModel(options = {}) {
           throw new CngError(`That drop is not an Iceberg table: ${seen.reason}`, 'ICEBERG_NOT_A_TABLE', { retryable: false, context: { reason: seen.reason } });
         }
         const source = await open(entries);
-        const table = await mod.openIcebergTableWith(source);
+        const table = await openTableWith(source);
         // A local table is not a URL anything can re-open, so it is added as
         // a layer whose data this model holds, rather than a spec to share.
         state.tables = [
@@ -448,6 +466,14 @@ export function createIcebergModel(options = {}) {
         }
       }
       state.adding = false;
+      // Frame the map on what was added, when the host gave us the map. A
+      // table is somewhere in particular -- a dropped Swiss aerodromes table
+      // on a map of the United States read correctly and drew nothing, which
+      // is right and useless.
+      if (options.map && added.length === 1) {
+        const extent = manager.handle(added[0])?.state?.extent;
+        if (extent) fitAreaBounds(options.map, [extent], { padding: 40, maxZoom: 12 });
+      }
       if (added.length) {
         state.status = 'idle';
         state.tables = [];
@@ -484,7 +510,7 @@ export function createIcebergModel(options = {}) {
       destroyed = true;
       resolving?.abort();
       offManager();
-      for (const off of sessions.values()) off();
+      for (const held of sessions.values()) held.off();
       sessions.clear();
       listeners.clear();
     },

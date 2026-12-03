@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cng-map-widgets — Apache Iceberg viewer</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
+  #map { position: absolute; inset: 0; }
+  #info {
+    position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 360px; max-width: calc(100vw - 20px);
+    padding: 12px 14px; border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  #info h1 { font-size: 15px; margin: 0 0 4px; }
+  #info p { font-size: 12px; color: #555; margin: 0 0 8px; }
+  #tables { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  #tables button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 6px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
+  #tables button:hover { background: #f0f0f0; }
+  #status { font-size: 12px; color: #555; }
+  #status.is-error { color: #b00020; }
+  @media (prefers-color-scheme: dark) {
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info p, #status { color: #a3a3a0; }
+    #tables button { background: #26272b; color: #e8e8e6; border-color: #444; }
+  }
+</style>
+<!--
+  Zero-build ESM. An `iceberg` layer is read by @cngeo/stac, which
+  @cngeo/maplibre imports lazily the first time one is added -- so an Iceberg
+  page must map @cngeo/stac AND the packages it imports (@cngeo/extract-core,
+  @cngeo/spec), or the layer fails when it is added rather than at load.
+
+  icebird itself is NOT in this map: @cngeo/stac fetches it from its own
+  pinned esm.sh URLs the first time a table is opened. Nor is proj4, which it
+  fetches only for a table in a projected CRS (none of the fixtures below).
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "../../packages/spec/src/index.js",
+    "@cngeo/extract-core": "../../packages/extract-core/src/index.js",
+    "@cngeo/stac": "../../packages/stac/src/index.js",
+    "@cngeo/maplibre": "../../packages/maplibre/src/index.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="info">
+  <h1>Apache Iceberg on a map</h1>
+  <p>
+    A published Iceberg table, read in the browser over range requests — no server, no build step. Paste a
+    table's <code>metadata.json</code>, a table folder's URL, a STAC collection or a whole catalog in the panel
+    top-left, or drop a table folder on the map. Then travel through the table's snapshots: each one redraws.
+  </p>
+  <div id="tables"></div>
+  <div id="status" role="status">Loading…</div>
+</div>
+
+<script type="module">
+import { layerSlug } from '@cngeo/spec';
+import { layersFromCollection } from '@cngeo/stac';
+import { LayerManager, LayerControl, IcebergControl, icebergAddProvider, urlAddProvider } from '@cngeo/maplibre';
+
+const statusEl = document.getElementById('status');
+const setStatus = (text, bad = false) => {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('is-error', bad);
+};
+const verifying = new URLSearchParams(location.search).has('verify');
+
+const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const FIXTURES = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json';
+/** The tables the buttons open, each a different thing worth seeing. */
+const QUICK = [
+  ['3 snapshots', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_basic/collection.json'],
+  ['schema evolution', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_schema_evolution/collection.json'],
+  ['EPSG:4269', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/geometry_crs/collection.json'],
+  ['geography', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/geography/collection.json'],
+  ['8 files, hilbert', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/hilbert_sorted/collection.json'],
+  ['the whole catalog', FIXTURES],
+  // A table ROOT, with no metadata file named: its current metadata is found
+  // through metadata/version-hint.text.
+  ['a bare table root', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/hilbert_sorted'],
+];
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: STYLE_URL,
+  center: [-98, 39.5],
+  zoom: 3.2,
+  // Only so verify.mjs can read pixels back; a real page leaves this off.
+  ...(verifying ? { canvasContextAttributes: { preserveDrawingBuffer: true }, fadeDuration: 0 } : {}),
+});
+
+try {
+  await new Promise((resolve) => map.once('load', resolve));
+
+  const manager = new LayerManager(map);
+  /** @type {CngError[]} every failure the page saw, for verify.mjs. */
+  const errors = [];
+  const iceberg = new IcebergControl({
+    manager,
+    // A table can hold millions of rows; this is how many features one read
+    // draws. The panel says when what is drawn is a sample.
+    maxFeatures: 2000,
+    onError: (err) => {
+      errors.push({ code: err.code, message: err.message });
+      setStatus(`${err.code}: ${err.message}`, true);
+    },
+  });
+  map.addControl(iceberg, 'top-left');
+  // The layer panel's "Add" button leads to the Iceberg panel, beside the
+  // plain URL provider.
+  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [icebergAddProvider(iceberg), urlAddProvider({ layersFromCollection })] }), 'top-right');
+
+  manager.on('error', ({ id, error }) => {
+    errors.push({ code: error.code, message: error.message, id });
+    setStatus(`${error.code} — ${id}: ${error.message}`, true);
+  });
+
+  const quick = document.getElementById('tables');
+  for (const [label, url] of QUICK) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      setStatus(`opening ${label}…`);
+      iceberg.openUrl(url);
+    });
+    quick.appendChild(button);
+  }
+
+  const report = () => {
+    const list = manager.list().filter((e) => e.kind === 'iceberg');
+    if (list.some((e) => e.status === 'error')) return;
+    if (!list.length) return setStatus('ready: pick a table above, or paste a URL top-left.');
+    setStatus(list.map((e) => `${e.title}: ${e.status}${e.note ? ` — ${e.note}` : ''}`).join(' | '));
+  };
+  manager.on('change', report);
+  report();
+
+  // --- Hooks for verify.mjs ---------------------------------------------------
+  const sourceId = (id) => `cng-layer-${layerSlug(id)}--data`;
+  /**
+   * The GeoJSON MapLibre really holds for a layer. MapLibre 5 keeps a
+   * geojson source's data wrapped (`_data` is `{ geojson }` after a
+   * `setData`), so reading `_data` alone gives an object with no `features`
+   * -- which is how the first version of this hook "found" an empty map.
+   */
+  const dataOf = (id) => {
+    const raw = map.getSource(sourceId(id))?._data;
+    return raw?.geojson ?? raw?.data ?? raw ?? null;
+  };
+  const settle = () => new Promise((resolve) => {
+    map.triggerRepaint();
+    const done = () => requestAnimationFrame(() => requestAnimationFrame(resolve));
+    const timer = setTimeout(done, 2000);
+    map.once('idle', () => { clearTimeout(timer); done(); });
+  });
+
+  window.DEMO = {
+    map, manager, iceberg, settle, errors,
+    catalog: FIXTURES,
+    quick: Object.fromEntries(QUICK),
+    open: (url) => iceberg.openUrl(url),
+    /** The model's state, with its CngError flattened: an Error does not survive page.evaluate. */
+    model: () => {
+      const state = iceberg.model.state;
+      return { ...state, error: state.error ? { code: state.error.code, message: state.error.message } : null, tables: state.tables.map((t) => ({ ...t, table: undefined })) };
+    },
+    status: () => statusEl.textContent,
+    panelStatus: () => document.querySelector('.cng-ib-status')?.textContent ?? '',
+    /** What the panel's snapshot picker offers, and which one is chosen. */
+    snapshotPicker: () => {
+      const select = document.querySelector('.cng-ib-layer select[aria-label="Snapshot"]');
+      return select ? { value: select.value, options: [...select.options].map((o) => ({ value: o.value, label: o.textContent })) } : null;
+    },
+    /** Choose a snapshot the way a user does: through the panel's <select>. */
+    pickSnapshot: (id) => {
+      const select = document.querySelector('.cng-ib-layer select[aria-label="Snapshot"]');
+      if (!select) return false;
+      select.value = String(id);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    },
+    /** The REAL data MapLibre holds for a layer -- not the library's bookkeeping. */
+    sourceData: (id) => {
+      const data = dataOf(id);
+      return data?.features ? { type: data.type, features: data.features.length, first: data.features[0] ?? null } : null;
+    },
+    /** The bounding box of everything drawn for a layer, from the map's own source data. */
+    featureBbox: (id) => {
+      const data = dataOf(id);
+      if (!data?.features?.length) return null;
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      const visit = (coords) => {
+        if (typeof coords[0] === 'number') {
+          box[0] = Math.min(box[0], coords[0]); box[1] = Math.min(box[1], coords[1]);
+          box[2] = Math.max(box[2], coords[0]); box[3] = Math.max(box[3], coords[1]);
+          return;
+        }
+        for (const part of coords) visit(part);
+      };
+      for (const feature of data.features) visit(feature.geometry.coordinates);
+      return box;
+    },
+    layers: () =>
+      manager.list().map((e) => ({ id: e.id, title: e.title, kind: e.kind, status: e.status, note: e.note ?? null, error: e.error?.code ?? null })),
+    /** The session behind one iceberg layer: snapshots, counts, what was read. */
+    session: (id) => {
+      const state = manager.handle(id)?.state;
+      if (!state) return null;
+      return {
+        status: state.status,
+        snapshotId: state.snapshotId,
+        snapshots: state.snapshots.map((s) => ({ id: s.id, rows: s.rows, operation: s.operation, current: s.current })),
+        geometry: state.schema?.geometry ?? null,
+        counts: state.result?.counts ?? null,
+        complete: state.result?.complete ?? null,
+        reason: state.result?.reason ?? null,
+        read: state.result?.read ?? null,
+        crs: state.result?.crs ?? null,
+        followView: state.followView,
+        error: state.error?.code ?? null,
+      };
+    },
+    setFollowView: (on, id) => iceberg.model.setFollowView(on, id),
+    /** The two file inputs -- the only drop path automation can drive. */
+    fileInputs: () => [...document.querySelectorAll('.cng-ib-file')].map((el) => ({ directory: el.hasAttribute('webkitdirectory'), multiple: el.multiple })),
+  };
+  if (verifying) window.DEMO.ready = true;
+} catch (err) {
+  setStatus(`${err?.code ?? 'UNEXPECTED'} — ${err?.message ?? err}`, true);
+  throw err;
+}
+</script>
+</body>
+</html>

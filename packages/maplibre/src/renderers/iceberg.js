@@ -145,6 +145,8 @@ export function icebergRenderer(ctx) {
   let timer = null;
   let destroyed = false;
   let onMoveEnd = null;
+  /** Has a read ever landed? What makes a basemap change free. */
+  let loaded = false;
   const listeners = new Set();
 
   const state = {
@@ -162,6 +164,8 @@ export function icebergRenderer(ctx) {
     local: Boolean(localRef),
     title: spec.title,
     rowCount: Number.isFinite(spec.source.rowCount) ? spec.source.rowCount : null,
+    /** `[w, s, e, n]` of the whole table, from the manifests -- what to frame the map on. */
+    extent: Array.isArray(spec.bbox) ? [...spec.bbox] : null,
     tableId: typeof spec.source.tableId === 'string' ? spec.source.tableId : null,
     limit: read.limit,
   };
@@ -176,9 +180,35 @@ export function icebergRenderer(ctx) {
     }
   };
 
+  /**
+   * Draw a read's features, and remember them ON THE PLAN. The plan is what
+   * `addPlan` hands MapLibre, and `map.setStyle()` drops every added source:
+   * the manager then calls `add()` again, and without this the layer would
+   * come back EMPTY (and, before `add()` learnt to skip a read it has
+   * already done, would re-read the table over the network to fill it).
+   */
   const setData = (features) => {
+    const data = { type: 'FeatureCollection', features };
+    plan.sources[sourceId].data = data;
     const source = ctx.map.getSource?.(sourceId);
-    if (source?.setData) source.setData({ type: 'FeatureCollection', features });
+    if (source?.setData) source.setData(data);
+  };
+
+  /** Re-read when panning stops. Shared by `add()` and `setFollowView(true)`. */
+  const wireMoveEnd = () => {
+    if (onMoveEnd || destroyed) return;
+    onMoveEnd = () => {
+      if (destroyed) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
+    };
+    ctx.map.on('moveend', onMoveEnd);
+  };
+
+  const unwireMoveEnd = () => {
+    if (!onMoveEnd) return;
+    ctx.map.off('moveend', onMoveEnd);
+    onMoveEnd = null;
   };
 
   async function open() {
@@ -215,6 +245,17 @@ export function icebergRenderer(ctx) {
       await open();
       if (controller.signal.aborted || destroyed) return;
       state.schema = table.schema({ snapshotId: state.snapshotId, geometryColumn: read.geometryColumn });
+      // From the manifests, which the read below needs anyway. A dropped
+      // table is the case this exists for: it can be anywhere on earth, and
+      // the first read, narrowed to a view it is not in, would correctly
+      // draw nothing at all.
+      if (!state.extent) {
+        try {
+          state.extent = await table.extent({ snapshotId: state.snapshotId, geometryColumn: read.geometryColumn });
+        } catch {
+          /* bounds are a convenience; a failure here must not fail the layer */
+        }
+      }
       const bbox = state.followView ? viewBbox(ctx.map) : null;
       const result = await table.features({
         ...read,
@@ -224,12 +265,15 @@ export function icebergRenderer(ctx) {
       });
       if (controller.signal.aborted || destroyed) return;
       setData(result.features);
+      loaded = true;
       const { features: _features, ...rest } = result;
       state.result = rest;
       state.rowCount = result.counts.rowsAvailable ?? state.rowCount;
       state.status = 'ready';
-      const note = sampleNote(result);
-      if (note) ctx.note(note);
+      // Always set it, '' included: a later read that IS the whole table has
+      // to clear the sample warning of an earlier one, or the panel keeps
+      // saying "0 features, 1 file skipped" over a map full of features.
+      ctx.note(sampleNote(result) ?? '');
       emit();
     } catch (cause) {
       if (controller.signal.aborted || destroyed) return;
@@ -250,27 +294,65 @@ export function icebergRenderer(ctx) {
     }
   }
 
+  /**
+   * The session a control drives this layer with: `manager.handle(id)`.
+   * Everything on it is safe to call at any time; a read in flight is
+   * aborted by the next one.
+   *
+   * ONE object per renderer, not one per `handle()` call. A control
+   * subscribes through it and has to be able to tell "the same layer's
+   * session" from "a new renderer for a layer that was removed and added
+   * again" -- which is the documented way to retry a layer. A fresh facade
+   * each call makes those indistinguishable, so a panel either re-subscribes
+   * for ever or keeps a subscription to the renderer that is gone.
+   */
+  const session = {
+    get state() {
+      return { ...state };
+    },
+    /** The table itself, for a UI that wants more than the state carries. Null before the first read. */
+    get table() {
+      return table;
+    },
+    on(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    /** Time travel. An id the table does not have reads the current snapshot. */
+    setSnapshot(id) {
+      const next = id === null || id === undefined ? null : String(id);
+      if (next === state.snapshotId) return Promise.resolve();
+      state.snapshotId = table ? table.resolveSnapshotId(next) : next;
+      return load().catch(() => {});
+    },
+    /** Follow the map's view, or read from everywhere (bounded by the limit). */
+    setFollowView(on) {
+      const next = Boolean(on);
+      if (next === state.followView) return Promise.resolve();
+      state.followView = next;
+      if (next) wireMoveEnd();
+      else unwireMoveEnd();
+      return load().catch(() => {});
+    },
+    /** Read again: after a failure, or to pick up a new view. */
+    refresh: () => load().catch(() => {}),
+    retry: () => load().catch(() => {}),
+  };
+
   return {
     async add(mapState) {
       addPlan(ctx.map, plan, mapState);
-      await load({ first: true });
-      if (state.followView && !onMoveEnd) {
-        onMoveEnd = () => {
-          if (destroyed) return;
-          clearTimeout(timer);
-          timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
-        };
-        ctx.map.on('moveend', onMoveEnd);
-      }
+      // A basemap change brings us back here with the features already in
+      // hand (see `setData`): re-adding the plan has redrawn them, and
+      // reading the table again over the network would buy nothing.
+      if (!loaded) await load({ first: true });
+      if (state.followView) wireMoveEnd();
     },
     remove() {
       destroyed = true;
       clearTimeout(timer);
       reading?.abort();
-      if (onMoveEnd) {
-        ctx.map.off('moveend', onMoveEnd);
-        onMoveEnd = null;
-      }
+      unwireMoveEnd();
       if (!localRef) table?.close?.();
       table = null;
       listeners.clear();
@@ -282,63 +364,13 @@ export function icebergRenderer(ctx) {
       destroyed = true;
       clearTimeout(timer);
       reading?.abort();
-      if (onMoveEnd) {
-        ctx.map.off('moveend', onMoveEnd);
-        onMoveEnd = null;
-      }
+      unwireMoveEnd();
       if (!localRef) table?.close?.();
       table = null;
     },
     setVisible: (visible) => setPlanVisible(ctx.map, plan, visible),
     setOpacity: (opacity) => setPlanOpacity(ctx.map, plan, opacity),
     styleLayerIds: () => plan.layers.map((l) => l.id),
-
-    /**
-     * The session a control drives this layer with: `manager.handle(id)`.
-     * Everything on it is safe to call at any time; a read in flight is
-     * aborted by the next one.
-     */
-    handle: () => ({
-      get state() {
-        return { ...state };
-      },
-      /** The table itself, for a UI that wants more than the state carries. Null before the first read. */
-      get table() {
-        return table;
-      },
-      on(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      /** Time travel. An id the table does not have reads the current snapshot. */
-      setSnapshot(id) {
-        const next = id === null || id === undefined ? null : String(id);
-        if (next === state.snapshotId) return Promise.resolve();
-        state.snapshotId = table ? table.resolveSnapshotId(next) : next;
-        return load().catch(() => {});
-      },
-      /** Follow the map's view, or read from everywhere (bounded by the limit). */
-      setFollowView(on) {
-        const next = Boolean(on);
-        if (next === state.followView) return Promise.resolve();
-        state.followView = next;
-        if (next && !onMoveEnd) {
-          onMoveEnd = () => {
-            if (destroyed) return;
-            clearTimeout(timer);
-            timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
-          };
-          ctx.map.on('moveend', onMoveEnd);
-        }
-        if (!next && onMoveEnd) {
-          ctx.map.off('moveend', onMoveEnd);
-          onMoveEnd = null;
-        }
-        return load().catch(() => {});
-      },
-      /** Read again: after a failure, or to pick up a new view. */
-      refresh: () => load().catch(() => {}),
-      retry: () => load().catch(() => {}),
-    }),
+    handle: () => session,
   };
 }

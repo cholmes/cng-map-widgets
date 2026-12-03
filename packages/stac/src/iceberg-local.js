@@ -380,6 +380,8 @@ export async function localIcebergSource(input, options = {}) {
   }
 
   let metadata = drop.doc;
+  /** The metadata file's own text, kept so a reader can parse it losslessly (see below). */
+  let metadataText = null;
   if (!metadata) {
     let text;
     try {
@@ -387,6 +389,7 @@ export async function localIcebergSource(input, options = {}) {
     } catch (cause) {
       throw notATable(`"${drop.metadata.path}" could not be read.`, { path: drop.metadata.path, cause });
     }
+    metadataText = text;
     try {
       metadata = JSON.parse(text);
     } catch (cause) {
@@ -474,6 +477,15 @@ export async function localIcebergSource(input, options = {}) {
 
   return {
     metadata,
+    // `metadata` above was parsed with `JSON.parse`, which is LOSSY for an
+    // Iceberg table: a 64-bit snapshot id is written as a bare JSON number,
+    // and `7026158470797148354` comes back as `7026158470797148000` -- so
+    // time travel asked icebird for a snapshot that does not exist (seen in
+    // the browser, 2026-12-03). The fields this module reads are not at
+    // risk, so the shape tests above stand; a READER is handed the text as
+    // well and parses it with icebird's own `parseIcebergJson`, which keeps
+    // such a literal as a BigInt. `openIcebergTableWith` prefers it.
+    metadataText,
     // An http(s) `location` is the table's real address, so the rest of it can
     // be read remotely and the layer has a stable identity. Otherwise there is
     // no URL to give: `local:<folder>` is a LABEL, never fetched -- every read

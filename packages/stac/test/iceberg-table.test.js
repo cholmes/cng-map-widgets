@@ -1,0 +1,1331 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseIcebergJson } from 'icebird/src/json.js';
+import { clearIcebirdModules, loadIcebird, setIcebirdModules, ICEBIRD_MODULES, ICEBIRD_REQUIRED_EXPORTS, ICEBIRD_URLS } from '../src/icebird-loader.js';
+import {
+  DEFAULT_FEATURE_LIMIT,
+  boxesIntersect,
+  decodeGeoBound,
+  geometryBbox,
+  openIcebergTable,
+  openIcebergTableWith,
+  settleIntegers,
+  splitMetadataUrl,
+} from '../src/iceberg-table.js';
+
+// Everything here is offline but the last test. icebird is injected (the seam
+// a bundled host and Node both use), so the class can be driven over a
+// synthetic table: three snapshots, two schemas, data files whose manifest
+// bounds are chosen to make pruning visible.
+
+// --- splitMetadataUrl ------------------------------------------------------
+
+test('splitMetadataUrl: the layout every Iceberg writer produces', () => {
+  assert.deepEqual(splitMetadataUrl('https://h/a/b/t/metadata/v4.metadata.json'), {
+    tableUrl: 'https://h/a/b/t',
+    metadataFileName: 'v4.metadata.json',
+  });
+  // DuckDB names the file after a UUID; iceberg-go after a version number.
+  assert.deepEqual(splitMetadataUrl('https://h/t/metadata/b4b63c08-0183-4cdc-9f8b-d257f668c972.metadata.json'), {
+    tableUrl: 'https://h/t',
+    metadataFileName: 'b4b63c08-0183-4cdc-9f8b-d257f668c972.metadata.json',
+  });
+  assert.deepEqual(splitMetadataUrl('https://h/t/metadata/v4.metadata.json.gz'), { tableUrl: 'https://h/t', metadataFileName: 'v4.metadata.json.gz' });
+  assert.deepEqual(splitMetadataUrl('http://h/t/metadata/V4.METADATA.JSON'), { tableUrl: 'http://h/t', metadataFileName: 'V4.METADATA.JSON' });
+  // A table may itself be called `metadata`; the LAST such folder wins.
+  assert.deepEqual(splitMetadataUrl('https://h/metadata/t/metadata/v1.metadata.json'), { tableUrl: 'https://h/metadata/t', metadataFileName: 'v1.metadata.json' });
+});
+
+for (const [name, url] of [
+  ['a query string (icebird joins paths, so a query would land mid-URL)', 'https://h/t/metadata/v4.metadata.json?x=1'],
+  ['a fragment', 'https://h/t/metadata/v4.metadata.json#top'],
+  ['no metadata/ folder', 'https://h/t/v4.metadata.json'],
+  ['a file that is not metadata.json', 'https://h/t/metadata/version-hint.text'],
+  ['a directory', 'https://h/t/metadata/'],
+  ['an s3 address a browser cannot fetch', 's3://bucket/t/metadata/v4.metadata.json'],
+  ['a file address', 'file:///Users/me/t/metadata/v4.metadata.json'],
+  ['a bare path', '/t/metadata/v4.metadata.json'],
+  ['the empty string', ''],
+  ['not a string', 42],
+  ['null', null],
+]) {
+  test(`splitMetadataUrl: ${name} is refused`, () => {
+    assert.equal(splitMetadataUrl(url), null);
+  });
+}
+
+// --- geometryBbox / boxesIntersect -----------------------------------------
+
+for (const [name, geometry, expected] of [
+  ['a point', { type: 'Point', coordinates: [-80.4, 36.1] }, [-80.4, 36.1, -80.4, 36.1]],
+  ['a line', { type: 'LineString', coordinates: [[0, 0], [2, 5], [-1, 3]] }, [-1, 0, 2, 5]],
+  ['a polygon with a hole', { type: 'Polygon', coordinates: [[[0, 0], [4, 0], [4, 4], [0, 0]], [[1, 1], [2, 1], [2, 2], [1, 1]]] }, [0, 0, 4, 4]],
+  ['a multipolygon', { type: 'MultiPolygon', coordinates: [[[[0, 0], [1, 1], [0, 0]]], [[[8, -2], [9, 3], [8, -2]]]] }, [0, -2, 9, 3]],
+  ['a point with a z ordinate', { type: 'Point', coordinates: [5, 6, 700] }, [5, 6, 5, 6]],
+]) {
+  test(`geometryBbox: ${name}`, () => {
+    assert.deepEqual(geometryBbox(geometry), expected);
+  });
+}
+
+test('geometryBbox: a GeometryCollection merges its members\' boxes', () => {
+  const box = geometryBbox({
+    type: 'GeometryCollection',
+    geometries: [
+      { type: 'Point', coordinates: [-10, 0] },
+      { type: 'LineString', coordinates: [[0, 5], [3, 9]] },
+    ],
+  });
+  assert.deepEqual(box, [-10, 0, 3, 9]);
+});
+
+test('geometryBbox: an empty collection, an empty geometry and nothing at all are all null', () => {
+  // Null means "cannot be ruled out", which is how the caller treats it: the
+  // row is kept rather than dropped.
+  assert.equal(geometryBbox({ type: 'GeometryCollection', geometries: [] }), null);
+  assert.equal(geometryBbox({ type: 'Polygon', coordinates: [] }), null);
+  assert.equal(geometryBbox({ type: 'Point' }), null);
+  assert.equal(geometryBbox(null), null);
+});
+
+test('geometryBbox: a collection whose only drawable member has a box still yields it', () => {
+  const box = geometryBbox({
+    type: 'GeometryCollection',
+    geometries: [{ type: 'Point' }, { type: 'Point', coordinates: [1, 2] }],
+  });
+  assert.deepEqual(box, [1, 2, 1, 2]);
+});
+
+test('boxesIntersect: overlapping, containing, touching and disjoint', () => {
+  const a = [0, 0, 10, 10];
+  assert.equal(boxesIntersect(a, [5, 5, 15, 15]), true, 'overlapping');
+  assert.equal(boxesIntersect(a, [2, 2, 3, 3]), true, 'contained');
+  assert.equal(boxesIntersect([2, 2, 3, 3], a), true, 'containing');
+  // Touching counts: a feature exactly on the view's edge is in view.
+  assert.equal(boxesIntersect(a, [10, 10, 20, 20]), true, 'touching at a corner');
+  assert.equal(boxesIntersect(a, [-5, 0, 0, 10]), true, 'touching along an edge');
+  assert.equal(boxesIntersect(a, [11, 0, 20, 10]), false, 'east of it');
+  assert.equal(boxesIntersect(a, [0, 11, 10, 20]), false, 'north of it');
+  assert.equal(boxesIntersect(a, [-20, -20, -1, -1]), false, 'away entirely');
+});
+
+// --- decodeGeoBound --------------------------------------------------------
+
+/** An Iceberg geometry bound: little-endian float64 x, y, then any extra ordinates. */
+function bound(x, y, ...extra) {
+  const buffer = new ArrayBuffer(16 + extra.length * 8);
+  const view = new DataView(buffer);
+  view.setFloat64(0, x, true);
+  view.setFloat64(8, y, true);
+  extra.forEach((value, i) => view.setFloat64(16 + i * 8, value, true));
+  return new Uint8Array(buffer);
+}
+
+test('decodeGeoBound: the 16-byte x,y point an Iceberg v3 writer publishes', () => {
+  // Measured on the live fixtures: field 5's lower bound is
+  // ddaf39074fc665c0 18b2bad573fa3140 -> (-174.197…, 17.978…).
+  const bounds = [{ key: 5, value: bound(-174.197147, 17.97833) }];
+  const [x, y] = decodeGeoBound(bounds, 5);
+  assert.ok(Math.abs(x - -174.197147) < 1e-9, `x ${x}`);
+  assert.ok(Math.abs(y - 17.97833) < 1e-9, `y ${y}`);
+});
+
+test('decodeGeoBound: a bound with z (24 bytes) or z and m (32) still gives x and y', () => {
+  assert.deepEqual(decodeGeoBound([{ key: 5, value: bound(1, 2, 300) }], 5), [1, 2]);
+  assert.deepEqual(decodeGeoBound([{ key: 5, value: bound(1, 2, 300, 4) }], 5), [1, 2]);
+});
+
+test('decodeGeoBound: the bound is found by field id, not position', () => {
+  const bounds = [
+    { key: 1, value: bound(99, 99) },
+    { key: 5, value: bound(1, 2) },
+  ];
+  assert.deepEqual(decodeGeoBound(bounds, 5), [1, 2]);
+  assert.equal(decodeGeoBound(bounds, 4), null, 'a field with no bound published');
+});
+
+test('decodeGeoBound: a key that arrives as a BigInt still matches', () => {
+  // Avro longs reach JS as BigInt; comparing with === against a number would
+  // silently find no bound and stop every file being pruned.
+  assert.deepEqual(decodeGeoBound([{ key: 5n, value: bound(1, 2) }], 5), [1, 2]);
+});
+
+for (const [name, value] of [
+  ['too short to hold two float64s', new Uint8Array(12)],
+  ['empty', new Uint8Array(0)],
+  ['not bytes at all', 'MTIzNA=='],
+  ['a plain array', [1, 2]],
+  ['null', null],
+]) {
+  test(`decodeGeoBound: a bound that is ${name} gives null, so the file is kept`, () => {
+    // Conservative, like every pruning rule in these packages: a bound that
+    // cannot be read must never be read as "this file is empty".
+    assert.equal(decodeGeoBound([{ key: 5, value }], 5), null);
+  });
+}
+
+test('decodeGeoBound: no bounds published at all gives null', () => {
+  assert.equal(decodeGeoBound(undefined, 5), null);
+  assert.equal(decodeGeoBound([], 5), null);
+});
+
+test('decodeGeoBound: a NaN bound is treated as no bound', () => {
+  const nan = new Uint8Array(16).fill(0xff);
+  assert.equal(decodeGeoBound([{ key: 5, value: nan }], 5), null);
+});
+
+// --- settleIntegers --------------------------------------------------------
+
+const withProps = (...props) => props.map((properties) => ({ type: 'Feature', geometry: null, properties }));
+
+test('settleIntegers: a column of safe BigInts becomes numbers', () => {
+  const features = withProps({ pop: 1200n }, { pop: 350n });
+  settleIntegers(features, ['pop']);
+  assert.deepEqual(features.map((f) => f.properties.pop), [1200, 350]);
+  assert.equal(typeof features[0].properties.pop, 'number');
+});
+
+test('settleIntegers: one value past the safe range turns the WHOLE column into strings', () => {
+  // Mixing types in a column would break a MapLibre expression, and rounding
+  // the big one would quietly change an id.
+  const features = withProps({ id: 9007199254740993n }, { id: 7n }, { id: 42 });
+  settleIntegers(features, ['id']);
+  assert.deepEqual(features.map((f) => f.properties.id), ['9007199254740993', '7', '42']);
+});
+
+test('settleIntegers: a negative value past the safe range counts too', () => {
+  const features = withProps({ id: -9007199254740993n }, { id: 1n });
+  settleIntegers(features, ['id']);
+  assert.deepEqual(features.map((f) => f.properties.id), ['-9007199254740993', '1']);
+});
+
+test('settleIntegers: columns are decided one at a time', () => {
+  const features = withProps({ id: 9007199254740993n, pop: 5n }, { id: 1n, pop: 6n });
+  settleIntegers(features, ['id', 'pop']);
+  assert.deepEqual(features[0].properties, { id: '9007199254740993', pop: 5 });
+});
+
+test('settleIntegers: strings and floats in a settled column are left alone', () => {
+  const features = withProps({ v: 9007199254740993n }, { v: 'already text' }, { v: 1.5 });
+  settleIntegers(features, ['v']);
+  assert.deepEqual(features.map((f) => f.properties.v), ['9007199254740993', 'already text', 1.5]);
+});
+
+test('settleIntegers: the result survives JSON.stringify', () => {
+  // AGENTS.md pitfall 5: one BigInt anywhere makes JSON.stringify THROW, and
+  // a GeoJSON source is serialised on its way to MapLibre.
+  const features = withProps({ id: 10n, big: 9007199254740993n });
+  settleIntegers(features, ['id', 'big']);
+  assert.equal(JSON.parse(JSON.stringify(features))[0].properties.big, '9007199254740993');
+});
+
+// --- the table, over an injected fake icebird ------------------------------
+
+const GEOM_FIELD_ID = 5;
+
+/** Two schemas: the table renames a column and adds one, which is the schema-evolution case. */
+const SCHEMAS = [
+  {
+    'schema-id': 0,
+    fields: [
+      { id: 1, name: 'id', type: 'string' },
+      { id: 2, name: 'feature_name', type: 'string' },
+      { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' },
+    ],
+  },
+  {
+    'schema-id': 1,
+    fields: [
+      { id: 1, name: 'id', type: 'string' },
+      { id: 3, name: 'name', type: 'string' },
+      { id: 4, name: 'size_rank', type: 'long' },
+      { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry(EPSG:4269)' },
+    ],
+  },
+];
+
+const SNAPSHOTS = [
+  // No summary at all: a writer that published none must give nulls, not zeros.
+  { 'snapshot-id': 10, 'timestamp-ms': Date.UTC(2026, 0, 1), 'sequence-number': 1, 'schema-id': 0 },
+  { 'snapshot-id': 20, 'timestamp-ms': Date.UTC(2026, 0, 2), 'sequence-number': 2, 'schema-id': 0, summary: { operation: 'append', 'total-records': '100', 'total-data-files': '1' } },
+  // Merge-on-read: 200 written, 20 hidden by position deletes -> 180 live.
+  { 'snapshot-id': 30, 'timestamp-ms': Date.UTC(2026, 0, 3), 'sequence-number': 3, 'schema-id': 0, summary: { operation: 'overwrite', 'total-records': '200', 'total-position-deletes': '20', 'total-data-files': '2' } },
+  // Equality deletes hide rows by value and the summary cannot say how many.
+  { 'snapshot-id': 40, 'timestamp-ms': Date.UTC(2026, 0, 4), 'sequence-number': 4, 'schema-id': 1, summary: { operation: 'delete', 'total-records': '300', 'total-equality-deletes': '5', 'total-data-files': '3' } },
+];
+
+function metadataDoc(patch = {}) {
+  return {
+    'format-version': 3,
+    location: 'https://h/warehouse/t',
+    'current-schema-id': 1,
+    'current-snapshot-id': 40,
+    schemas: SCHEMAS,
+    snapshots: SNAPSHOTS,
+    'partition-specs': [{ 'spec-id': 0, fields: [] }],
+    ...patch,
+  };
+}
+
+/** One data-file manifest entry, with the geometry bounds a v3 writer publishes. */
+function dataEntry(path, rows, bbox, bytes = 1000) {
+  return {
+    data_file: {
+      content: 0,
+      file_path: path,
+      record_count: BigInt(rows),
+      file_size_in_bytes: BigInt(bytes),
+      lower_bounds: bbox ? [{ key: GEOM_FIELD_ID, value: bound(bbox[0], bbox[1]) }] : [],
+      upper_bounds: bbox ? [{ key: GEOM_FIELD_ID, value: bound(bbox[2], bbox[3]) }] : [],
+    },
+  };
+}
+
+/** A resolver that serves zero-filled bytes and records every read. */
+function fakeResolver() {
+  const reads = [];
+  return {
+    reads,
+    reader(path, byteLength) {
+      return Promise.resolve({
+        byteLength: byteLength ?? 1024,
+        slice(start, end) {
+          const stop = end ?? byteLength ?? 1024;
+          reads.push({ path, start, end: stop });
+          return Promise.resolve(new ArrayBuffer(Math.max(0, stop - start)));
+        },
+      });
+    },
+  };
+}
+
+const point = (x, y) => ({ type: 'Point', coordinates: [x, y] });
+
+/**
+ * An icebird stand-in. `rowsFor(opts)` returns the batches one data file
+ * yields; every read goes through the resolver it was handed, so the table's
+ * own request and byte counters move exactly as they would for real.
+ */
+function fakeIcebird({ dataEntries = [], deleteEntries = [], rowsFor = () => [], metadata = metadataDoc(), deleteMaps } = {}) {
+  const calls = { metadata: [], manifests: [], readDataFile: [], deleteMaps: [] };
+  const resolver = fakeResolver();
+  return {
+    calls,
+    resolver,
+    urlResolver: () => resolver,
+    // icebird's real parser: it keeps a 19-digit snapshot id as a BigInt,
+    // which is the whole reason this package does not use JSON.parse. A
+    // stand-in here would hide exactly the defect it exists for.
+    parseIcebergJson,
+    icebergMetadata: async (opts) => {
+      calls.metadata.push(opts);
+      // A real one reads the file; this records the read so a test can prove
+      // the dropped-file path never performs it.
+      const source = await opts.resolver.reader(`${opts.tableUrl}/metadata/${opts.metadataFileName}`, 9588);
+      await source.slice(0, 9588);
+      return metadata;
+    },
+    icebergManifests: async (opts) => {
+      calls.manifests.push(opts);
+      const source = await opts.resolver.reader('https://h/warehouse/t/metadata/snap-1.avro', 2000);
+      await source.slice(0, 2000);
+      return { fake: 'manifest list' };
+    },
+    splitManifestEntries: () => ({ dataEntries, deleteEntries }),
+    fetchDeleteMaps: async (entries) => {
+      calls.deleteMaps.push(entries);
+      return deleteMaps ?? { positionDeletesMap: new Map(), equalityDeleteGroups: [] };
+    },
+    async *readDataFile(opts) {
+      calls.readDataFile.push(opts);
+      const source = await opts.resolver.reader(opts.dataEntry.data_file.file_path, Number(opts.dataEntry.data_file.file_size_in_bytes));
+      await source.slice(0, 120);
+      for (const batch of rowsFor(opts)) yield batch;
+    },
+  };
+}
+
+/** Open a table over a fake icebird, through the dropped-file entry point (no metadata fetch). */
+async function tableWith(options = {}) {
+  const icebird = fakeIcebird(options);
+  setIcebirdModules(icebird);
+  try {
+    const table = await openIcebergTableWith(
+      { metadata: options.metadata ?? metadataDoc(), tableUrl: 'https://h/warehouse/t', resolver: icebird.resolver, url: 'https://h/warehouse/t/metadata/v4.metadata.json' },
+      options.tableOptions,
+    );
+    return { table, icebird };
+  } finally {
+    clearIcebirdModules();
+  }
+}
+
+// --- snapshots -------------------------------------------------------------
+
+test('snapshots: newest first, with the current one flagged', async () => {
+  const { table } = await tableWith();
+  assert.deepEqual(table.snapshots.map((s) => s.id), ['40', '30', '20', '10']);
+  assert.deepEqual(table.snapshots.map((s) => s.current), [true, false, false, false]);
+  assert.equal(table.currentSnapshotId, '40');
+  assert.equal(table.formatVersion, 3);
+  assert.equal(table.location, 'https://h/warehouse/t');
+});
+
+test('snapshots: a 64-bit id is carried as a string of digits', async () => {
+  // `2423705212070091269` is one of the live fixtures' ids; as a double it
+  // would come back as …1270 and select the wrong commit.
+  const big = '2423705212070091269';
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-snapshot-id': 2423705212070091269n,
+      snapshots: [{ 'snapshot-id': 2423705212070091269n, 'timestamp-ms': Date.UTC(2026, 0, 1), 'sequence-number': 1, 'schema-id': 1 }],
+    }),
+  });
+  assert.equal(table.currentSnapshotId, big);
+  assert.equal(table.snapshots[0].id, big);
+  assert.equal(table.snapshots[0].current, true);
+});
+
+test('snapshots: the live row count is total-records minus the position deletes', async () => {
+  const { table } = await tableWith();
+  const byId = Object.fromEntries(table.snapshots.map((s) => [s.id, s]));
+  assert.equal(byId['30'].rows, 180, '200 written, 20 hidden by position deletes');
+  assert.equal(byId['30'].files, 2);
+  assert.equal(byId['30'].operation, 'overwrite');
+});
+
+test('snapshots: with equality deletes, total-records stands in -- the summary cannot say how many are hidden', async () => {
+  const { table } = await tableWith();
+  const snapshot = table.snapshots.find((s) => s.id === '40');
+  assert.equal(snapshot.rows, 300);
+  assert.equal(snapshot.operation, 'delete');
+});
+
+test('snapshots: a snapshot with no summary reports nulls, not zeros', async () => {
+  // Zero rows and "the writer did not say" are different facts, and only one
+  // of them should ever be printed as a count.
+  const { table } = await tableWith();
+  const snapshot = table.snapshots.find((s) => s.id === '10');
+  assert.equal(snapshot.rows, null);
+  assert.equal(snapshot.files, null);
+  assert.equal(snapshot.operation, null);
+});
+
+test('snapshots: the commit time is an ISO string, and a missing one is null', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({ snapshots: [...SNAPSHOTS, { 'snapshot-id': 50, 'sequence-number': 5, 'schema-id': 1 }] }),
+  });
+  assert.equal(table.snapshots.find((s) => s.id === '40').timestamp, '2026-01-04T00:00:00.000Z');
+  assert.equal(table.snapshots.find((s) => s.id === '50').timestamp, null);
+  assert.equal(table.snapshots.at(-1).id, '50', 'and it sorts last rather than first');
+});
+
+test('snapshots: a table with none at all is an empty list, not a throw', async () => {
+  const { table } = await tableWith({ metadata: metadataDoc({ snapshots: [], 'current-snapshot-id': null }) });
+  assert.deepEqual(table.snapshots, []);
+  assert.equal(table.currentSnapshotId, null);
+  assert.equal(table.rowCount(), null);
+});
+
+test('rowCount: the asked-for snapshot\'s live rows', async () => {
+  const { table } = await tableWith();
+  assert.equal(table.rowCount(), 300, 'the current snapshot by default');
+  assert.equal(table.rowCount('30'), 180);
+  assert.equal(table.rowCount('10'), null);
+});
+
+// --- resolveSnapshotId -----------------------------------------------------
+
+for (const [name, wanted] of [
+  ['an id the table no longer has', '999999'],
+  ['a word', 'latest'],
+  ['an empty string', ''],
+  ['null', null],
+  ['undefined', undefined],
+  ['a negative number', -1],
+]) {
+  test(`resolveSnapshotId: ${name} falls back to the current snapshot`, async () => {
+    // A STAC document can name a snapshot a re-upload dropped. A stale pin
+    // must not turn a readable table into an error.
+    const { table } = await tableWith();
+    assert.equal(table.resolveSnapshotId(wanted), '40');
+  });
+}
+
+test('resolveSnapshotId: an id the table has is kept, given as a string or a number', async () => {
+  const { table } = await tableWith();
+  assert.equal(table.resolveSnapshotId('20'), '20');
+  assert.equal(table.resolveSnapshotId(20), '20');
+  assert.equal(table.resolveSnapshotId(20n), '20');
+});
+
+// --- schema ----------------------------------------------------------------
+
+test('schema: a snapshot reads the columns IT was written with, not the current ones', async () => {
+  // The whole point of time travel on an evolving table: snapshot 20 predates
+  // the rename, and its features carry `feature_name`.
+  const { table } = await tableWith();
+  assert.deepEqual(table.schema({ snapshotId: '20' }).fields.map((f) => f.name), ['id', 'feature_name', 'geometry']);
+  assert.equal(table.schema({ snapshotId: '20' }).schemaId, 0);
+  assert.deepEqual(table.schema().fields.map((f) => f.name), ['id', 'name', 'size_rank', 'geometry']);
+  assert.equal(table.schema().schemaId, 1);
+});
+
+test('schema: a snapshot that names no schema, and an id the table lacks, both give the current schema', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({ snapshots: [{ 'snapshot-id': 60, 'timestamp-ms': Date.UTC(2026, 1, 1), 'sequence-number': 6 }], 'current-snapshot-id': 60 }),
+  });
+  assert.equal(table.schema({ snapshotId: '60' }).schemaId, 1);
+  assert.equal(table.schema({ snapshotId: 'nope' }).schemaId, 1);
+});
+
+test('schema: a format-v1 table\'s single `schema` is read', async () => {
+  const { table } = await tableWith({
+    metadata: {
+      'format-version': 1,
+      location: 'https://h/warehouse/t',
+      schema: { fields: [{ id: 1, name: 'g', type: 'geometry' }] },
+      snapshots: [],
+      'current-snapshot-id': null,
+    },
+  });
+  assert.deepEqual(table.schema().fields.map((f) => f.name), ['g']);
+  assert.equal(table.schema().geometry.name, 'g');
+});
+
+test('schema: the geometry column is the first geo column, or the one named', async () => {
+  const two = metadataDoc({
+    'current-schema-id': 7,
+    schemas: [
+      {
+        'schema-id': 7,
+        fields: [
+          { id: 1, name: 'id', type: 'string' },
+          { id: 2, name: 'centroid', type: 'geometry' },
+          { id: 3, name: 'outline', type: 'geography(EPSG:4326, spherical)' },
+        ],
+      },
+    ],
+    snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 7 }],
+    'current-snapshot-id': 1,
+  });
+  const { table } = await tableWith({ metadata: two });
+  assert.equal(table.schema().geometry.name, 'centroid', 'first in schema order');
+  assert.equal(table.schema({ geometryColumn: 'outline' }).geometry.name, 'outline');
+  assert.deepEqual(table.schema().geometryColumns, ['centroid', 'outline']);
+  // A name the snapshot does not have falls back rather than failing: the
+  // name may come from a STAC document describing another snapshot.
+  assert.equal(table.schema({ geometryColumn: 'nope' }).geometry.name, 'centroid');
+});
+
+test('schema: a geo type that names no CRS is OGC:CRS84, which is what the spec says it means', async () => {
+  const { table } = await tableWith();
+  assert.equal(table.schema({ snapshotId: '20' }).geometry.crs, 'OGC:CRS84');
+  assert.equal(table.schema().geometry.crs, 'EPSG:4269', 'and a declared one is carried as declared');
+  assert.equal(table.schema().fields.find((f) => f.name === 'id').crs, null, 'a non-geo column has no CRS');
+});
+
+test('schema: a nested column\'s type is reported by its kind', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 9,
+      schemas: [{ 'schema-id': 9, fields: [{ id: 1, name: 'bbox', type: { type: 'struct', fields: [] } }, { id: 2, name: 'g', type: 'geometry' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 9 }],
+      'current-snapshot-id': 1,
+    }),
+  });
+  assert.equal(table.schema().fields[0].type, 'struct');
+});
+
+// --- files -----------------------------------------------------------------
+
+test('files: every data file with its rows, bytes and manifest geometry bounds -- and no data file opened', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/warehouse/t/data/a.parquet', 2500, [-160, 18, -66, 61], 57892), dataEntry('https://h/warehouse/t/data/b.parquet', 1000, null, 1234)],
+  });
+  const got = await table.files();
+  assert.equal(got.files.length, 2);
+  assert.deepEqual(got.files[0], {
+    url: 'https://h/warehouse/t/data/a.parquet',
+    rows: 2500,
+    bytes: 57892,
+    bbox: [-160, 18, -66, 61],
+  });
+  assert.equal(got.files[1].bbox, null, 'a writer that published no bounds: the file can never be pruned');
+  assert.equal(got.rows, 3500);
+  assert.equal(got.hasDeletes, false);
+  assert.equal(icebird.calls.readDataFile.length, 0, 'the manifests answer this; the data files are not touched');
+});
+
+test('files: bounds are normalised, so a writer that swaps them cannot invert the box', async () => {
+  const swapped = dataEntry('https://h/d/a.parquet', 10, null);
+  swapped.data_file.lower_bounds = [{ key: GEOM_FIELD_ID, value: bound(10, 20) }];
+  swapped.data_file.upper_bounds = [{ key: GEOM_FIELD_ID, value: bound(-10, -20) }];
+  const { table } = await tableWith({ dataEntries: [swapped] });
+  assert.deepEqual((await table.files()).files[0].bbox, [-10, -20, 10, 20]);
+});
+
+test('files: a table with delete manifests says so', async () => {
+  const { table } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 5, null)], deleteEntries: [{ data_file: { content: 1 } }] });
+  assert.equal((await table.files()).hasDeletes, true);
+});
+
+test('files: the manifests are read once per snapshot, then cached', async () => {
+  const { table, icebird } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 5, null)] });
+  await table.files();
+  await table.files();
+  assert.equal(icebird.calls.manifests.length, 1, 'a snapshot picker that re-reads must not re-fetch');
+  await table.files({ snapshotId: '20' });
+  assert.equal(icebird.calls.manifests.length, 2, 'but another snapshot is another manifest list');
+  assert.equal(icebird.calls.manifests[1].snapshotId, 20n, 'icebird takes the id as a BigInt');
+  table.close();
+  await table.files();
+  assert.equal(icebird.calls.manifests.length, 3, 'close() drops the cache');
+});
+
+// --- features --------------------------------------------------------------
+
+/** Batches of `count` points, spread along a line from `x0` to `x1`. */
+function pointBatches(count, x0 = -100, x1 = -80, y = 40, per = 1000) {
+  const rows = Array.from({ length: count }, (_, i) => ({
+    geometry: point(x0 + ((x1 - x0) * i) / Math.max(1, count - 1), y),
+    id: `row-${i}`,
+    feature_name: `name-${i}`,
+  }));
+  const batches = [];
+  for (let at = 0; at < rows.length; at += per) batches.push(rows.slice(at, at + per));
+  return batches;
+}
+
+test('features: a plain read returns GeoJSON features and says it is the whole table', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 3, [-100, 40, -80, 40])],
+    rowsFor: () => pointBatches(3),
+  });
+  const out = await table.features({ fields: ['id'] });
+  assert.equal(out.type, 'FeatureCollection');
+  assert.equal(out.features.length, 3);
+  assert.equal(out.features[0].type, 'Feature');
+  assert.deepEqual(out.features[0].properties, { id: 'row-0' });
+  assert.equal(out.complete, true);
+  assert.equal(out.truncated, false);
+  assert.equal(out.reason, null);
+  assert.equal(out.limit, DEFAULT_FEATURE_LIMIT);
+  assert.equal(out.snapshotId, '40');
+  assert.equal(out.geometryColumn, 'geometry');
+  assert.equal(out.crs, 'EPSG:4269');
+  assert.equal(out.reprojectedFrom, null, 'NAD83 is lon/lat already');
+  assert.deepEqual(out.counts, {
+    features: 3,
+    rowsScanned: 3,
+    rowsAvailable: 3,
+    filesRead: 1,
+    filesSelected: 1,
+    filesTotal: 1,
+    filesPruned: 0,
+    outsideBbox: 0,
+    droppedFeatures: 0,
+  });
+});
+
+test('features: the limit is honoured, and the result says it is a sample', async () => {
+  // The one bug this widget could ship that nobody would notice: printing a
+  // limit as if it were the table's count.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 5000, [-100, 40, -80, 40])],
+    rowsFor: () => pointBatches(5000),
+  });
+  const out = await table.features({ limit: 10 });
+  assert.equal(out.features.length, 10);
+  assert.equal(out.complete, false);
+  assert.equal(out.truncated, true);
+  assert.match(out.reason, /the first 10 features of the table, stopped at the limit/);
+  assert.equal(out.counts.rowsAvailable, 5000, 'and how many there really are');
+});
+
+test('features: a limit that is exactly the table is not a sample', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 3, null)],
+    rowsFor: () => pointBatches(3),
+  });
+  const out = await table.features({ limit: 3 });
+  assert.equal(out.features.length, 3);
+  assert.equal(out.complete, true, 'every row was seen; nothing was cut');
+});
+
+test('features: a limit that is not a usable number falls back to the default', async () => {
+  const { table } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)], rowsFor: () => pointBatches(2) });
+  for (const limit of [0, -5, NaN, Infinity, 'ten', null]) {
+    assert.equal((await table.features({ limit })).limit, DEFAULT_FEATURE_LIMIT, String(limit));
+  }
+});
+
+test('features: files are read in order, and a file is not opened once the limit is reached', async () => {
+  // This is what makes a table of thousands of files cost two or three reads.
+  const { table, icebird } = await tableWith({
+    dataEntries: [
+      dataEntry('https://h/d/a.parquet', 10, null),
+      dataEntry('https://h/d/b.parquet', 10, null),
+      dataEntry('https://h/d/c.parquet', 10, null),
+    ],
+    rowsFor: () => pointBatches(10),
+  });
+  const out = await table.features({ limit: 15 });
+  assert.equal(out.features.length, 15);
+  assert.equal(out.counts.filesRead, 2, 'two files were enough');
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => c.dataEntry.data_file.file_path), ['https://h/d/a.parquet', 'https://h/d/b.parquet']);
+});
+
+test('features: a bbox prunes whole files by their manifest bounds, with no request for them', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [
+      dataEntry('https://h/d/east.parquet', 10, [-70, 40, -60, 45]),
+      dataEntry('https://h/d/west.parquet', 10, [-125, 32, -115, 42]),
+      dataEntry('https://h/d/unknown.parquet', 10, null),
+    ],
+    rowsFor: () => pointBatches(2, -120, -118, 35),
+  });
+  const out = await table.features({ bbox: [-124, 33, -116, 41] });
+  assert.equal(out.counts.filesTotal, 3);
+  assert.equal(out.counts.filesSelected, 2, 'the eastern file cannot hold a feature in view');
+  assert.equal(out.counts.filesPruned, 1);
+  assert.deepEqual(
+    icebird.calls.readDataFile.map((c) => c.dataEntry.data_file.file_path),
+    ['https://h/d/west.parquet', 'https://h/d/unknown.parquet'],
+    'a file with no published bounds is always read: it cannot be ruled out',
+  );
+});
+
+test('features: a row outside the bbox is counted, not drawn', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 4, null)],
+    rowsFor: () => [[{ geometry: point(-120, 35) }, { geometry: point(0, 0) }, { geometry: point(-119, 36) }, { geometry: point(50, 50) }]],
+  });
+  const out = await table.features({ bbox: [-124, 33, -116, 41] });
+  assert.equal(out.features.length, 2);
+  assert.equal(out.counts.outsideBbox, 2);
+  assert.equal(out.counts.rowsScanned, 4);
+});
+
+test('features: a bbox read reports the files it could not narrow', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => pointBatches(2, -120, -118, 35),
+  });
+  const out = await table.features({ bbox: [-124, 33, -116, 41] });
+  assert.equal(out.complete, true, 'everything that matches was found');
+  assert.match(out.reason, /1 of the files read publish no geometry bounds/);
+});
+
+test('features: a null geometry is a scanned row that draws nothing', async () => {
+  // A sparse column is normal, and it means a feature count can be lower
+  // than the row count with nothing wrong.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 3, null)],
+    rowsFor: () => [[{ geometry: null }, { geometry: point(1, 2) }, { geometry: undefined }]],
+  });
+  const out = await table.features();
+  assert.equal(out.features.length, 1);
+  assert.equal(out.counts.rowsScanned, 3);
+  assert.equal(out.counts.droppedFeatures, 0, 'a null geometry is not a DROPPED one: nothing failed');
+});
+
+test('features: with no bbox, the read is bounded to the rows the limit needs', async () => {
+  // The thing that keeps a 58-million-row single-file table cheap: hyparquet
+  // plans only the row groups that hold rows 0..limit. With a bbox a matching
+  // row can be anywhere, so the range stays open and the loop breaks instead.
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 58_352_900, [-180, -90, 180, 90])],
+    rowsFor: () => pointBatches(50),
+  });
+  await table.features({ limit: 50 });
+  assert.equal(icebird.calls.readDataFile[0].fileRowStart, 0);
+  assert.equal(icebird.calls.readDataFile[0].fileRowEnd, 50, 'not 58 million');
+
+  await table.features({ limit: 50, bbox: [-100, 30, -90, 40] });
+  assert.equal(icebird.calls.readDataFile[1].fileRowEnd, 58_352_900, 'a bbox read must be free to scan on');
+});
+
+test('features: the remaining-row bound shrinks as files fill the limit', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 100, null), dataEntry('https://h/d/b.parquet', 100, null)],
+    rowsFor: () => pointBatches(6),
+  });
+  await table.features({ limit: 10 });
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => c.fileRowEnd), [10, 4], 'the second file only needs four more');
+});
+
+test('features: only the geometry column and the fields asked for are read', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => pointBatches(2),
+  });
+  const out = await table.features({ fields: ['feature_name', 'geometry', 'gone'], snapshotId: '20' });
+  assert.deepEqual(icebird.calls.readDataFile[0].wantedColumns, ['geometry', 'feature_name']);
+  assert.deepEqual(out.missingFields, ['gone'], 'a column this snapshot does not have is reported, not fatal');
+  assert.deepEqual(out.features[0].properties, { feature_name: 'name-0' });
+});
+
+test('features: a column name that is the geometry column is not asked for twice', async () => {
+  const { table, icebird } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)], rowsFor: () => pointBatches(1) });
+  await table.features({ fields: ['geometry'] });
+  assert.deepEqual(icebird.calls.readDataFile[0].wantedColumns, ['geometry']);
+});
+
+test('features: properties carry scalars; a struct or a list is left out', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 11,
+      schemas: [
+        {
+          'schema-id': 11,
+          fields: [
+            { id: 1, name: 'n', type: 'long' },
+            { id: 2, name: 'flag', type: 'boolean' },
+            { id: 3, name: 'when', type: 'timestamp' },
+            { id: 4, name: 'bbox', type: { type: 'struct', fields: [] } },
+            { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' },
+          ],
+        },
+      ],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 11 }],
+      'current-snapshot-id': 1,
+    }),
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => [[{ geometry: point(1, 2), n: 7n, flag: true, when: new Date(Date.UTC(2026, 0, 1)), bbox: { xmin: 0 } }]],
+  });
+  const out = await table.features({ fields: ['n', 'flag', 'when', 'bbox'] });
+  assert.deepEqual(out.features[0].properties, { n: 7, flag: true, when: '2026-01-01T00:00:00.000Z' });
+});
+
+test('features: a column with an id past the safe range becomes text for the whole column', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => [[{ geometry: point(1, 2), size_rank: 9007199254740993n }, { geometry: point(3, 4), size_rank: 2n }]],
+  });
+  const out = await table.features({ fields: ['size_rank'] });
+  assert.deepEqual(out.features.map((f) => f.properties.size_rank), ['9007199254740993', '2']);
+  JSON.stringify(out); // a GeoJSON source is serialised; a BigInt here would throw
+});
+
+test('features: onFeatures is called with each file\'s features as they arrive', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null), dataEntry('https://h/d/b.parquet', 2, null)],
+    rowsFor: () => pointBatches(2),
+  });
+  const batches = [];
+  const out = await table.features({ onFeatures: (features) => batches.push(features.length) });
+  assert.deepEqual(batches, [2, 2]);
+  assert.equal(out.features.length, 4);
+});
+
+test('features: time travel reads the snapshot asked for, and reports it', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => pointBatches(2),
+  });
+  const out = await table.features({ snapshotId: '20' });
+  assert.equal(out.snapshotId, '20');
+  assert.equal(icebird.calls.manifests[0].snapshotId, 20n);
+  assert.equal(out.crs, 'OGC:CRS84', 'snapshot 20 predates the CRS being declared');
+});
+
+test('features: a table with no geometry column is refused, naming the columns it has', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 3,
+      schemas: [{ 'schema-id': 3, fields: [{ id: 1, name: 'id', type: 'string' }, { id: 2, name: 'n', type: 'long' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 3 }],
+      'current-snapshot-id': 1,
+    }),
+  });
+  await assert.rejects(
+    () => table.features(),
+    (err) => {
+      assert.equal(err.code, 'ICEBERG_NO_GEOMETRY');
+      assert.equal(err.retryable, false);
+      assert.deepEqual(err.context.columns, ['id', 'n']);
+      return true;
+    },
+  );
+});
+
+test('features: geometry that arrives as raw bytes is an error, not a drawn feature', async () => {
+  // hyparquet decodes a native GEOMETRY column to GeoJSON; WKB bytes mean
+  // something upstream changed, and guessing at them would draw nonsense.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => [[{ geometry: new Uint8Array([1, 1, 0, 0, 0]) }]],
+  });
+  await assert.rejects(
+    () => table.features(),
+    (err) => {
+      assert.equal(err.code, 'ICEBERG_READ_FAILED');
+      assert.equal(err.context.column, 'geometry');
+      return true;
+    },
+  );
+});
+
+test('features: a data file that cannot be read fails with the file named', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => {
+      throw new Error('Invalid typed array length');
+    },
+  });
+  await assert.rejects(
+    () => table.features(),
+    (err) => {
+      assert.equal(err.code, 'ICEBERG_READ_FAILED');
+      assert.equal(err.context.file, 'https://h/d/a.parquet');
+      assert.match(err.message, /Invalid typed array length/);
+      return true;
+    },
+  );
+});
+
+test('features: an aborted signal rejects with CANCELLED', async () => {
+  const { table } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)], rowsFor: () => pointBatches(2) });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => table.features({ signal: controller.signal }),
+    (err) => err.code === 'CANCELLED' && err.retryable === false,
+  );
+});
+
+test('features: a signal aborted while reading stops the read', async () => {
+  const controller = new AbortController();
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 10, null), dataEntry('https://h/d/b.parquet', 10, null)],
+    rowsFor: () => {
+      controller.abort();
+      return pointBatches(2);
+    },
+  });
+  await assert.rejects(() => table.features({ signal: controller.signal, limit: 100 }), (err) => err.code === 'CANCELLED');
+});
+
+test('features: the signal is handed to icebird too, so a read in flight can be cut off', async () => {
+  const controller = new AbortController();
+  const { table, icebird } = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)], rowsFor: () => pointBatches(2) });
+  await table.features({ signal: controller.signal });
+  assert.equal(icebird.calls.readDataFile[0].signal, controller.signal);
+});
+
+test('features: delete maps are fetched only for a table that has deletes', async () => {
+  const plain = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)], rowsFor: () => pointBatches(1) });
+  await plain.table.features();
+  assert.equal(plain.icebird.calls.deleteMaps.length, 0, 'a table with no delete files pays nothing');
+  assert.deepEqual(plain.icebird.calls.readDataFile[0].positionDeletesMap, new Map());
+
+  const positions = new Map([['https://h/d/a.parquet', [{ positions: new Set([1n]) }]]]);
+  const withDeletes = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    deleteEntries: [{ data_file: { content: 1, file_path: 'https://h/d/del.parquet' } }],
+    deleteMaps: { positionDeletesMap: positions, equalityDeleteGroups: [] },
+    rowsFor: () => pointBatches(1),
+  });
+  const out = await withDeletes.table.features();
+  assert.equal(out.hasDeletes, true);
+  assert.equal(withDeletes.icebird.calls.deleteMaps.length, 1);
+  assert.equal(withDeletes.icebird.calls.readDataFile[0].positionDeletesMap, positions, 'icebird applies them while reading');
+});
+
+test('features: rowLineage is on for a v3 table and off for a v2 one', async () => {
+  const three = await tableWith({ dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)], rowsFor: () => pointBatches(1) });
+  await three.table.features();
+  assert.equal(three.icebird.calls.readDataFile[0].rowLineage, true);
+
+  const two = await tableWith({
+    metadata: metadataDoc({ 'format-version': 2 }),
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => pointBatches(1),
+  });
+  await two.table.features();
+  assert.equal(two.icebird.calls.readDataFile[0].rowLineage, false);
+});
+
+test('features: a projected table is reprojected to lon/lat, and says what from', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 12,
+      schemas: [{ 'schema-id': 12, fields: [{ id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry(EPSG:3857)' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 12 }],
+      'current-snapshot-id': 1,
+    }),
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => [[{ geometry: point(0, 20037508.342789244) }]],
+  });
+  const out = await table.features();
+  assert.equal(out.crs, 'EPSG:3857');
+  assert.equal(out.reprojectedFrom, 'EPSG:3857');
+  const [lon, lat] = out.features[0].geometry.coordinates;
+  assert.equal(lon, 0);
+  assert.ok(Math.abs(lat - 85.05112877980659) < 1e-9, `lat ${lat}`);
+});
+
+test('features: a projected bbox is moved into the table\'s CRS before file bounds are compared', async () => {
+  // The bounds in a manifest are in the table's own CRS; moving the one view
+  // box into that CRS is both cheaper and the only correct direction.
+  const { table, icebird } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 12,
+      schemas: [{ 'schema-id': 12, fields: [{ id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry(EPSG:3857)' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 12 }],
+      'current-snapshot-id': 1,
+    }),
+    // Metres, not degrees: a degree-shaped comparison would prune both.
+    dataEntries: [dataEntry('https://h/d/near.parquet', 1, [-1e6, 4e6, -0.9e6, 4.1e6]), dataEntry('https://h/d/far.parquet', 1, [1.5e7, 1e6, 1.6e7, 1.1e6])],
+    rowsFor: () => [[{ geometry: point(-0.95e6, 4.05e6) }]],
+  });
+  const out = await table.features({ bbox: [-10, 33, -8, 35] });
+  assert.equal(out.counts.filesPruned, 1);
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => c.dataEntry.data_file.file_path), ['https://h/d/near.parquet']);
+  assert.equal(out.features.length, 1);
+});
+
+test('features: a CRS that cannot be resolved refuses the read rather than drawing near 0/0', async () => {
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 13,
+      schemas: [{ 'schema-id': 13, fields: [{ id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry(EPSG:2263)' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 13 }],
+      'current-snapshot-id': 1,
+    }),
+    dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)],
+    rowsFor: () => pointBatches(1),
+    tableOptions: { crsDefinitions: {} },
+  });
+  await assert.rejects(
+    () => table.features(),
+    // Either the CRS is refused outright, or proj4 could not be fetched to
+    // judge it (Node has no network imports): both are a refusal to draw.
+    (err) => ['ICEBERG_CRS_UNSUPPORTED', 'NETWORK'].includes(err.code),
+  );
+});
+
+test('features: a bbox that is not four numbers is ignored rather than pruning everything', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, [-100, 40, -80, 40])],
+    rowsFor: () => pointBatches(2),
+  });
+  for (const bbox of [[1, 2], 'everywhere', null, {}]) {
+    const out = await table.features({ bbox });
+    assert.equal(out.features.length, 2, JSON.stringify(bbox));
+    assert.equal(out.counts.filesPruned, 0);
+  }
+});
+
+test('features: the read reports the requests and bytes IT spent', async () => {
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null), dataEntry('https://h/d/b.parquet', 2, null)],
+    rowsFor: () => pointBatches(2),
+  });
+  const first = await table.features();
+  // The manifest list plus 120 bytes of each of the two data files. The
+  // manifest is read WHOLE and at the length the resolver reports (1024
+  // here), because the avro-deflate patch deliberately ignores the length
+  // hint icebird passes -- a manifest list can state one that is too short.
+  assert.equal(first.read.requests, 3);
+  assert.equal(first.read.bytes, 1024 + 120 + 120);
+  // On a table nothing has read yet, what the call spent IS everything the
+  // table has spent. That invariant is what makes `read` trustworthy as the
+  // cost of a first draw.
+  assert.deepEqual(first.read, table.stats);
+
+  const second = await table.features();
+  assert.equal(second.read.requests, 2, 'the manifests were cached; only the data files were read again');
+  assert.equal(second.read.bytes, 240);
+  assert.deepEqual(table.stats, { requests: 5, bytes: 1504 }, 'and the table totals both reads');
+});
+
+// --- the two entry points --------------------------------------------------
+
+test('openIcebergTableWith: metadata and a resolver straight in, with no metadata read', async () => {
+  // The dropped-file path: the document was read from a File, and fetching it
+  // again would be both wasteful and, for a local drop, impossible.
+  const icebird = fakeIcebird({ dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)] });
+  setIcebirdModules(icebird);
+  try {
+    const table = await openIcebergTableWith({ metadata: metadataDoc(), tableUrl: 'https://h/warehouse/t', resolver: icebird.resolver });
+    assert.equal(icebird.calls.metadata.length, 0);
+    assert.deepEqual(icebird.resolver.reads, [], 'nothing was fetched at all');
+    assert.equal(table.currentSnapshotId, '40');
+    assert.equal(table.tableUrl, 'https://h/warehouse/t');
+    assert.equal(table.metadataFileName, null);
+    assert.match(table.url, /\(dropped\)$/, 'and it says it has no metadata URL of its own');
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+test('openIcebergTableWith: metadataText keeps every digit of a 64-bit snapshot id, where JSON.parse does not', async () => {
+  // Measured in a real browser: Iceberg writes a snapshot id as a bare JSON
+  // number, and JSON.parse turns 7026158470797148354 into …148000 -- a
+  // snapshot the table does not have, so time travel silently asked for the
+  // wrong commit. icebird's own parser keeps the literal as a BigInt.
+  const id = '7026158470797148354';
+  const text = JSON.stringify(metadataDoc({ 'current-snapshot-id': 0, snapshots: [] }))
+    .replace('"current-snapshot-id":0', `"current-snapshot-id":${id}`)
+    .replace('"snapshots":[]', `"snapshots":[{"snapshot-id":${id},"timestamp-ms":1767225600000,"sequence-number":1,"schema-id":1}]`);
+  assert.notEqual(String(JSON.parse(text)['current-snapshot-id']), id, 'JSON.parse really does lose it');
+
+  const icebird = fakeIcebird();
+  setIcebirdModules(icebird);
+  try {
+    const fromText = await openIcebergTableWith({ metadataText: text, tableUrl: 'https://h/warehouse/t', resolver: icebird.resolver });
+    assert.equal(fromText.currentSnapshotId, id);
+    assert.equal(fromText.snapshots[0].id, id);
+    assert.equal(fromText.resolveSnapshotId(id), id, 'so the id a picker shows is one the table has');
+
+    // The same document through `metadata` (i.e. JSON.parse) is the defect.
+    const fromParsed = await openIcebergTableWith({ metadata: JSON.parse(text), tableUrl: 'https://h/warehouse/t', resolver: icebird.resolver });
+    assert.notEqual(fromParsed.currentSnapshotId, id);
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+test('openIcebergTableWith: metadataText that is not JSON is refused as an invalid document', async () => {
+  const icebird = fakeIcebird();
+  setIcebirdModules(icebird);
+  try {
+    await assert.rejects(
+      () => openIcebergTableWith({ metadataText: '<!doctype html><title>404</title>', tableUrl: 'https://h/t', resolver: icebird.resolver }),
+      (err) => err.code === 'ICEBERG_INVALID_URL' && /could not be parsed/.test(err.message),
+    );
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+test('openIcebergTableWith: something that is not table metadata is refused', async () => {
+  setIcebirdModules(fakeIcebird());
+  try {
+    for (const metadata of [null, {}, { type: 'Collection' }, 'a string']) {
+      await assert.rejects(
+        () => openIcebergTableWith({ metadata, tableUrl: 'https://h/t', resolver: fakeResolver() }),
+        (err) => err.code === 'ICEBERG_INVALID_URL',
+        JSON.stringify(metadata),
+      );
+    }
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+test('openIcebergTable: one request -- the metadata.json -- and the table is ready', async () => {
+  const icebird = fakeIcebird({ dataEntries: [dataEntry('https://h/d/a.parquet', 1, null)] });
+  setIcebirdModules(icebird);
+  try {
+    const table = await openIcebergTable('https://h/warehouse/t/metadata/v4.metadata.json');
+    assert.equal(icebird.calls.metadata.length, 1);
+    assert.deepEqual(
+      { tableUrl: icebird.calls.metadata[0].tableUrl, metadataFileName: icebird.calls.metadata[0].metadataFileName },
+      { tableUrl: 'https://h/warehouse/t', metadataFileName: 'v4.metadata.json' },
+    );
+    assert.deepEqual(table.stats, { requests: 1, bytes: 9588 });
+    assert.equal(table.snapshots.length, 4, 'time travel, with no further request');
+    assert.equal(table.url, 'https://h/warehouse/t/metadata/v4.metadata.json');
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+test('openIcebergTable: a URL that is not a metadata.json is refused before icebird is even loaded', async () => {
+  // No modules are injected here: reaching icebird would throw something else.
+  clearIcebirdModules();
+  await assert.rejects(
+    () => openIcebergTable('https://h/warehouse/t/'),
+    (err) => {
+      assert.equal(err.code, 'ICEBERG_INVALID_URL');
+      assert.equal(err.retryable, false);
+      assert.equal(err.context.url, 'https://h/warehouse/t/');
+      assert.match(err.message, /\/metadata\/<file>\.metadata\.json/);
+      return true;
+    },
+  );
+});
+
+test('openIcebergTable: a metadata read that fails says which URL, retryably', async () => {
+  const icebird = fakeIcebird();
+  icebird.icebergMetadata = async () => {
+    throw new Error('HTTP 403');
+  };
+  setIcebirdModules(icebird);
+  try {
+    await assert.rejects(
+      () => openIcebergTable('https://h/t/metadata/v1.metadata.json'),
+      (err) => {
+        assert.equal(err.code, 'ICEBERG_READ_FAILED');
+        assert.equal(err.retryable, true, 'a 403 from a signed URL that expired is worth retrying');
+        assert.equal(err.context.url, 'https://h/t/metadata/v1.metadata.json');
+        assert.match(err.message, /HTTP 403/);
+        return true;
+      },
+    );
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+// --- the loader ------------------------------------------------------------
+
+test('setIcebirdModules: a module set missing a function is refused, naming it', () => {
+  const complete = Object.fromEntries(ICEBIRD_REQUIRED_EXPORTS.map((name) => [name, () => {}]));
+  for (const name of ICEBIRD_REQUIRED_EXPORTS) {
+    const { [name]: _dropped, ...partial } = complete;
+    assert.throws(
+      () => setIcebirdModules(partial),
+      (err) => {
+        assert.equal(err.code, 'ICEBERG_READER_UNAVAILABLE');
+        assert.equal(err.retryable, false);
+        assert.deepEqual(err.context.missing, [name]);
+        assert.match(err.message, new RegExp(name));
+        return true;
+      },
+    );
+  }
+  assert.throws(() => setIcebirdModules(undefined), (err) => err.code === 'ICEBERG_READER_UNAVAILABLE');
+  clearIcebirdModules();
+});
+
+test('loadIcebird: the four pinned URLs are fetched and flattened into one object', async () => {
+  // The CDN path cannot be exercised for real: Node has no network imports.
+  // `importer` is the seam that exists for exactly this.
+  clearIcebirdModules();
+  const asked = [];
+  // Built from the module map itself: when the set of names this package
+  // needs changes, the test follows rather than quietly asserting the old one.
+  const mods = Object.fromEntries(
+    Object.entries(ICEBIRD_MODULES).map(([path, names], i) => [ICEBIRD_URLS[i], Object.fromEntries(names.map((name) => [name, () => {}]))]),
+  );
+  const flat = await loadIcebird({
+    importer: (url) => {
+      asked.push(url);
+      return Promise.resolve(mods[url]);
+    },
+  });
+  assert.deepEqual(asked, [...ICEBIRD_URLS]);
+  for (const name of ICEBIRD_REQUIRED_EXPORTS) assert.equal(typeof flat[name], 'function', name);
+
+  const again = await loadIcebird({ importer: () => assert.fail('a successful load is remembered') });
+  assert.equal(again, flat);
+  clearIcebirdModules();
+});
+
+test('loadIcebird: a failed load is a retryable NETWORK error, and is NOT remembered', async () => {
+  // One CDN hiccup at the moment of the first open must not disable the
+  // feature for the life of the page.
+  clearIcebirdModules();
+  let attempts = 0;
+  const importer = (url) => {
+    attempts += 1;
+    if (attempts <= ICEBIRD_URLS.length) return Promise.reject(new Error('offline'));
+    return Promise.resolve(Object.fromEntries(ICEBIRD_REQUIRED_EXPORTS.map((name) => [name, () => {}])));
+  };
+  await assert.rejects(
+    () => loadIcebird({ importer }),
+    (err) => {
+      assert.equal(err.code, 'NETWORK');
+      assert.equal(err.retryable, true);
+      assert.deepEqual(err.context.urls, [...ICEBIRD_URLS]);
+      return true;
+    },
+  );
+  const flat = await loadIcebird({ importer });
+  assert.equal(typeof flat.readDataFile, 'function', 'the next call tried again');
+  clearIcebirdModules();
+});
+
+test('loadIcebird: a module that does not carry what this package needs is reported, not retried', async () => {
+  clearIcebirdModules();
+  await assert.rejects(
+    () => loadIcebird({ importer: () => Promise.resolve({}) }),
+    (err) => {
+      assert.equal(err.code, 'ICEBERG_READER_UNAVAILABLE');
+      assert.equal(err.retryable, false, 'the same version will fail the same way');
+      assert.deepEqual(err.context.missing, [...ICEBIRD_REQUIRED_EXPORTS]);
+      return true;
+    },
+  );
+  clearIcebirdModules();
+});
+
+test('loadIcebird: injected modules are returned without any import', async () => {
+  const injected = Object.fromEntries(ICEBIRD_REQUIRED_EXPORTS.map((name) => [name, () => {}]));
+  setIcebirdModules(injected);
+  try {
+    assert.equal(await loadIcebird({ importer: () => assert.fail('nothing should be fetched') }), injected);
+  } finally {
+    clearIcebirdModules();
+  }
+});
+
+// --- live ------------------------------------------------------------------
+// The one network-touching test in this file (the convention
+// packages/extract-core/test/integration.test.js sets), against the published
+// iceberg-go v3 fixtures. Skipped rather than failed when source.coop is
+// unreachable.
+
+const SNAPSHOTS_BASIC = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json';
+
+let networkOk = true;
+try {
+  const response = await fetch(SNAPSHOTS_BASIC);
+  networkOk = response.ok;
+} catch {
+  networkOk = false;
+}
+
+test('live: the snapshots_basic fixture reads end to end, with real icebird', { skip: networkOk ? false : 'data.source.coop unreachable' }, async () => {
+  const icebird = await import('icebird');
+  const { readDataFile } = await import('icebird/src/read.js');
+  const { splitManifestEntries } = await import('icebird/src/manifest.js');
+  const { fetchDeleteMaps } = await import('icebird/src/fetch.js');
+  setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
+  try {
+    const table = await openIcebergTable(SNAPSHOTS_BASIC);
+    assert.equal(table.formatVersion, 3);
+    assert.equal(table.snapshots.length, 3, 'three appends');
+    assert.equal(table.currentSnapshotId, '2423705212070091269');
+    assert.equal(table.rowCount(), 20000);
+    assert.equal(table.stats.requests, 1, 'one request opens a table');
+
+    const schema = table.schema();
+    assert.equal(schema.geometry.name, 'geometry');
+    assert.equal(schema.geometry.crs, 'OGC:CRS84', 'the type names no CRS, which the spec defines as lon/lat');
+    assert.deepEqual(schema.fields.map((f) => f.name), ['id', 'feature_name', 'feature_description', 'mainstem_id', 'geometry']);
+
+    // The manifests publish a bbox per data file, with nothing opened.
+    const { files } = await table.files();
+    assert.ok(files.length >= 1 && files.every((f) => f.rows > 0 && f.bytes > 0), JSON.stringify(files));
+    assert.ok(files.every((f) => f.bbox && f.bbox[0] >= -180 && f.bbox[2] <= -60), 'US dams, in lon/lat');
+
+    const out = await table.features({ limit: 50, fields: ['id', 'feature_name'] });
+    assert.equal(out.features.length, 50);
+    assert.equal(out.complete, false, '50 of 20,000 is a sample, and it must say so');
+    assert.equal(out.counts.rowsAvailable, 20000);
+    assert.equal(out.reprojectedFrom, null);
+    for (const feature of out.features) {
+      assert.equal(feature.geometry.type, 'Point');
+      const [lon, lat] = feature.geometry.coordinates;
+      assert.ok(lon >= -174.2 && lon <= -66.4, `lon ${lon}`);
+      assert.ok(lat >= 17.9 && lat <= 71.3, `lat ${lat}`);
+      assert.equal(typeof feature.properties.id, 'string');
+    }
+    JSON.stringify(out); // nothing in it is a BigInt
+
+    // Time travel: the first append holds a third of the rows.
+    const oldest = table.snapshots.at(-1);
+    const before = await table.features({ limit: 50, snapshotId: oldest.id });
+    assert.ok(oldest.rows < 20000, `the oldest snapshot holds ${oldest.rows}`);
+    assert.ok(before.counts.rowsAvailable < out.counts.rowsAvailable, `${before.counts.rowsAvailable} < ${out.counts.rowsAvailable}`);
+    assert.equal(before.snapshotId, oldest.id);
+    table.close();
+  } finally {
+    clearIcebirdModules();
+  }
+});

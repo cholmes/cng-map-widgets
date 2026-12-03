@@ -49,6 +49,11 @@ const ESM = `https://esm.sh/icebird@${ICEBIRD_VERSION}`;
 export const ICEBIRD_MODULES = Object.freeze({
   '': ['icebergMetadata', 'icebergManifests', 'urlResolver'],
   'src/read.js': ['readDataFile'],
+  // Iceberg writes a 64-bit snapshot id as a bare JSON number, and
+  // `JSON.parse` turns 7026158470797148354 into 7026158470797148000 -- a
+  // snapshot that does not exist. icebird's own parser keeps such a literal
+  // as a BigInt, and `openIcebergTableWith` uses it for a dropped file.
+  'src/json.js': ['parseIcebergJson'],
   'src/manifest.js': ['splitManifestEntries'],
   'src/fetch.js': ['fetchDeleteMaps'],
 });

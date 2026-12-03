@@ -259,14 +259,28 @@ export async function openIcebergTable(url, options = {}) {
  *
  * The local patches are applied here too, around the resolver given, so a
  * table whose recorded `location` is `s3://…` still maps onto `tableUrl`.
- * @param {{ metadata: Record<string, any>, tableUrl: string, resolver: any, url?: string }} parts
+ * `metadataText` is preferred over `metadata` when both are given, and it is
+ * what `localIcebergSource` returns: a metadata document that went through
+ * `JSON.parse` has already lost its 64-bit snapshot ids to double precision
+ * (`7026158470797148354` -> `...148000`, a snapshot the table does not
+ * have), so the text is re-parsed here with icebird's own BigInt-preserving
+ * parser.
+ * @param {{ metadata?: Record<string, any>, metadataText?: string|null, tableUrl: string, resolver: any, url?: string }} parts
  * @param {Object} [options] As `openIcebergTable`.
  */
-export async function openIcebergTableWith({ metadata, tableUrl, resolver: given, url }, options = {}) {
+export async function openIcebergTableWith({ metadata, metadataText, tableUrl, resolver: given, url }, options = {}) {
+  const icebirdModules = await loadIcebird();
+  if (typeof metadataText === 'string' && metadataText) {
+    try {
+      metadata = icebirdModules.parseIcebergJson(metadataText);
+    } catch (cause) {
+      throw invalid(`That Iceberg metadata document could not be parsed: ${cause?.message ?? cause}`, { url });
+    }
+  }
   if (!metadata || typeof metadata !== 'object' || !metadata['format-version']) {
     throw invalid('openIcebergTableWith() needs parsed Iceberg table metadata (a metadata.json document).', { url });
   }
-  const icebird = await loadIcebird();
+  const icebird = icebirdModules;
   const stats = { requests: 0, bytes: 0 };
   const { resolver, rebase } = patchedResolver(instrumentedResolver(given, stats), tableUrl);
   rebase.from = locationPrefix(metadata);
@@ -488,6 +502,43 @@ export class IcebergTable {
     };
   }
 
+  /**
+   * `[w, s, e, n]` in lon/lat covering every data file of a snapshot, from
+   * the manifests' own bounds -- so a map can frame a table before reading a
+   * row of it. Null when no file publishes bounds (an iceberg-go `geography`
+   * column is one: it publishes none), or when the table's CRS cannot be
+   * turned into lon/lat.
+   *
+   * It costs the manifests, which `features()` reads anyway and which are
+   * cached per snapshot, so asking for both is one round of reads.
+   * @param {{ snapshotId?: string|number|null, geometryColumn?: string }} [options]
+   */
+  async extent(options = {}) {
+    const snapshotId = this.resolveSnapshotId(options.snapshotId);
+    const { geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
+    if (!geometry) return null;
+    const { files } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
+    const boxes = files.map((f) => f.bbox).filter(Boolean);
+    if (!boxes.length) return null;
+    const box = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+    let transform = null;
+    try {
+      transform = await this._transformFor(geometry.crs);
+    } catch {
+      return null; // a CRS we cannot draw: `features()` is where that is reported
+    }
+    if (!transform) return box;
+    const corners = [
+      [box[0], box[1]],
+      [box[2], box[1]],
+      [box[2], box[3]],
+      [box[0], box[3]],
+    ].map((p) => transform.forward(p));
+    const xs = corners.map((p) => p[0]).filter(Number.isFinite);
+    const ys = corners.map((p) => p[1]).filter(Number.isFinite);
+    return xs.length === 4 && ys.length === 4 ? [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)] : null;
+  }
+
   async _transformFor(crs) {
     const key = String(crs ?? '');
     if (!this._transforms.has(key)) {
@@ -525,6 +576,11 @@ export class IcebergTable {
    * @param {(features: any[]) => void} [options.onFeatures] Called with each file's features as they arrive.
    */
   async features(options = {}) {
+    // Taken HERE, before the manifests: a first read's cost IS the manifest
+    // read plus the data files, and that is the number a UI shows for a first
+    // draw. Capturing it after `files()` reported a first draw as cheap as a
+    // cached one.
+    const before = { ...this._stats };
     const signal = options.signal;
     const stop = () => {
       if (signal?.aborted) throw new CngError('Iceberg read cancelled', 'CANCELLED', { retryable: false });
@@ -568,7 +624,6 @@ export class IcebergTable {
     let filesRead = 0;
     let droppedFeatures = 0;
     let outsideBbox = 0;
-    const before = { ...this._stats };
 
     for (const file of selected) {
       if (features.length >= limit) break;
