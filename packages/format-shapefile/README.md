@@ -61,13 +61,27 @@ no such limit, instead of a late refusal about memory. Past 4 GiB the
 writer refuses outright (`FORMAT_CAPABILITY`) rather than emit an
 unaddressable file.
 
-Measured, 359,409 rows × 60-vertex polygons → 401 MiB of `.shp.zip`, one
-child process per backend (`node packages/format-shapefile/test/memory.verify.mjs`):
+Measured, 60-vertex polygons, one child process per backend
+(`node packages/format-shapefile/test/memory.verify.mjs --mb N`):
 
-| backend | peak held (heap + arrayBuffers) | held / output |
+| output | temp file (= the OPFS path's shape) | heap |
 |---|---|---|
-| temp file (= the OPFS path's shape) | 68.7 MiB | **0.17×**, and flat — it does not grow with the output |
-| heap | 440.2 MiB | 1.10× |
+| 100 MiB | 68.1 MiB — 0.68× | — |
+| 200 MiB | 61.0 MiB — 0.30× | — |
+| 401 MiB | 66.2 and 135.8 MiB on two runs — 0.17×, 0.34× | 450.3 MiB — 1.12× |
+| 702 MiB | 130.9 MiB — 0.19× | 778.2 MiB — 1.11× |
+| 903 MiB | 80.9 MiB — 0.09× | — |
+
+Read the **ratio**, not the absolute figure: the spool path's peak sits in
+a 61–140 MiB band that does not track the output at all — it is how much
+garbage V8 lets accumulate between collections, which follows allocation
+throughput — so the ratio falls as the output grows, which is what
+`memoryFactor: 0` claims. The heap fallback's stays at ~1.1× by
+construction, which is why it declares 1.2. (An earlier version of this
+table quoted a single 401 MiB run as "68.7 MiB, flat"; the spread above is
+what repeating it actually gives, and the harness's own gate was tightened
+to match — a 128 MiB fixed allowance failed at two of these sizes on a
+writer behaving exactly as claimed.)
 
 In headless Chromium over the real OPFS spool, a 65 MiB download peaked
 at 9.5 MiB of `usedJSHeapSize` (0.15×) —

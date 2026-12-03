@@ -17,7 +17,7 @@
 // output, which is the whole point of the rewrite.
 
 import { createShapefileFormat, SPOOL_CAPABILITIES, MEMORY_CAPABILITIES } from '../src/shapefile-writer.js';
-import { execFileSync } from 'node:child_process';
+import { runTool } from './helpers/run-tool.js';
 import { createWriteStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -154,7 +154,9 @@ async function run(backend, { toDisk }) {
   let ogr = null;
   if (toDisk) {
     try {
-      const out = execFileSync('ogrinfo', ['-al', '-so', path], { maxBuffer: 1 << 24 }).toString();
+      // `runTool`, so a GDAL failure here says what GDAL said rather than
+      // just "Command failed".
+      const out = runTool('ogrinfo', ['-al', '-so', path]);
       ogr = {
         features: Number(out.match(/Feature Count: (\d+)/)?.[1] ?? -1),
         geometry: out.match(/Geometry: (\w+)/)?.[1] ?? null,
@@ -215,14 +217,37 @@ for (const backend of BACKENDS) {
 console.log('');
 const spool = results.find((r) => r.backend === 'node');
 if (spool) {
-  // The declared factor is 0: peak memory must not scale with the
-  // output. A fixed allowance covers the 1 MiB spool buffer, one batch of
-  // 2,000 decoded rows, and V8's own slack -- it is NOT a fraction of the
-  // output, which is the property under test.
-  const allowance = 128 * MIB;
-  const ok = spool.held < allowance;
-  console.log(`spool path declares memoryFactor ${SPOOL_CAPABILITIES.memoryFactor}: peak held ${fmt(spool.held)} ${ok ? '<' : '>='} ${fmt(allowance)} fixed allowance -- ${ok ? 'PASS' : 'FAIL'}`);
+  // The declared factor is 0: peak memory must not SCALE with the output.
+  // Two gates, because one is not enough on its own:
+  //
+  //  - an absolute ceiling, which is not a fraction of the output. It is
+  //    256 MiB and not the 128 MiB a first version of this used, because
+  //    128 sits inside the measurement's own noise: peak held is
+  //    dominated by how much garbage V8 lets accumulate between
+  //    collections, which tracks allocation THROUGHPUT rather than
+  //    retention. Measured on one machine, same build, five runs: 68.1
+  //    MiB at 100 MB of output, 61.0 at 200, 66.2 and 135.8 on two runs
+  //    at 400, 140.0 at 800, 80.9 at 900. A 128 MiB gate therefore failed
+  //    at two of the sizes this repo's own docs quote, on a writer that
+  //    is behaving exactly as claimed.
+  //
+  //  - the ratio, once the output is big enough for the fixed costs (a 1
+  //    MiB spool buffer, one 2,000-row batch, V8's slack) to be a small
+  //    part of it. This is the gate that actually discriminates: the heap
+  //    backend measures 1.1x and fails it by a factor of two, while the
+  //    spool path's ratio FALLS as the output grows, which is what
+  //    "does not scale with the output" means.
+  const allowance = 256 * MIB;
+  const ratio = spool.held / spool.bytes;
+  const ratioGate = spool.bytes > 256 * MIB ? 0.5 : null;
+  const ok = spool.held < allowance && (ratioGate === null || ratio < ratioGate);
+  console.log(
+    `spool path declares memoryFactor ${SPOOL_CAPABILITIES.memoryFactor}: peak held ${fmt(spool.held)} vs ${fmt(allowance)} allowance` +
+      (ratioGate === null ? ' (too small to judge the ratio)' : `, held/output ${ratio.toFixed(3)} vs ${ratioGate}`) +
+      ` -- ${ok ? 'PASS' : 'FAIL'}`,
+  );
   if (!ok) failed = true;
+  if (ratioGate === null) console.log(`        (run with --mb 600 or more for the ratio gate, which is the one that tells a spool from a heap)`);
 }
 const heap = results.find((r) => r.backend === 'memory');
 if (heap) {

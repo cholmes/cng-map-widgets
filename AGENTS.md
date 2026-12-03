@@ -653,7 +653,9 @@ older than 24 hours that OPFS is not holding a write lock on.
 writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
 a browser, a temp file in Node — and assembles the `.shp.zip` at `close()`,
 so it is `streaming: true` / `memoryFactor: 0` there, bounded by the 2 GiB
-above (measured: 68.7 MiB of peak memory for 401 MiB of output, flat).
+above (measured: a 61–140 MiB peak that does not track the output, so
+0.68× of 100 MiB falling to 0.09× of 903 MiB — read the ratio, not the
+figure; the absolute peak is V8's GC slack, not retention).
 Where OPFS is unusable the bodies stay in the heap and it declares
 `memoryFactor: 1.2`. Which one you get depends on a capability probe, so
 **call `probeShapefilePath()` from `@cngeo/format-shapefile` once at startup
