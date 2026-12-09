@@ -281,7 +281,7 @@ test('a dropped table folder maps every recorded path onto a dropped file (ch-ae
       },
     },
   });
-  assert.equal(source.tableUrl, 'https://data.source.coop/portolan-mirrors/iceberg-testbed/tables/ch-aerodromes');
+  assert.equal(source.tableUrl, 'https://data.source.coop/portolan-mirrors/iceberg-testbed/standalone/ch-aerodromes/table');
   assert.equal(source.metadata['format-version'], 3);
   assert.ok(source.local.bytes > 0);
 

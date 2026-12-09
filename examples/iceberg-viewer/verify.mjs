@@ -190,14 +190,13 @@ try {
     check('a catalog of catalogs is walked, across hosts', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length >= 17 && hosts.size === 2,
       `${state.tables.length} tables from ${hosts.size} publishers (${[...hosts].join(', ')})${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}`);
     const names = state.tables.map((t) => t.id);
-    check('it finds the testbed\'s ten single-snapshot tables', ['sandy-parcels', 'east-hampton-flood-zones', 'firms-detections-2025', 'census-blocks-ca', 'geoboundaries-adm0'].every((n) => names.includes(n)),
+    check('it finds the testbed\'s standalone tables', ['sandy-parcels', 'east-hampton-flood-zones', 'firms-detections-2025', 'census-blocks-ca', 'geoboundaries-adm0'].every((n) => names.includes(n)),
       names.filter((n) => !n.includes('_')).join(', '));
-    // `versioned/` publishes its collections ahead of its tables. Whichever
-    // state it is in, the walk must not fail -- it either lists the table or
-    // reports why it could not.
+    // Whichever state it is in, the walk must not fail -- it either lists
+    // the table or reports why it could not.
     const versioned = names.includes('airports-edits');
     check('a table whose files are not published yet is listed or skipped, never fatal', state.status === 'resolved',
-      versioned ? 'airports-edits is listed (its files 404 until uploaded; opening it says so)' : `not listed; skipped: ${state.skipped.map((x) => x.reason).join(', ') || 'none'}`);
+      versioned ? 'airports-edits is listed' : `not listed; skipped: ${state.skipped.map((x) => x.reason).join(', ') || 'none'}`);
 
     const list = await page.evaluate(() => [...document.querySelectorAll('.cng-ib-found li')].map((li) => li.textContent.trim()));
     check('the panel lists them to choose from', list.length === state.tables.length, `${list.length} rows in the panel`);
@@ -256,7 +255,7 @@ try {
     ['east-hampton-flood-zones', [-72.2, 41.0], 10],
   ]) {
     await page.evaluate(([lon, lat, z]) => window.DEMO.map.jumpTo({ center: [lon, lat], zoom: z }), [inside[0], inside[1], zoom]);
-    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/single-snapshot/${name}/collection.json`);
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/standalone/${name}/collection.json`);
     const layers = await until(() => {
       const list = window.DEMO.layers();
       if (!list.length) return null;
@@ -266,7 +265,7 @@ try {
     const id = layers[0].id;
     const session = await page.evaluate((layerId) => window.DEMO.session(layerId), id);
     const box = await page.evaluate((layerId) => window.DEMO.featureBbox(layerId), id);
-    const collection = await fetch(`${TESTBED}/single-snapshot/${name}/collection.json`).then((r) => r.json());
+    const collection = await fetch(`${TESTBED}/standalone/${name}/collection.json`).then((r) => r.json());
     const declared = collection.extent.spatial.bbox[0];
     const within = (point, b) => point[0] >= b[0] && point[0] <= b[2] && point[1] >= b[1] && point[1] <= b[3];
 
@@ -289,7 +288,7 @@ try {
   // DuckDB's, read over HTTPS from the same tables.
   {
     const EXPECTED = [970, 1722, 1631, 1631, 2290, 2290];
-    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/versioned/airports-edits/collection.json`);
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/standalone/airports-edits/collection.json`);
     const layers = await until(() => {
       const list = window.DEMO.layers();
       return list.length && list[0].status !== 'loading' ? list : null;
@@ -356,7 +355,7 @@ try {
   // three years at once.
   {
     await page.evaluate(() => window.DEMO.map.jumpTo({ center: [90.5, 22], zoom: 8 }));
-    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/versioned/mangrove-extent-annual/collection.json`);
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/standalone/mangrove-extent-annual/collection.json`);
     const layers = await until(() => {
       const list = window.DEMO.layers();
       if (!list.length) return null;
