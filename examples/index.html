@@ -161,6 +161,30 @@
   </div>
 
   <div class="card">
+    <img class="shot" src="address-search/screenshot.png" alt="A St. Louis street map with one parcel outlined, beside a result labelled INTERPOLATED that shows which parcel range it came from." loading="lazy" />
+    <div class="body">
+      <h3><a href="address-search/index.html">address-search</a></h3>
+      <p>
+        Street addresses, from a static file. The St. Louis gazetteer is 786,159 rows in one
+        35.7&nbsp;MB sorted Parquet, read entirely by HTTP range request — and it stores one row per
+        <em>run</em> of parcels, so <code>2108 Blair Ave</code> is not a row at all and does not even
+        sort near the <code>2106-2110 Blair Ave</code> row that answers it. The client probes the
+        plausible range starts and interpolates, showing its arithmetic. Also the other retries:
+        <code>4608 Saint Louis Ave</code> (alias), <code>Skinker Blvd</code> (directional),
+        <code>Olive Blvd</code> (suffix — and <em>not</em> Olivette).
+      </p>
+      <div class="links">
+        <a href="address-search/index.html">Open demo →</a>
+        <button class="srcbtn" data-src="address-search/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/geocoder-core</span>
+        <span class="pkg">@cngeo/maplibre</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <img class="shot" src="upload-demo/screenshot.png" alt="OpenLayers map showing Fiji's two antimeridian halves plus an uploaded orange polygon." loading="lazy" />
     <div class="body">
       <h3><a href="upload-demo/index.html">upload-demo</a></h3>
@@ -383,6 +407,7 @@
     <tr><td><code>node examples/geocoder-demo/verify-live.mjs 8000</code></td><td>ADM0, ADM1 and ADM2 all resolve against the published catalog, with real network timings.</td></tr>
     <tr><td><code>node examples/geocoder-demo/verify-progressive.mjs 8000</code></td><td><code>resolution: 'both'</code> returns early and upgrades <code>filterGeometry</code> in the background.</td></tr>
     <tr><td><code>node examples/geocoder-demo/verify-upgrade-display.mjs 8000</code></td><td><code>upgradeDisplay: true</code>: the "loading full detail…" notice, <code>cancelUpgrade()</code> keeping the simplified outline, and the un-cancelled outline swap (by vertex count) with no long task over budget.</td></tr>
+    <tr><td><code>node examples/address-search/verify.mjs 8000</code></td><td>A house number that exists only inside a published parcel range resolves and interpolates, the alias/directional/suffix retries each name themselves, a plain place query needs none of them, and <code>select()</code> yields a bbox-only <code>Area</code> from a catalog with no boundary assets.</td></tr>
     <tr><td><code>node examples/upload-demo/verify.mjs 8000</code></td><td>Antimeridian search + a repaired GeoJSON upload, both drawn through the OpenLayers adapter.</td></tr>
     <tr><td><code>node examples/download-demo/verify.mjs 8000</code></td><td>estimate() then a real GeoJSON <em>and</em> GeoParquet download of FTW Liechtenstein.</td></tr>
     <tr><td><code>node examples/firms-explorer/verify.mjs 8000</code></td><td>Collection-JSON resolution, partition pruning, and a real download from a 632M-row table.</td></tr>

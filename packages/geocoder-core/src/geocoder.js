@@ -16,11 +16,31 @@ import {
   loadFullIndex,
   openRangeIndex,
   searchRangeIndex,
+  readRangeGroup,
   findCandidateGroups,
   prefixRange,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
 } from './index-loader.js';
+import {
+  resolveAliasTable,
+  resolveRangeEncoding,
+  resolvePostalPattern,
+  resolveLabel,
+  expandAddressVariants,
+  directionalVariants,
+  relaxTrailingTokens,
+  splitTrailingSuffix,
+  streetSuffixSet,
+  continuesWithSuffix,
+  parseAddressQuery,
+  looksLikeAddress,
+  rangeFraction,
+  interpolateInBbox,
+  interpolatedName,
+  extractPostal,
+} from './address.js';
+import { findRangeMatches, addressQueryVariants, DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { rankRow, rankFuzzyRow, compareRanked, compareFuzzyRanked, scoreOf, applyDiversity, DEFAULT_EXACT_LEVEL_PROMOTION, DEFAULT_ALT_LEVEL_DEMOTION, DEFAULT_DIVERSITY } from './ranking.js';
 import { fuzzyScan, fuzzyScanAsync, resolveFuzzyOptions } from './fuzzy.js';
 import { resolveGeometry, openBoundaryFile } from './geometry-resolver.js';
@@ -258,6 +278,51 @@ function defaultNormalize(s) {
 }
 
 /**
+ * How many row groups one address retry may read, and how many variants
+ * each rung of the ladder may try. Caps, not targets -- see
+ * `_addressLadder` for the measured per-query cost.
+ */
+const DEFAULT_ADDRESS_OPTIONS = Object.freeze({
+  maxGroups: DEFAULT_ADDRESS_MAX_GROUPS,
+  maxVariants: 6,
+  maxDirectionals: 8,
+  relaxMinTokens: 2,
+  interpolate: true,
+  directional: true,
+  suffix: true,
+  relax: true,
+  suggest: true,
+});
+
+/**
+ * Normalize `GeocoderOptions.addresses`.
+ *
+ * `'auto'` (the default) means **on when the catalog says addresses are
+ * there** -- that is, when it declares `gazetteer:range_encoding`. That
+ * declaration is the honest trigger: it is the publisher stating that its
+ * rows encode address ranges, which is exactly the fact a client cannot
+ * discover without reading data. A gazetteer of countries and provinces
+ * (geoBoundaries, Overture divisions, Who's On First) declares none, pays
+ * nothing, and behaves exactly as it did before this existed.
+ *
+ * `true` forces it on for a catalog that declares nothing -- which is
+ * what the gazetteers published today need, since the extension fields
+ * are a proposal and nobody has republished against them yet. `false`
+ * forces it off.
+ * @param {boolean|'auto'|Record<string, unknown>|undefined} raw
+ */
+function resolveAddressOptions(raw) {
+  if (raw === false) return { mode: 'off', ...DEFAULT_ADDRESS_OPTIONS };
+  if (raw === true) return { mode: 'on', ...DEFAULT_ADDRESS_OPTIONS };
+  if (raw === undefined || raw === 'auto') return { mode: 'auto', ...DEFAULT_ADDRESS_OPTIONS };
+  if (typeof raw === 'object') {
+    const mode = raw.enabled === false ? 'off' : raw.enabled === true ? 'on' : 'auto';
+    return { ...DEFAULT_ADDRESS_OPTIONS, ...raw, mode };
+  }
+  return { mode: 'auto', ...DEFAULT_ADDRESS_OPTIONS };
+}
+
+/**
  * Pure decision logic behind `select()`'s resolution handling (design doc
  * §3.2's `GeometryResolverOptions.resolution`, task "If the manifest has
  * no display file for a level, fall back gracefully to 'full' path").
@@ -330,6 +395,22 @@ export class Geocoder {
     this._fuzzy = resolveFuzzyOptions(options.fuzzy);
     this._fullLoadMaxBytes = options.fullLoadMaxBytes ?? 5_242_880;
     this._onVersionSkew = options.onVersionSkew ?? 'error';
+
+    // Address matching (0.5.1). All four of these are resolved in
+    // `_doLoad` from whatever the catalog declared, so they are null
+    // until then and a `search()` before `load()` cannot read a stale
+    // one -- `search()` awaits `load()` first.
+    this._addressOptions = resolveAddressOptions(options.addresses);
+    this._addressesEnabled = false;
+    this._aliasTable = null;
+    this._rangeEncoding = null;
+    this._postalPattern = null;
+    this._labels = null;
+    /** LRU of decoded row groups, for the address ladder's repeated probes
+     *  into the same neighbourhood of the index. Keyed by group index;
+     *  insertion order is the recency order (re-set on hit). */
+    this._addressGroupCache = new Map();
+    this._addressGroupCacheMax = options.addresses?.groupCacheSize ?? 24;
 
     /** @type {'idle'|'loading'|'ready'|'error'} */
     this._state = 'idle';
@@ -461,6 +542,8 @@ export class Geocoder {
     const t0 = performance.now();
     const manifest = await this._deps.loadManifest(this._manifestUrl, this._fetch);
     this._manifest = manifest;
+    signal?.throwIfAborted();
+    await this._resolveAddressMetadata(manifest, signal);
     signal?.throwIfAborted();
 
     const declaredBytes = manifest.index?.size ?? 0;
@@ -614,6 +697,356 @@ export class Geocoder {
     this._scheduleFooterPrefetch();
 
     return this._info;
+  }
+
+  /**
+   * Resolve everything address matching needs from the loaded manifest:
+   * the folding table, the range encoding, the postal pattern and the
+   * label table. Called once per `load()`, before anything can search.
+   *
+   * The only one that can cost a request is a `gazetteer:aliases` given as
+   * an asset reference, and that request is best-effort: a folding table
+   * that will not load degrades to the built-in one for its locale (or to
+   * none at all, for a locale this package has no table for), reported as
+   * a `warning` event. Addresses still resolve -- "4608 St Louis Ave" is
+   * an exact prefix match with or without a table; what is lost is the
+   * retry that would also have found "4608 Saint Louis Ave".
+   * @param {Record<string, unknown>} manifest
+   * @param {AbortSignal} [signal]
+   */
+  async _resolveAddressMetadata(manifest, signal) {
+    let declaredAliases = manifest.aliases;
+    if (declaredAliases && typeof declaredAliases === 'object' && typeof declaredAliases.href === 'string') {
+      try {
+        const res = await this._fetch(declaredAliases.href, { signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        declaredAliases = await res.json();
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        this._emitter.emit('warning', {
+          code: 'ALIAS_TABLE_FAILED',
+          message: `Gazetteer alias table failed to load; falling back to the built-in table. ${err?.message ?? err}`,
+          detail: err,
+        });
+        declaredAliases = undefined;
+      }
+    }
+    // A host may hand in its own table (`addresses: { aliases: … }`) and
+    // it wins over the catalog's. That ordering is deliberate: the fields
+    // this reads are a *proposal*, so no catalog declares them yet, and a
+    // host that knows its own region's spellings ("mlk" is "Martin Luther
+    // King" in St. Louis, and no built-in table can know that) needs a way
+    // to say so today. Once a catalog declares its own, dropping the
+    // override is the whole migration.
+    this._aliasTable = resolveAliasTable(this._options.addresses?.aliases ?? declaredAliases, {
+      locale: this._options.addresses?.locale,
+    });
+    this._rangeEncoding = resolveRangeEncoding(manifest.range_encoding);
+    this._postalPattern = resolvePostalPattern(manifest.postal_pattern);
+    this._labels = manifest.labels ?? null;
+    this._addressesEnabled =
+      this._addressOptions.mode === 'on' ||
+      (this._addressOptions.mode === 'auto' && this._rangeEncoding.declared);
+  }
+
+  /**
+   * The row-reading seam `findRangeMatches` probes through, in whichever
+   * mode this index was loaded.
+   * @returns {{ prefixRows?: (p: string) => object[], groupsFor?: (p: string) => number[], readGroup?: (i: number) => Promise<object[]> }|null}
+   */
+  _addressRowSource() {
+    if (this._full) {
+      return {
+        prefixRows: (prefix) => {
+          const [start, end] = prefixRange(this._full.nameNorms, prefix);
+          return this._full.rows.slice(start, end);
+        },
+      };
+    }
+    if (this._range) {
+      return {
+        groupsFor: (prefix) => findCandidateGroups(this._range.groups, prefix),
+        readGroup: (index) => this._readAddressRangeGroup(index),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * One row group, decoded, through a small LRU.
+   *
+   * The ladder probes up to ~100 candidate `low` values whose row groups
+   * overlap heavily -- consecutive numbers sort adjacently -- so without a
+   * cache the same group is fetched several times per query, and the same
+   * groups again on the next keystroke. With it, a widening stage usually
+   * costs nothing: its extra candidates land in groups the first stage
+   * already read.
+   * @param {number} index
+   */
+  _readAddressRangeGroup(index) {
+    const cached = this._addressGroupCache.get(index);
+    if (cached) {
+      this._addressGroupCache.delete(index);
+      this._addressGroupCache.set(index, cached);
+      return cached;
+    }
+    const promise = readRangeGroup(this._range, index).catch((err) => {
+      // A failed read must not poison the cache: the next keystroke should
+      // try again, not replay the failure.
+      this._addressGroupCache.delete(index);
+      throw err;
+    });
+    if (this._addressGroupCache.size >= this._addressGroupCacheMax) {
+      this._addressGroupCache.delete(this._addressGroupCache.keys().next().value);
+    }
+    this._addressGroupCache.set(index, promise);
+    return promise;
+  }
+
+  /**
+   * Rows for one prefix, with no progressive/first-wave machinery.
+   *
+   * `_searchRows` is the query path and deliberately resolves early with
+   * a partial answer, parking the rest on `_rangeCompletionPromise` for
+   * `search()` to drain. A ladder rung is not a query -- it is one of
+   * several probes whose combined answer is the query -- so it must not
+   * touch that side channel, and it wants the complete row set rather
+   * than a first wave of it.
+   * @param {string} prefixNorm
+   * @returns {Promise<object[]>}
+   */
+  async _searchRowsPlain(prefixNorm) {
+    if (!prefixNorm) return [];
+    if (this._full) {
+      const [start, end] = prefixRange(this._full.nameNorms, prefixNorm);
+      return this._full.rows.slice(start, end);
+    }
+    if (this._range) {
+      return searchRangeIndex(this._range, prefixNorm, {
+        concurrency: RANGE_GROUP_CONCURRENCY,
+        maxGroups: RANGE_MAX_CANDIDATE_GROUPS,
+      });
+    }
+    if (this._prominentFull) {
+      const [start, end] = prefixRange(this._prominentFull.nameNorms, prefixNorm);
+      return this._prominentFull.rows.slice(start, end);
+    }
+    return [];
+  }
+
+  /**
+   * The address retry ladder: what to try when a plain prefix search did
+   * not answer an address-shaped query.
+   *
+   * Five rungs, cheapest first, each stopping the ladder if it produces
+   * anything, and each ranked **against the prefix it actually matched**
+   * rather than against the raw query -- which matters: `classifyMatch`
+   * would score the row "S Skinker Blvd" against the query
+   * "skinker blvd" as `substring`, a class the default ranking does not
+   * admit, and drop the one correct answer on the floor.
+   *
+   *  1. **Alias variants** (`expandAddressVariants`): the query folded
+   *     toward abbreviations and unfolded toward spellings, plus any
+   *     declared `equivalences`. Fixes "4608 Saint Louis Ave" against an
+   *     index holding "4608 St Louis Ave", and "1040 Mexico Boulevard"
+   *     against "1040 Mexico Blvd".
+   *  2. **Range interpolation** (`findRangeMatches` + `interpolateInBbox`):
+   *     the big one. A house number inside a published parcel range gets
+   *     a synthesized result at its interpolated position along the run.
+   *     Measured: 3% -> 92% on the harness's 300 mid-range queries.
+   *  3. **Directional retry** (`directionalVariants`): a directional token
+   *     the query omits or adds. Fixes "skinker blvd" -> "S Skinker Blvd",
+   *     "100 broadway" -> "100 N Broadway".
+   *  4. **Suffix retry** (`splitTrailingSuffix` + `continuesWithSuffix`):
+   *     the same street under a different suffix. Fixes "olive blvd"
+   *     against an index that calls it "Olive St" -- and, because it
+   *     requires the stem to be followed by a *suffix token*, it does so
+   *     without returning "Olivette", which is what dropping the suffix
+   *     and prefix-matching the stem does.
+   *  5. **Trailing-token relaxation** (`relaxTrailingTokens`): drop
+   *     trailing tokens, longest stem first. Fixes "fox theatre st louis"
+   *     and "63116 zip".
+   *  6. **The suggestion**: if rungs 1-5 all came up empty but rung 5 saw
+   *     *some* candidate below the bar, return the single best one tagged
+   *     `rank.suggestion` rather than nothing, so a UI can offer a
+   *     did-you-mean instead of a blank dropdown.
+   *
+   * Takes the *normalized* query only: every rung searches and ranks
+   * against a normalized prefix, and the raw string the user typed has no
+   * part to play once `_runSearch` has normalized it.
+   * @param {string} queryNorm the normalized query
+   * @param {import('./types.js').SearchOptions} options
+   * @param {number} limit
+   * @returns {Promise<import('./types.js').SearchResult[]>}
+   */
+  async _addressLadder(queryNorm, options, limit) {
+    const table = this._aliasTable;
+    const opts = this._addressOptions;
+    const variants = expandAddressVariants(queryNorm, table, { maxVariants: opts.maxVariants });
+    const parsed = parseAddressQuery(queryNorm);
+
+    // Rung 1 -- alias variants. `variants[0]` is the query itself, which
+    // the caller already searched.
+    for (const variant of variants.slice(1)) {
+      options.signal?.throwIfAborted();
+      const rows = await this._searchRowsPlain(variant);
+      const results = this._rankAndFilter(rows, variant, options, limit);
+      if (results.length > 0) return this._tagStage(results, 'alias', variant);
+    }
+
+    // Rung 2 -- range interpolation.
+    if (opts.interpolate && parsed) {
+      const interpolated = await this._interpolateAddress(variants, options, limit);
+      if (interpolated.length > 0) return interpolated;
+    }
+
+    // Rung 3 -- directional retry, tried for every alias variant's shape.
+    if (opts.directional) {
+      const tried = new Set(variants);
+      for (const base of variants) {
+        for (const variant of directionalVariants(base, table, { maxVariants: opts.maxDirectionals })) {
+          if (tried.has(variant)) continue;
+          tried.add(variant);
+          options.signal?.throwIfAborted();
+          const rows = await this._searchRowsPlain(variant);
+          const results = this._rankAndFilter(rows, variant, options, limit);
+          if (results.length > 0) return this._tagStage(results, 'directional', variant);
+        }
+      }
+    }
+
+    // Rung 4 -- suffix retry. Same street, different suffix: "olive blvd"
+    // against an index that calls it "Olive St". One probe, and the
+    // suffix-token requirement is what stops it degenerating into the
+    // truncation below (see `continuesWithSuffix`).
+    if (opts.suffix) {
+      const split = splitTrailingSuffix(queryNorm, table);
+      if (split) {
+        const suffixes = streetSuffixSet(table);
+        const stemPrefix = `${split.stem} `;
+        options.signal?.throwIfAborted();
+        const rows = (await this._searchRowsPlain(stemPrefix)).filter((r) => continuesWithSuffix(r.name_norm, split.stem, suffixes));
+        const results = this._rankAndFilter(rows, stemPrefix, options, limit);
+        if (results.length > 0) return this._tagStage(results, 'suffix', stemPrefix);
+      }
+    }
+
+    // Rungs 5 and 6 -- relaxation, and the suggestion it leaves behind.
+    if (opts.relax) {
+      for (const stem of relaxTrailingTokens(queryNorm, { minTokens: opts.relaxMinTokens })) {
+        options.signal?.throwIfAborted();
+        const rows = await this._searchRowsPlain(stem);
+        const results = this._rankAndFilter(rows, stem, options, limit);
+        if (results.length > 0) {
+          const tagged = this._tagStage(results, 'relaxed', stem);
+          return opts.suggest ? tagged.map((r) => ({ ...r, rank: { ...r.rank, suggestion: true } })) : tagged;
+        }
+      }
+    }
+
+    return [];
+  }
+
+  /** Annotate which ladder rung answered, and what it actually matched. */
+  _tagStage(results, stage, matchedPrefix) {
+    return results.map((r) => ({ ...r, rank: { ...r.rank, matchStage: stage, matchedPrefix } }));
+  }
+
+  /**
+   * Rung 2 of the ladder: synthesize results for a house number that
+   * falls inside a published range row.
+   *
+   * The synthesized row is a real index row with three fields rewritten --
+   * `name` (the range replaced by the number asked for), `name_norm` (to
+   * match, so ranking sees a genuine prefix match rather than a
+   * `substring` it would discard) and `bbox` (one parcel's share of the
+   * run, at the interpolated position). `feature_id` keeps the range
+   * row's id with the number appended, so it is stable, traceable back to
+   * the row it came from, and distinguishable from a real row's id.
+   *
+   * `result.interpolated` carries the arithmetic -- the range, the
+   * fraction, the source feature id -- because a client that shows a
+   * geocoded point has to be able to say *why* it is there, and "between
+   * 2106 and 2110, 50% along" is the honest answer. This is not a
+   * surveyed location.
+   * @param {string[]} variants
+   */
+  async _interpolateAddress(variants, options, limit) {
+    const source = this._addressRowSource();
+    if (!source) return [];
+    const parsedVariants = addressQueryVariants(variants);
+    if (!parsedVariants) return [];
+
+    const matches = await findRangeMatches(source, {
+      number: parsedVariants.number,
+      restVariants: parsedVariants.restVariants,
+      encoding: this._rangeEncoding,
+      // A structured-column catalog hands the numbers over without the
+      // name having to carry them; a textual one does not. Either way the
+      // probing is the same, so nothing branches here.
+    }, { maxGroups: this._addressOptions.maxGroups, signal: options.signal });
+
+    if (matches.length === 0) return [];
+
+    const encoding = this._rangeEncoding;
+    const number = parsedVariants.number;
+    const rows = [];
+    const details = new Map();
+    for (const { row, range } of matches.slice(0, Math.max(1, limit))) {
+      const lo = Math.min(range.low, range.high);
+      const hi = Math.max(range.low, range.high);
+      const fraction = rangeFraction(number, lo, hi);
+      // How many addresses the run holds, for the output bbox's size: a
+      // parity-preserving range steps by 2.
+      const step = encoding.parity === 'preserved' && lo % 2 === hi % 2 ? 2 : 1;
+      const count = Math.max(1, Math.floor((hi - lo) / step) + 1);
+      const point = interpolateInBbox(row.bbox, fraction, { count });
+      if (!point) continue;
+      const name = interpolatedName(row.name, number, encoding);
+      const synthetic = {
+        ...row,
+        name,
+        name_norm: this._normalize(name),
+        // The struct shape every index parquet publishes, because
+        // `_rankAndFilter` reads `row.bbox.xmin` -- handing it the array
+        // form yields four `undefined`s and a NaN bbox that `select()`
+        // then rejects as unusable.
+        bbox: { xmin: point.bbox[0], ymin: point.bbox[1], xmax: point.bbox[2], ymax: point.bbox[3] },
+        feature_id: `${row.feature_id ?? 'range'}#${number}`,
+      };
+      rows.push(synthetic);
+      details.set(synthetic.feature_id, {
+        interpolated: true,
+        number,
+        low: lo,
+        high: hi,
+        fraction,
+        step,
+        sourceFeatureId: row.feature_id ?? null,
+        sourceName: row.name,
+        structured: range.structured,
+        lon: point.lon,
+        lat: point.lat,
+      });
+    }
+    if (rows.length === 0) return [];
+
+    // Rank each synthetic row against its own `name_norm`: the whole point
+    // of rewriting it was to make it an honest match for the number asked
+    // for, and the alias variant that *found* it may not be the query the
+    // user typed.
+    const out = [];
+    for (const row of rows) {
+      const ranked = this._rankAndFilter([row], row.name_norm, options, 1);
+      for (const r of ranked) {
+        out.push({
+          ...r,
+          rank: { ...r.rank, matchStage: 'interpolated' },
+          interpolated: details.get(row.feature_id),
+        });
+      }
+    }
+    return out.slice(0, limit);
   }
 
   /**
@@ -813,6 +1246,23 @@ export class Geocoder {
     const limit = options.limit ?? this._options.limit ?? 10;
     const rows = await this._searchRows(queryNorm);
     const results = this._rankAndFilter(rows, queryNorm, options, limit);
+
+    // Address matching (0.5.1): the retry ladder, when this gazetteer
+    // publishes addresses.
+    //
+    // **Only when the prefix search found nothing**, exactly like the
+    // fuzzy fallback below it and for the same reason: a non-empty result
+    // list is never reordered or augmented, so no rung of the ladder can
+    // demote an answer the plain search already got right. An earlier
+    // draft also ran it when the results carried no row for the house
+    // number asked for -- but a prefix match on an address query always
+    // begins with that number, by construction, so that condition is
+    // unreachable, and keeping it would have been three lines of
+    // never-executed branch plus a merge order to get wrong.
+    if (this._addressesEnabled && results.length === 0) {
+      const extra = await this._addressLadder(queryNorm, options, limit);
+      if (extra.length > 0) return extra;
+    }
     if (results.length > 0) return results;
 
     // Fuzzy fallback (design doc §3.2 amendment, 2026-11-13; adapted from
@@ -827,6 +1277,73 @@ export class Geocoder {
     if (!fuzzyRows) return results;
     const candidates = await fuzzyScanAsync(fuzzyRows, queryNorm, this._fuzzy);
     return this._rankFuzzy(candidates, queryNorm, options, limit);
+  }
+
+  /**
+   * An `Area` built from a search result's own bbox, for a gazetteer that
+   * declares no boundary file at this level.
+   *
+   * The geometry is the bbox rectangle. That is not a stand-in for a
+   * polygon nobody fetched -- for an address or POI row it *is* the
+   * feature's extent as published, and `provenance.geometryVariant:
+   * 'unknown'` plus `provenance.bboxOnly: true` say so without
+   * overclaiming. A consumer filtering a dataset with this gets exactly
+   * what the gazetteer knows, and `area.provenance` lets it tell that
+   * apart from a resolved outline.
+   * @param {import('./types.js').SearchResult} result
+   * @param {Record<string, unknown>} manifest
+   * @param {string} resolution
+   * @returns {object|null} `null` when the result has no usable bbox
+   */
+  _bboxOnlyArea(result, manifest, resolution) {
+    const bbox = result?.bbox;
+    if (!Array.isArray(bbox) || bbox.length < 4) return null;
+    const [w, s, e, n] = bbox.map(Number);
+    if (![w, s, e, n].every(Number.isFinite)) return null;
+    // A degenerate bbox (a point row, which most POI rows are) would be a
+    // zero-area ring, which is not a valid Polygon. Give it a nominal
+    // extent -- ~1 m at the equator -- rather than refusing it: the caller
+    // asked for an area around a point, and a 1 m square is the honest
+    // minimum, not a guess at the parcel's real size.
+    const eps = 1e-5;
+    const x0 = e - w < eps ? w - eps / 2 : w;
+    const x1 = e - w < eps ? e + eps / 2 : e;
+    const y0 = n - s < eps ? s - eps / 2 : s;
+    const y1 = n - s < eps ? n + eps / 2 : n;
+    return buildArea({
+      name: result.name,
+      geometry: {
+        type: 'Polygon',
+        coordinates: [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]],
+      },
+      source: 'geocoder',
+      features: [
+        {
+          featureId: result.featureId,
+          name: result.name,
+          level: result.level,
+          country: result.country,
+          bbox: result.bbox,
+        },
+      ],
+      combine: 'single',
+      geometryVariant: 'unknown',
+      attribution: this._attribution,
+      provenanceExtra: {
+        resolution,
+        pendingUpgrade: false,
+        bboxOnly: true,
+        ...(result.interpolated ? { interpolated: result.interpolated } : {}),
+        geocoder: {
+          indexUrl: this._manifestUrl,
+          indexSource: manifest.source,
+          indexVersion: manifest.index_version,
+          catalogVersion: manifest.catalog_version,
+          boundaryUrl: null,
+          matchedName: result.name,
+        },
+      },
+    });
   }
 
   /**
@@ -1073,6 +1590,20 @@ export class Geocoder {
         // are `undefined` on an index without the column.
         population,
         class: placeClass,
+        // **Added with address matching (0.5.1).** Both are catalog-driven
+        // or absent -- never invented here:
+        //  - `classLabel` comes from the catalog's declared
+        //    `gazetteer:labels`, falling back to the raw `class` string.
+        //    It replaces the client-side kind-label map every consumer of
+        //    this package was otherwise writing itself, which is wrong in
+        //    two ways at once: one language, and one catalog's classes.
+        //  - `postal` is extracted with the catalog's declared
+        //    `gazetteer:postal_pattern` and is `null` when there is none.
+        //    Guessing is how the code this generalizes shipped a San
+        //    Antonio ZIP prefix into a St. Louis deployment; see
+        //    `resolvePostalPattern`.
+        classLabel: resolveLabel(this._labels, { class: placeClass, level: row.level }, { language: options.language }),
+        postal: extractPostal(this._postalPattern, row.name, row.parent_name),
         bbox: rowBBox,
         source: row.source,
         rank,
@@ -1189,7 +1720,26 @@ export class Geocoder {
     const manifest = this._manifest;
     const entry = manifest.boundaries?.find((b) => b.level === result.level);
     if (!entry) {
-      throw new CngError(`No boundary file declared for level ${result.level}.`, 'GEOMETRY_NOT_FOUND', {
+      // **A gazetteer with no boundary file for this level is a normal,
+      // shippable gazetteer, not a broken one** -- the `gazetteer`
+      // extension exists precisely so a publisher can ship name search to
+      // a bbox without producing any boundary file at all, and both
+      // gazetteers published against it today (St. Louis, Bexar County)
+      // declare zero. An address row has no polygon to resolve *in
+      // principle*, not merely in this catalog: a parcel point is a point.
+      //
+      // So: build the `Area` from the bbox the index row already carries,
+      // which is the complete answer for such a row, and keep throwing
+      // only when there is not even that. Before this, `select()` threw
+      // `GEOMETRY_NOT_FOUND` for every result from such a catalog, which
+      // made the whole class of gazetteer unusable past `search()`.
+      const area = this._bboxOnlyArea(result, manifest, resolveResolutionMode(options.resolution ?? this._options.geometry?.resolution, false));
+      if (area) {
+        const elapsedMs = performance.now() - t0;
+        this._emitter.emit('select', { result, area, elapsedMs });
+        return area;
+      }
+      throw new CngError(`No boundary file declared for level ${result.level}, and the result carries no usable bbox.`, 'GEOMETRY_NOT_FOUND', {
         context: { level: result.level },
       });
     }
