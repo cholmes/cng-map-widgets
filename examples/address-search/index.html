@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cng-map-widgets — street addresses from a published gazetteer</title>
+
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+
+<!--
+  Same import map as every other example: plain ESM, no build step.
+  hyparquet is NOT in it -- @cngeo/geocoder-core imports it from a pinned
+  CDN URL itself (packages/geocoder-core/src/cdn.js).
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "../../packages/spec/src/index.js",
+    "@cngeo/geocoder-core": "../../packages/geocoder-core/src/index.js",
+    "@cngeo/maplibre": "../../packages/maplibre/src/index.js"
+  }
+}
+</script>
+
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.45 system-ui, sans-serif; color: #15202b; }
+  #map { position: absolute; inset: 0 0 0 340px; }
+  #panel {
+    position: absolute; inset: 0 auto 0 0; width: 340px; overflow-y: auto;
+    background: #fff; border-right: 1px solid #d8dee4; padding: 14px 16px 24px; box-sizing: border-box;
+  }
+  h1 { font-size: 15px; margin: 0 0 4px; }
+  p.lede { margin: 0 0 14px; font-size: 12px; color: #55606b; }
+  label { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #55606b; margin-bottom: 4px; }
+  input[type=text] {
+    width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit;
+    border: 1px solid #c3ccd5; border-radius: 4px;
+  }
+  #status { font-size: 12px; color: #55606b; margin: 10px 0; min-height: 2.6em; }
+  #results { list-style: none; margin: 0; padding: 0; }
+  #results li { border-top: 1px solid #eceff2; padding: 8px 0; cursor: pointer; }
+  #results li:hover { background: #f6f8fa; }
+  .name { font-weight: 600; }
+  .meta { font-size: 11px; color: #6b7682; margin-top: 2px; }
+  .stage {
+    display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: .05em;
+    padding: 1px 5px; border-radius: 3px; background: #e8eef6; color: #2c4a73; margin-right: 5px;
+  }
+  .stage.interpolated { background: #e6f3ea; color: #22603a; }
+  .stage.suggestion { background: #fdeede; color: #8a5213; }
+  .why { font-size: 11px; color: #22603a; margin-top: 3px; }
+  .tries { margin: 14px 0 0; padding: 0; list-style: none; font-size: 12px; }
+  .tries li { padding: 3px 0; color: #55606b; }
+  .tries code { background: #f2f5f8; padding: 1px 4px; border-radius: 3px; }
+  details { margin-top: 14px; font-size: 12px; color: #55606b; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>Street addresses, from a static file</h1>
+  <p class="lede">
+    The <a href="https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json">St. Louis gazetteer</a>:
+    786,159 rows in one 35.7&nbsp;MB sorted Parquet on object storage. No server, no API key,
+    no full download — every keystroke is an HTTP range read.
+  </p>
+
+  <label for="q">Address or place</label>
+  <input id="q" type="text" placeholder="2108 Blair Ave" autocomplete="off" spellcheck="false" />
+  <div id="status">Loading the index…</div>
+
+  <ul id="results"></ul>
+
+  <ul class="tries">
+    <li>Try <code>2108 Blair Ave</code> — a house number that is <em>not a row</em>.</li>
+    <li>Try <code>4608 Saint Louis Ave</code> — the index abbreviates it.</li>
+    <li>Try <code>Skinker Blvd</code> — the index calls it N Skinker Blvd.</li>
+    <li>Try <code>Olive Blvd</code> — the index calls it Olive St.</li>
+    <li>Try <code>Forest Park</code> — an ordinary place, answered with no retry.</li>
+  </ul>
+
+  <details>
+    <summary>Why <code>2108 Blair Ave</code> is the interesting one</summary>
+    <p>
+      The index stores one row per <em>run</em> of parcels:
+      <code>"2106-2110 Blair Ave"</code>. 2108 is not a row, and it does not even sort
+      near the row that answers it — byte-wise UTF-8 puts <code>"2106-2110&nbsp;…"</code>
+      after every <code>"2106&nbsp;&lt;letter&gt;"</code> row, because <code>-</code> sorts
+      above a space. A prefix search cannot reach it at all.
+    </p>
+    <p>
+      So the client probes the plausible range starts, reads the one or two row groups
+      they land in, and walks the matched run's bbox. The answer is
+      <strong>arithmetic, not a survey</strong>, which is why every interpolated result
+      below shows the range it came from.
+    </p>
+  </details>
+</div>
+<div id="map"></div>
+
+<script type="module">
+import { Geocoder } from '@cngeo/geocoder-core';
+import { addAreaLayer } from '@cngeo/maplibre';
+
+const COLLECTION =
+  'https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json';
+
+const input = document.getElementById('q');
+const status = document.getElementById('status');
+const list = document.getElementById('results');
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-90.2, 38.63],
+  zoom: 11,
+});
+
+const geocoder = new Geocoder({
+  indexUrl: COLLECTION,
+  limit: 6,
+  // `addresses: 'auto'` (the default) switches on only for a catalog that
+  // declares `gazetteer:range_encoding`. This one does not -- that field is
+  // a proposal against cholmes/stac-gazetteer and nothing published carries
+  // it yet -- so opt in explicitly. Once the catalog declares it, delete
+  // this line and nothing else changes.
+  addresses: {
+    enabled: true,
+    // A folding table a host can supply before its catalog declares
+    // `gazetteer:aliases`. "MLK" meaning Martin Luther King is exactly the
+    // kind of local fact no built-in table can know.
+    aliases: {
+      locale: 'en-US',
+      folding: {
+        street_suffix: {
+          avenue: 'ave', boulevard: 'blvd', circle: 'cir', court: 'ct', drive: 'dr',
+          lane: 'ln', parkway: 'pkwy', place: 'pl', plaza: 'plz', road: 'rd',
+          square: 'sq', street: 'st', terrace: 'ter', trail: 'trl',
+        },
+        directional: { north: 'n', south: 's', east: 'e', west: 'w' },
+        honorific: { saint: 'st', mount: 'mt', doctor: 'dr' },
+      },
+      equivalences: [['mlk', 'martin luther king']],
+    },
+  },
+});
+
+// `addAreaLayer` calls map.addSource/addLayer, so it must wait for the
+// style -- see @cngeo/maplibre's README, "Add the control on map.on('load')".
+let outline = null;
+
+geocoder.on('load', (info) => {
+  status.textContent =
+    `Index ready: ${info.rows.toLocaleString()} rows, levels ${info.levels.join('/')}, ` +
+    `${info.strategy}-load in ${info.loadMs.toFixed(0)} ms. The 35.7 MB file was never downloaded.`;
+});
+geocoder.on('error', (err) => { status.textContent = `${err.code}: ${err.message}`; });
+
+/** One result row, with the retry rung and the interpolation arithmetic shown. */
+function render(result) {
+  const li = document.createElement('li');
+  const stage = result.rank.matchStage;
+
+  const name = document.createElement('div');
+  name.className = 'name';
+  if (stage) {
+    const tag = document.createElement('span');
+    tag.className = `stage ${result.rank.suggestion ? 'suggestion' : stage}`;
+    tag.textContent = result.rank.suggestion ? 'did you mean' : stage;
+    name.append(tag);
+  }
+  name.append(document.createTextNode(result.name));
+  li.append(name);
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  // `classLabel` falls back to the raw `class` string, and `postal` is null
+  // unless the catalog declares `gazetteer:postal_pattern`. Neither is
+  // guessed, so both are rendered only when there is something to render.
+  meta.textContent = [
+    result.classLabel,
+    result.parentName,
+    result.postal,
+    `level ${result.level}`,
+  ].filter(Boolean).join(' · ');
+  li.append(meta);
+
+  if (result.interpolated) {
+    const why = document.createElement('div');
+    why.className = 'why';
+    const { number, low, high, fraction, sourceName } = result.interpolated;
+    why.textContent =
+      `Interpolated: ${number} is ${Math.round(fraction * 100)}% along the run ` +
+      `${low}–${high}, from the row “${sourceName}”. Not a surveyed location.`;
+    li.append(why);
+  }
+
+  li.addEventListener('click', async () => {
+    const selected = await geocoder.select(result);
+    outline?.setArea(selected);
+    map.fitBounds([[selected.bbox[0], selected.bbox[1]], [selected.bbox[2], selected.bbox[3]]], {
+      padding: 80,
+      maxZoom: 18,
+    });
+    status.textContent =
+      `${selected.name} — ${selected.provenance.bboxOnly ? 'bbox-only Area' : 'resolved outline'} ` +
+      `(this catalog declares no boundary assets, which the gazetteer extension allows).`;
+  });
+  return li;
+}
+
+let generation = 0;
+input.addEventListener('input', async () => {
+  const mine = ++generation;
+  const q = input.value.trim();
+  if (q.length < 2) { list.replaceChildren(); return; }
+  const t0 = performance.now();
+  const results = await geocoder.search(q);
+  if (mine !== generation) return;   // a superseded search resolves [], never rejects
+  list.replaceChildren(...results.map(render));
+  const stages = [...new Set(results.map((r) => r.rank.matchStage).filter(Boolean))];
+  status.textContent = results.length
+    ? `${results.length} result${results.length === 1 ? '' : 's'} in ${(performance.now() - t0).toFixed(0)} ms` +
+      (stages.length ? ` — answered by the ${stages.join(', ')} retr${stages.length === 1 ? 'y' : 'ies'}` : ' — plain prefix match, no retry needed')
+    : `Nothing for “${q}”.`;
+});
+
+map.on('load', () => {
+  outline = addAreaLayer(map, { lineColor: '#e8710a', fillOpacity: 0.12 });
+  geocoder.load();
+});
+
+// Handy for the console / for examples/address-search/verify.mjs.
+window.__cngDemo = { map, geocoder, outline: () => outline, results: () => list };
+</script>
+</body>
+</html>

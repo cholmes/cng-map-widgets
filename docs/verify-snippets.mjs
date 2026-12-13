@@ -12,6 +12,8 @@
  *
  * Network: the geocoder, download, agents and widgets groups hit real published
  * data at data.source.coop -- the published geoBoundaries gazetteer, the
+ * St. Louis gazetteer (a STAC Collection declaring the `gazetteer` extension,
+ * and the one with street addresses in it), the
  * Fields of The World Liechtenstein GeoParquet, the FIRMS detections
  * collection and the Sentinel-2 STAC-GeoParquet collection -- and, for the
  * widgets group, the Portolan registry's collections.parquet (GitHub Pages)
@@ -43,6 +45,11 @@ const FTW_LI_URL =
   'https://data.source.coop/ftw/global-data/predictions/vectors/alpha/results-by-admin-conf/admin:country_code=LI/Liechtenstein.parquet';
 const FIRMS_COLLECTION_URL = 'https://data.source.coop/portolan-mirrors/firms-catalog/detections/collection.json';
 const S2_COLLECTION_URL = 'https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/collection.json';
+// AGENTS.md recipe 1b / geocoder-core's "Addresses": a STAC Collection
+// declaring the `gazetteer` extension, whose rows include street addresses
+// and parcel ranges. 786,159 rows, 35.7 MB, read entirely by range request.
+const STL_GAZETTEER_URL =
+  'https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json';
 
 let checks = 0;
 const failures = [];
@@ -501,6 +508,68 @@ async function groupGeocoder() {
     assert.deepEqual(prefixRange(sorted, 'baghdad'), [1, 2]);
     assert.deepEqual(prefixRange(sorted, 'zz'), [4, 4]);
     assert.equal(normalizeName('Baghdad'), 'baghdad'); // what the index stores
+  });
+
+  await snippet('geocoder-core/README', 'Addresses: the ladder, and what stays a heuristic', async () => {
+    const geocoder = new Geocoder({ indexUrl: STL_GAZETTEER_URL, addresses: true });
+    await geocoder.load();
+
+    const [hit] = await geocoder.search('2108 Blair Ave');
+    assert.equal(hit.name, '2108 Blair Ave, St. Louis, MO 63106');
+    assert.equal(hit.rank.matchStage, 'interpolated');
+    assert.equal(hit.interpolated.low, 2106);
+    assert.equal(hit.interpolated.high, 2110);
+    assert.equal(hit.interpolated.fraction, 0.5);
+
+    // The relaxation rung flags itself as a did-you-mean; the confident
+    // rungs do not. Both halves matter -- a UI keys off this.
+    const [relaxed] = await geocoder.search('fox theatre st louis');
+    assert.equal(relaxed.rank.matchStage, 'relaxed');
+    assert.equal(relaxed.rank.suggestion, true);
+    const [suffixed] = await geocoder.search('Olive Blvd');
+    assert.equal(suffixed.rank.matchStage, 'suffix');
+    assert.equal(suffixed.rank.suggestion, undefined);
+
+    // A client-supplied alias table wins over the catalog's, which is how
+    // a host declares a local nickname before its catalog carries one.
+    const withAliases = new Geocoder({
+      indexUrl: STL_GAZETTEER_URL,
+      addresses: {
+        enabled: true,
+        aliases: {
+          locale: 'en-US',
+          folding: { street_suffix: { drive: 'dr', boulevard: 'blvd' }, honorific: { saint: 'st' } },
+          equivalences: [['mlk', 'martin luther king']],
+        },
+      },
+    });
+    await withAliases.load();
+    const [mlk] = await withAliases.search('martin luther king bridge');
+    assert.ok(mlk, 'the declared folding table should still resolve an ordinary query');
+    withAliases.close();
+
+    geocoder.close();
+    return `interpolated 2108 between 2106 and 2110; relaxed flags suggestion, suffix does not`;
+  });
+
+  await snippet('geocoder-core/README', 'postal and classLabel are catalog-driven, never guessed', async () => {
+    // The St. Louis Collection declares neither `gazetteer:postal_pattern`
+    // nor `gazetteer:labels`, so both degrade honestly rather than
+    // inventing a national pattern or an English label map.
+    const geocoder = new Geocoder({ indexUrl: STL_GAZETTEER_URL, addresses: true });
+    await geocoder.load();
+    const [hit] = await geocoder.search('4100 Delmar');
+    assert.equal(hit.postal, null, 'no declared pattern must mean no postal code, not a guessed one');
+    assert.equal(hit.classLabel, hit.class, 'with no declared labels, classLabel is the raw class string');
+    assert.equal(hit.class, 'address');
+
+    // The pure resolvers, with a declaration, from the same package.
+    const { resolvePostalPattern, extractPostal, resolveLabel } = await import('@cngeo/geocoder-core');
+    assert.equal(resolvePostalPattern(undefined), null);
+    assert.equal(extractPostal(resolvePostalPattern('\\b(\\d{5})\\b'), hit.name), '63108');
+    assert.equal(resolveLabel({ classes: { address: { en: 'Address' } } }, { class: 'address' }), 'Address');
+    geocoder.close();
+    return `postal null and classLabel "${hit.classLabel}" against a catalog declaring neither`;
   });
 
   await snippet('geocoder-core/README', 'the manifest is just JSON you can read yourself', async () => {
@@ -1092,6 +1161,62 @@ async function groupAgents() {
     return `${area.name}, ${area.vertexCount.filter} filter vertices`;
   });
 
+  await snippet('AGENTS.md', 'recipe 1b: addresses, when the gazetteer publishes them', async () => {
+    const geocoder = new Geocoder({ indexUrl: STL_GAZETTEER_URL, limit: 5, addresses: true });
+    await geocoder.load();
+    assert.equal(geocoder.info.rows, 786159);
+    assert.deepEqual([...geocoder.info.levels], [0, 1, 2, 3]);
+    assert.equal(geocoder.info.strategy, 'range');
+
+    // The interpolation. "2106-2110 Blair Ave" is ONE row; 2108 is no row
+    // at all, and sorts nowhere near the one that answers it.
+    const [addr] = await geocoder.search('2108 Blair Ave');
+    assert.equal(addr.name, '2108 Blair Ave, St. Louis, MO 63106');
+    assert.equal(addr.rank.matchStage, 'interpolated');
+    assert.equal(addr.interpolated.number, 2108);
+    assert.equal(addr.interpolated.low, 2106);
+    assert.equal(addr.interpolated.high, 2110);
+    assert.equal(addr.interpolated.fraction, 0.5);
+    assert.equal(addr.interpolated.step, 2);
+    assert.equal(addr.interpolated.structured, false);
+    assert.equal(addr.interpolated.sourceName, '2106-2110 Blair Ave, St. Louis, MO 63106');
+    assert.match(addr.interpolated.sourceFeatureId, /-range$/);
+
+    // No declared postal pattern and no declared labels: both honest, never guessed.
+    assert.equal(addr.postal, null);
+    assert.equal(addr.classLabel, 'address');
+
+    // This Collection declares no boundary assets at all, which the
+    // `gazetteer` extension exists to allow. select() returns the row's bbox.
+    const addrArea = await geocoder.select(addr);
+    assert.equal(addrArea.provenance.bboxOnly, true);
+    assert.equal(addrArea.provenance.geometryVariant, 'unknown');
+    assert.equal(addrArea.provenance.interpolated.number, 2108);
+
+    // The retry ladder's other rungs, each naming itself.
+    const [aliased] = await geocoder.search('4608 Saint Louis Ave');
+    assert.equal(aliased.name, '4608 St Louis Ave, St. Louis, MO 63115');
+    assert.equal(aliased.rank.matchStage, 'alias');
+
+    const [directional] = await geocoder.search('Skinker Blvd');
+    assert.equal(directional.name, 'N Skinker Blvd');
+    assert.equal(directional.rank.matchStage, 'directional');
+
+    const [suffixed] = await geocoder.search('Olive Blvd');
+    assert.equal(suffixed.name, 'Olive St');
+    assert.equal(suffixed.rank.matchStage, 'suffix');
+    // And NOT the municipality that dropping the suffix would have found.
+    assert.ok(!(await geocoder.search('Olive Blvd')).some((r) => r.name === 'Olivette'));
+
+    // A plain prefix hit never carries a stage: the ladder did not run.
+    const [plain] = await geocoder.search('Forest Park');
+    assert.equal(plain.rank.matchStage, undefined);
+    assert.equal(plain.interpolated, undefined);
+
+    geocoder.close();
+    return `2108 Blair Ave interpolated 50% between 2106 and 2110; 4 retry stages verified`;
+  });
+
   await snippet('AGENTS.md', 'recipe 2: consume an Area (and serialize it)', async () => {
     // Everything a consumer needs is on the object; nothing has to be computed.
     assert.ok(Array.isArray(area.bboxes) && area.bboxes.length >= 1);
@@ -1307,6 +1432,30 @@ async function groupAgents() {
     assert.ok(est.rows.max > 0);
     assert.equal(uploaded.provenance.source, 'upload');
     return 'same estimate() call, different Area source';
+  });
+
+  await snippet('AGENTS.md', 'a STAC Collection instead of a manifest', async () => {
+    const collection = await fetch(STL_GAZETTEER_URL).then((r) => r.json());
+    assert.equal(collection.type, 'Collection');
+    assert.ok(collection.stac_extensions.some((u) => u.includes('/gazetteer/')));
+    assert.deepEqual(collection['gazetteer:levels'], [0, 1, 2, 3]);
+    assert.equal(collection['gazetteer:normalization'], 'nfd-strip-marks-lower/1');
+
+    const indexAsset = Object.values(collection.assets).find((a) => a.roles?.includes('gazetteer-index'));
+    assert.ok(indexAsset, 'a gazetteer Collection must carry a gazetteer-index asset');
+    assert.equal(indexAsset['gazetteer:row_group_rows'], 4096);
+    assert.ok(indexAsset['gazetteer:row_groups'] > 1);
+    assert.ok(indexAsset['gazetteer:footer_metadata_bytes'] > 0);
+
+    // No boundary assets: legal, and the reason select() returns a bbox Area.
+    assert.ok(!Object.values(collection.assets).some((a) => a.roles?.includes('gazetteer-boundaries')));
+
+    // None of the five proposed v1.1.0 fields is declared anywhere yet --
+    // which is exactly why recipe 1b has to pass `addresses: true`.
+    for (const field of ['gazetteer:range_encoding', 'gazetteer:aliases', 'gazetteer:postal_pattern', 'gazetteer:classes', 'gazetteer:labels']) {
+      assert.equal(collection[field], undefined, `${field} is declared now -- update AGENTS.md's recipe 1b`);
+    }
+    return `${indexAsset['gazetteer:row_groups']} row groups of ${indexAsset['gazetteer:row_group_rows']}, no boundary assets`;
   });
 
   await snippet('AGENTS.md', 'the manifest contract, read directly', async () => {

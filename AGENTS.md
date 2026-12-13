@@ -16,11 +16,20 @@ and the design doc is what it should be.
 
 ## Mental model in five lines
 
-**Scope note:** this is place-name/boundary lookup, not address geocoding.
-Queries are place names; results are boundaries. No street addresses, ever.
+**Scope note:** this is lookup over whatever a gazetteer publishes. For the
+catalogs most of this document uses, that is place names and boundaries: you
+ask for "Contra Costa County" and get a polygon. **Since 0.5.1 it is also
+street addresses — but only where the gazetteer itself publishes them**, as
+the St. Louis and Bexar County instances do. Addresses are not a second data
+source bolted on; they are rows in the same sorted index, found by the same
+range reads. What the catalog does not publish, this does not invent: there is
+no interpolation from thin air, no fallback to a third-party API, and no
+guessed postcode. See [Recipe 1b](#recipe-1b--addresses-when-the-gazetteer-publishes-them).
 
 1. A **cloud-native gazetteer** is published static data: a names-index parquet
-   + an `index.json` manifest + per-level boundary parquets, on object storage.
+   + an `index.json` manifest (or a STAC Collection declaring the
+   [`gazetteer` extension](https://github.com/cholmes/stac-gazetteer))
+   + per-level boundary parquets, on object storage.
 2. `@cngeo/geocoder-core` reads it over HTTP range requests and emits an
    **`Area`**.
 3. `@cngeo/upload-core` emits the same `Area` from a GeoJSON file.
@@ -241,7 +250,102 @@ Hard rules:
 `SearchResult` fields worth using: `featureId`, `name`, `level`, `country`,
 `parentName` ?? `countryName` (dropdown context), `areaKm2`, `moreCount`
 (render as "(+N more)"), `bbox`, `rank.matchClass`, `rank.viewportRank`,
-`score` (display only — the sort never reads it).
+`score` (display only — the sort never reads it), and — 0.5.1 —
+`classLabel`, `postal`, `rank.matchStage`, `rank.suggestion`, `interpolated`
+(see Recipe 1b).
+
+---
+
+## Recipe 1b — addresses, when the gazetteer publishes them
+
+Same class, same index, same range reads. What changes is one option and
+five retries.
+
+```js
+import { Geocoder } from '@cngeo/geocoder-core';
+
+const geocoder = new Geocoder({
+  // A STAC Collection declaring the `gazetteer` extension works wherever an
+  // `index.json` manifest does: `indexUrl` sniffs which it got.
+  indexUrl: 'https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json',
+  limit: 5,
+  // 'auto' (the default) turns this on only for a catalog that DECLARES
+  // `gazetteer:range_encoding`. No published catalog does yet, so say
+  // `true` to opt in against the ones that exist today.
+  addresses: true,
+});
+await geocoder.load();
+geocoder.info.rows;        // 786159
+geocoder.info.levels;      // [0, 1, 2, 3] -- 3 is `class: 'address'`
+geocoder.info.strategy;    // 'range' -- 35.7 MB, so never fully downloaded
+
+// The one that matters. The index holds "2106-2110 Blair Ave" as ONE row,
+// a parcel range; 2108 is not a row at all. Measured 3% -> 100%.
+const [addr] = await geocoder.search('2108 Blair Ave');
+addr.name;                 // '2108 Blair Ave, St. Louis, MO 63106'
+addr.rank.matchStage;      // 'interpolated'
+addr.interpolated;         // { number: 2108, low: 2106, high: 2110, fraction: 0.5,
+                           //   step: 2, sourceFeatureId: 'parcel-06259095000-range',
+                           //   sourceName: '2106-2110 Blair Ave, St. Louis, MO 63106',
+                           //   structured: false, lon: -90.19593…, lat: 38.64587… }
+
+// This gazetteer declares NO boundary assets -- the `gazetteer` extension
+// exists so a publisher need not. select() gives the row's own bbox.
+const area = await geocoder.select(addr);
+area.provenance.bboxOnly;         // true
+area.provenance.geometryVariant;  // 'unknown'
+area.provenance.interpolated;     // the same arithmetic, carried onto the Area
+```
+
+**`rank.matchStage` names which retry answered**, absent when the plain
+prefix search did. Cheapest first, each stopping the ladder:
+
+| stage | fixes | example |
+|---|---|---|
+| *(absent)* | — | `'4100 Delmar'` → `'4100 Delmar Blvd, St. Louis, MO 63108'` |
+| `'alias'` | a suffix or honorific spelled the other way | `'4608 Saint Louis Ave'` → `'4608 St Louis Ave, …'` |
+| `'interpolated'` | a number inside a published parcel range | `'2108 Blair Ave'` → above |
+| `'directional'` | an N/S/E/W token the query omits or adds | `'Skinker Blvd'` → `'N Skinker Blvd'` |
+| `'suffix'` | the same street under another suffix | `'Olive Blvd'` → `'Olive St'` |
+| `'relaxed'` | trailing tokens the index does not carry | `'fox theatre st louis'` → `'Fox Theatre'` |
+
+Hard rules:
+
+- **The ladder only runs when the prefix search found nothing** — same rule
+  as the fuzzy fallback. A non-empty result list is never reordered or
+  augmented, so no retry can demote an answer the plain search got right.
+- **`rank.suggestion: true` means did-you-mean, not answer.** Only the
+  `'relaxed'` stage sets it. `'olive blvd'` relaxed to the bare prefix
+  `'olive'` finds *Olivette*, a municipality seven miles away — which is why
+  the `'suffix'` stage exists and runs first, and why anything the
+  relaxation reaches is flagged. Render those differently or not at all.
+- **`interpolated` is the audit trail, and you should show it.** An
+  interpolated point is arithmetic on a parcel-run bbox, not a surveyed
+  location. `interpolated.fraction` and `low`/`high` are what let a UI say
+  "between 2106 and 2110" instead of implying a rooftop.
+- **`postal` is `null` unless the catalog declares
+  `gazetteer:postal_pattern`**, and `classLabel` falls back to the raw
+  `class` string unless it declares `gazetteer:labels`. Neither is ever
+  guessed: five digits is a US ZIP, a French *code postal* and a Finnish
+  *postinumero*, and they are not interchangeable.
+- **An address query costs more than a place query.** Measured against the
+  live 786,159-row St. Louis index: a plain prefix hit is ~130 ms at the
+  median; an interpolated one ~390 ms (p90 ~800 ms), because finding the
+  range row means probing the plausible `low` values and reading 2–9 row
+  groups. Capped at 24 row groups per query.
+- `addresses` also takes `{ enabled, maxGroups, maxVariants, interpolate,
+  directional, suffix, relax, suggest, locale, aliases }` — turn individual
+  rungs off, or hand in a folding table before a catalog declares one:
+  `addresses: { enabled: true, aliases: { folding: {…}, equivalences: [['mlk', 'martin luther king']] } }`.
+
+The five catalog fields that drive all of this — `gazetteer:range_encoding`,
+`gazetteer:aliases`, `gazetteer:postal_pattern`, `gazetteer:classes`,
+`gazetteer:labels` — are a **proposal** against
+[cholmes/stac-gazetteer](https://github.com/cholmes/stac-gazetteer), not
+something published catalogs carry. Everything above works without them,
+on documented heuristics; declaring them replaces each heuristic with the
+publisher's own answer. See
+[`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#addresses).
 
 ---
 
@@ -1208,8 +1312,43 @@ manifest.attribution;      // [{ text, license, url, share_alike }]  <- snake_ca
 Index columns — required: `name`, `name_norm`, `level`, `country`,
 `feature_id` (renamable), `source` (defaultable), `bbox`. Read when present:
 `parent_name`, `parent_id`, `country_name`, `area_km2`, `geometry_ref`,
-`name_lang`, `alt_of`, `class`, `population`. A missing required column throws
+`name_lang`, `alt_of`, `class`, `population`, and — for addresses (Recipe 1b)
+— `addr_low`, `addr_high`, `addr_parity` when the catalog declares them under
+`gazetteer:range_encoding.columns`. A missing required column throws
 `INDEX_SCHEMA_MISMATCH` naming it. No silent coercion.
+
+### A STAC Collection instead of a manifest
+
+`indexUrl` also takes a STAC Collection declaring the
+[`gazetteer` extension](https://github.com/cholmes/stac-gazetteer) —
+`loadManifest` sniffs `stac_extensions[]` for a `/gazetteer/` URI and maps it
+onto the shape above, so nothing downstream knows the difference. The mapping:
+
+| Collection | manifest |
+|---|---|
+| the asset with `roles: ['gazetteer-index']` | `index.url`/`.size`/`.row_groups`/… |
+| the same asset also tagged `prominent` | `prominent_index` |
+| `gazetteer:levels` | `levels` |
+| assets with `roles: ['gazetteer-boundaries']`, grouped by `gazetteer:level` | `boundaries[]` |
+| `license` + `providers[]` + `sci:citation` | `attribution[]` |
+
+Five more are read when present, all **proposed** for that extension's v1.1.0
+and declared by nothing yet (Recipe 1b): `gazetteer:range_encoding`,
+`gazetteer:aliases` (inline, `{ href }`, or an asset with role
+`gazetteer-aliases`), `gazetteer:postal_pattern`, `gazetteer:classes`,
+`gazetteer:labels`. **A Collection that declares `gazetteer:range_encoding`
+switches `addresses: 'auto'` on by itself** — that declaration is the
+publisher stating its rows encode address ranges, which is the one fact a
+client cannot discover without reading data.
+
+Two live Collections, neither of which declares any of the five:
+
+```
+STL  https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json
+     786,159 rows, levels 0-3, addresses + streets + POIs, 35.7 MB (range path), no boundary assets
+BEX  https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json
+     997,118 rows, levels 1-3, one row per address (no parcel ranges), 26.5 MB (range path)
+```
 
 **The sort guarantee:** rows ascend by `name_norm` compared **byte-wise on its
 UTF-8 encoding** — not locale collation — so a JavaScript `a < b` agrees with
@@ -1612,11 +1751,12 @@ npm test                              # 1,400+ unit tests. Offline, but for two 
                                       # fail when that host does: re-run before believing them.
 npm run check:deck                    # the committed deck.gl bundle equals a fresh build
 node docs/verify-snippets.mjs         # every snippet in every doc, against live data
-node docs/verify-snippets.mjs agents  # just this file's recipes 1-5
+node docs/verify-snippets.mjs agents  # just this file's recipes 1, 1b and 2-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
 node examples/quickstart/verify.mjs 8000
+node examples/address-search/verify.mjs 8000   # recipe 1b, in a browser
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6
 node examples/imagery-search/verify.mjs 8000     # recipe 7: Sentinel-2, NAIP and OpenAerialMap (add `naip` for one)
@@ -1652,6 +1792,15 @@ node packages/format-gpkg/test/browser/opfs-writer.verify.mjs
 # finished run nor a cancelled one leaves a spool behind. `--rows N` sizes
 # the big run.
 node packages/format-shapefile/test/browser/opfs-spool.verify.mjs
+
+# Address matching, measured rather than asserted: ~1,550 cases generated
+# live from the St. Louis gazetteer (exact addresses, the perturbations a
+# person actually types, house numbers inside published parcel ranges, a
+# second publisher's formatting, and 100 hand-written colloquial queries),
+# scored per category with a 90% blended acceptance bar as the exit code.
+# Minutes, tens of MB of row groups -- which is why it is not a unit test.
+# `--collection <url>` points it at another gazetteer, `--cases N` shrinks it.
+node packages/geocoder-core/test/address-harness.verify.mjs
 
 # The memory claim `capabilities.memoryFactor` makes, measured rather than
 # reasoned about: one child process per spool backend, hundreds of

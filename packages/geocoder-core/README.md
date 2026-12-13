@@ -2,11 +2,15 @@
 
 Type a place name, get a boundary. Framework-agnostic, no DOM, no map library,
 **no server** — it reads a published *cloud-native gazetteer* (a names index
-parquet plus a small JSON manifest, on object storage) directly from the
-browser with HTTP range requests.
+parquet plus a small JSON manifest, or a STAC Collection declaring the
+[`gazetteer` extension](https://github.com/cholmes/stac-gazetteer), on object
+storage) directly from the browser with HTTP range requests.
 
-This is place-name and boundary lookup over gazetteer data, not address
-geocoding. "Contra Costa County" works; "1600 Pennsylvania Ave" does not.
+This is lookup over gazetteer data, and what it can find is exactly what the
+gazetteer publishes. "Contra Costa County" works against geoBoundaries.
+**"2108 Blair Ave" works too, since 0.5.1** — against a gazetteer that
+publishes street addresses, which the St. Louis and Bexar County instances do.
+See [Addresses](#addresses).
 
 ```js
 const geocoder = new Geocoder({ indexUrl: 'https://…/names/index.json' });
@@ -136,6 +140,7 @@ Verified by [`docs/verify-snippets.mjs`](../../docs/verify-snippets.mjs)
 | `diversity` | `DiversityOptions` | `{ dedupe: true, maxPerGroup: 3 }` | yes | |
 | `fuzzy` | `boolean \| { minSimilarity?, minQueryLength? }` | `{ minSimilarity: 0.9, minQueryLength: 3 }` | yes | The typo fallback below. `false` disables it. |
 | `geometry` | `GeometryResolverOptions` | `{ resolution: 'display' }` | yes | Defaults for `select()`. |
+| `addresses` | `boolean \| 'auto' \| AddressOptions` | `'auto'` | yes | Address matching — see [Addresses](#addresses). `'auto'` is on only for a catalog declaring `gazetteer:range_encoding`; `true` opts in against one that declares nothing. |
 | `onVersionSkew` | `'error' \| 'warn' \| 'ignore'` | `'error'` | yes | |
 | `fetch` | `typeof fetch` | `globalThis.fetch` | yes | Every request goes through this. |
 | `signal` | `AbortSignal` | — | **no** | Pass a signal to `load()`/`search()`/`select()` instead. |
@@ -379,11 +384,14 @@ background upgrades, clears the boundary-handle cache, and returns `state` to
 | `countryName` | `string?` | geoBoundaries' country display name ("United States"). The two sources are mutually exclusive on these columns. |
 | `areaKm2` | `number?` | |
 | `population` | `number?` | Populated on the Who's On First index (and `0` is a real value there, not "unknown"); absent on geoBoundaries. Decoded through a `number|bigint` coercion, because WOF types the column as parquet `INT64` — a plain `typeof === 'number'` test read every row as absent, which silently disabled the whole prominence tiebreak. |
-| `class` | `string?` | **Reserved.** Passed through unconditionally; unpopulated on every index shipped so far. |
+| `class` | `string?` | The publisher's feature class. Unpopulated on geoBoundaries/Overture; the St. Louis and Bexar gazetteers populate it (`address`, `street`, `neighborhood`, `zip`, `landmark`, `poi`, …). |
+| `classLabel` | `string?` | A display label for `class`, from the catalog's `gazetteer:labels`. Falls back to the raw `class` string — never a label invented by this package. |
+| `postal` | `string \| null` | Extracted with the catalog's `gazetteer:postal_pattern`. **`null` when none is declared**, which is every catalog today. Never guessed; see [Addresses](#addresses). |
+| `interpolated` | `object?` | Present only on a result the range interpolation synthesized: `{ number, low, high, fraction, step, sourceFeatureId, sourceName, structured, lon, lat }`. The audit trail for a point that is arithmetic, not a survey. |
 | `bbox` | `BBox` | `[xmin, ymin, xmax, ymax]`, flattened from the index's struct column. |
 | `source` | `string` | From the row's `source` column, else the manifest's top-level `source`. |
 | `score` | `number` | Derived `0..1`, **for display only** — the sort never reads it. |
-| `rank` | `object` | Why it ranked where it did: `matchClass`, `level`, `effLevel`, `levelAdjusted`, `viewportRank`, `nameLength`, `areaKm2`, `population`, `class`, `isAlt` — plus `similarity` and `substring` when `matchClass` is `'fuzzy'` (the typo fallback). `effLevel` is `level` after the three bounded one-level adjustments; the gap between them is the whole explanation of any surprising order. |
+| `rank` | `object` | Why it ranked where it did: `matchClass`, `level`, `effLevel`, `levelAdjusted`, `viewportRank`, `nameLength`, `areaKm2`, `population`, `class`, `isAlt` — plus `similarity` and `substring` when `matchClass` is `'fuzzy'` (the typo fallback), and `matchStage`/`matchedPrefix`/`suggestion` when an address retry answered ([Addresses](#addresses)). `effLevel` is `level` after the three bounded one-level adjustments; the gap between them is the whole explanation of any surprising order. |
 | `moreCount` | `number?` | Set when dedupe collapsed N identical rows into this one. Render as "(+N more)". |
 | `geometryRef` | `{ file, rowGroup, row }?` | Advisory fast-path pointer. `row` is parquet `INT64`, converted to a plain `number` at this boundary so a `SearchResult` survives `JSON.stringify()`. |
 
@@ -487,6 +495,146 @@ package expects are in `src/cdn.js`: `hyparquet@1.33.0`,
 On the CDN path a failed load is not remembered: it rejects with a retryable
 `CngError` (`NETWORK`, the import failure as `cause`) and the next `load()`
 tries again.
+
+## Addresses
+
+**New in 0.5.1, and conditional: this finds street addresses exactly where
+the gazetteer publishes them.** Two do —
+[St. Louis](https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json)
+(786,159 rows, `level: 3` / `class: "address"`, plus streets and POIs) and
+[Bexar County](https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json)
+(997,118 rows). They are rows in the same sorted index, found by the same
+range reads; nothing here calls an API or invents a location.
+
+```js
+const geocoder = new Geocoder({
+  indexUrl: 'https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json',
+  addresses: true,   // 'auto' (the default) waits for the catalog to declare it
+});
+await geocoder.load();
+
+const [hit] = await geocoder.search('2108 Blair Ave');
+hit.name;               // '2108 Blair Ave, St. Louis, MO 63106'
+hit.rank.matchStage;    // 'interpolated'
+hit.interpolated;       // { number: 2108, low: 2106, high: 2110, fraction: 0.5, … }
+```
+
+### Why this needed more than prefix search
+
+A gazetteer that publishes parcel data stores one row per *run* of addresses:
+`"2106-2110 Blair Ave, St. Louis, MO 63106"`. The number 2108 is not a row.
+Worse, it is not even *near* the row that answers it: byte-wise UTF-8 order
+puts `"2106-2110 blair ave"` after every `"2106 <letter>"` row, because `-`
+(0x2D) sorts above a space (0x20). A prefix search cannot reach these rows at
+all.
+
+Measured against the live St. Louis index over a 1,554-case harness
+([`test/address-harness.verify.mjs`](test/address-harness.verify.mjs)):
+
+| category | before | after |
+|---|---|---|
+| exact address strings | 100% | 100% |
+| the perturbations a person types | 99.4% | 99.8% |
+| **a number inside a published parcel range** | **3%** | **99.6%** |
+| a second publisher's formatting | 100% | 100% |
+| colloquial queries (weak bar — read the answers) | 64% | 98% |
+| **blended** | **79.4%** | **99.7%** |
+
+### The retry ladder
+
+`rank.matchStage` names which retry answered, and is **absent** when the plain
+prefix search did. The ladder runs **only when the prefix search found
+nothing** — the same rule as the fuzzy fallback, so no retry can demote an
+answer the plain search already got right. Cheapest rung first; the first that
+produces anything stops the ladder.
+
+| stage | what it does | example |
+|---|---|---|
+| `'alias'` | folds the query toward abbreviations and unfolds it toward spellings, plus any declared `equivalences` | `'4608 Saint Louis Ave'` → `'4608 St Louis Ave, …'` |
+| `'interpolated'` | probes the plausible range `low` values, then walks the matched run's bbox long axis | `'2108 Blair Ave'` → above |
+| `'directional'` | adds or removes an N/S/E/W token | `'Skinker Blvd'` → `'N Skinker Blvd'` |
+| `'suffix'` | the same street under another suffix | `'Olive Blvd'` → `'Olive St'` |
+| `'relaxed'` | drops trailing tokens, longest stem first. **Sets `rank.suggestion: true`.** | `'fox theatre st louis'` → `'Fox Theatre'` |
+
+`'suffix'` runs before `'relaxed'` for a reason worth knowing: relaxing
+`'olive blvd'` by dropping its last token gives the bare prefix `'olive'`,
+which matches **Olivette** — a municipality seven miles from Olive St,
+returned confidently as the answer to a street query. Requiring the stem to be
+followed by a *street-suffix token* keeps the streets and rejects it, with one
+probe and no extra reads. Anything the relaxation does reach is flagged
+`suggestion`, because at that point the honest UI is a did-you-mean.
+
+### What it costs
+
+Finding a range row means probing candidate `low` values, in widening stages
+(12, then 30, then the declared `max_span`), unioning their row groups and
+reading each once through a 24-entry LRU. Against the live 786,159-row index:
+a plain prefix hit is ~130 ms at the median, an interpolated one ~390 ms
+(p90 ~800 ms), reading 2–9 row groups (p50 4). Hard-capped at
+`addresses.maxGroups` (24) row groups per query.
+
+### Interpolation is arithmetic, and says so
+
+`result.interpolated` carries `{ number, low, high, fraction, step,
+sourceFeatureId, sourceName, structured, lon, lat }`, and `select()` copies it
+onto `area.provenance.interpolated`. A client showing the point should be able
+to say *why* it is there: "between 2106 and 2110, half way along" is the
+truth, and a rooftop pin is not. The range row's bbox is the envelope of the
+whole run, so its long axis is the street; the output bbox is sized to one
+parcel's share of the run, not the block.
+
+### `select()` on a gazetteer with no boundaries
+
+Both address gazetteers declare **zero** `gazetteer-boundaries` assets — the
+[`gazetteer` extension](https://github.com/cholmes/stac-gazetteer) exists so a
+publisher need not produce any. `select()` therefore builds the `Area` from
+the result's own bbox, with `provenance.bboxOnly: true` and
+`geometryVariant: 'unknown'`. For an address or POI row that *is* the extent
+as published, not a stand-in for a polygon nobody fetched. (Before 0.5.1 this
+threw `GEOMETRY_NOT_FOUND`, which made the whole class of gazetteer unusable
+past `search()`.) A result with no usable bbox still throws.
+
+### Catalog metadata vs. client heuristic
+
+Every client-side table this feature could have hardcoded is instead read from
+the catalog where the catalog declares it. Those five fields are a
+**proposal** against [cholmes/stac-gazetteer](https://github.com/cholmes/stac-gazetteer)
+(`gazetteer` v1.1.0 draft) and **nothing published declares them yet**, so each
+has a documented fallback:
+
+| catalog field | replaces | fallback when undeclared |
+|---|---|---|
+| `gazetteer:range_encoding` | a guessed range format and window | textual `LOW-HIGH street`, separator `-`, `max_span: 100`, parity preserved. Also the trigger for `addresses: 'auto'`. |
+| `gazetteer:aliases` | a hardcoded USPS suffix/directional/honorific table | `BUILT_IN_ALIAS_TABLES['en-US']`, and **an empty table for any other locale** — folding "boulevard" to "blvd" against a Japanese gazetteer is a wrong answer, not a degradation. |
+| `gazetteer:postal_pattern` | a hardcoded ZIP regex | **nothing.** `postal` is `null`. The code this generalizes carried `/\b(78\d{3})\b/` — a San Antonio ZIP prefix — into a St. Louis deployment. |
+| `gazetteer:labels` | a client-side kind-label map | the raw `class` string. A label map is wrong twice: one language, one catalog's classes. |
+| `gazetteer:classes` | guessing which classes exist | nothing; a client that wants filter chips must read rows. |
+
+A host can hand in a folding table before its catalog declares one —
+`addresses: { enabled: true, aliases: { folding: {…}, equivalences: [['mlk', 'martin luther king']] } }`
+— and the override wins over the catalog, so dropping it is the whole
+migration once the catalog carries its own. `"MLK"` meaning Martin Luther King
+is exactly the kind of local fact no built-in table can know and a publisher
+can simply state.
+
+One honest limitation of the structured columns: declaring `addr_low` /
+`addr_high` makes a range row *parseable* without a regex, but what makes it
+**findable** is still its `name_norm` sorting under its own `low`. A catalog
+that drops the range from the name entirely cannot be range-searched by this
+client, declared columns or not.
+
+### The pure half
+
+Everything that decides *what* to try is a pure function, exported and
+unit-tested with no network: `resolveAliasTable`, `resolveRangeEncoding`,
+`resolvePostalPattern`, `resolveLabel`, `foldTokens`, `expandAddressVariants`,
+`directionalVariants`, `splitTrailingSuffix`, `continuesWithSuffix`,
+`relaxTrailingTokens`, `parseAddressQuery`, `parseRangeName`, `parseRangeRow`,
+`rangeCovers`, `candidateRangeLows`, `rangeFraction`, `interpolateInBbox`,
+`interpolatedName`, `extractPostal`, `looksLikeAddress`. The one piece that
+reads rows, `findRangeMatches`, takes its reading as an injected seam
+(`prefixRows`, or `groupsFor` + `readGroup`) so it is testable with plain
+arrays — and so a host can build its own ladder on the same primitives.
 
 ## The index contract, briefly
 
