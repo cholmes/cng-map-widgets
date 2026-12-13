@@ -871,13 +871,15 @@ export class Geocoder {
    *     `rank.suggestion` rather than nothing, so a UI can offer a
    *     did-you-mean instead of a blank dropdown.
    *
-   * @param {string} prefix the raw query
-   * @param {string} queryNorm its normalization
+   * Takes the *normalized* query only: every rung searches and ranks
+   * against a normalized prefix, and the raw string the user typed has no
+   * part to play once `_runSearch` has normalized it.
+   * @param {string} queryNorm the normalized query
    * @param {import('./types.js').SearchOptions} options
    * @param {number} limit
    * @returns {Promise<import('./types.js').SearchResult[]>}
    */
-  async _addressLadder(prefix, queryNorm, options, limit) {
+  async _addressLadder(queryNorm, options, limit) {
     const table = this._aliasTable;
     const opts = this._addressOptions;
     const variants = expandAddressVariants(queryNorm, table, { maxVariants: opts.maxVariants });
@@ -1258,7 +1260,7 @@ export class Geocoder {
     // unreachable, and keeping it would have been three lines of
     // never-executed branch plus a merge order to get wrong.
     if (this._addressesEnabled && results.length === 0) {
-      const extra = await this._addressLadder(prefix, queryNorm, options, limit);
+      const extra = await this._addressLadder(queryNorm, options, limit);
       if (extra.length > 0) return extra;
     }
     if (results.length > 0) return results;
