@@ -177,6 +177,17 @@ annotated with `moreCount`. `maxPerGroup` caps rows per `(country, level)`
 *before* the `limit` slice, so a capped group makes room for the next distinct
 group instead of shrinking the list. `maxPerGroup: null` disables the cap.
 
+`AddressOptions` (see [Addresses](#addresses)): `{ enabled, maxGroups = 24,
+maxVariants = 6, maxDirectionals = 8, relaxMinTokens = 2, groupCacheSize = 24,
+interpolate = true, directional = true, suffix = true, relax = true,
+suggest = true, locale, aliases }`. `enabled` is the tri-state behind
+`addresses: true | false | 'auto'` — omit it and the object still means
+`'auto'`. The five booleans turn individual rungs off. `locale` picks the
+built-in folding table when the catalog declares none (an unrecognized one
+folds nothing, deliberately); `aliases` hands in a `gazetteer:aliases`-shaped
+table directly, and **wins over the catalog's**, so dropping it is the whole
+migration once a catalog declares its own.
+
 `GeometryResolverOptions`: `{ resolution = 'display', upgradeDisplay = false,
 filterVertexCeiling = 10_000, displayVertexCeiling = 200_000 }`.
 (`boundaryUrls` is design doc §8: specified, not implemented — boundary URLs
