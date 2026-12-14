@@ -4,8 +4,11 @@ STAC for the map: turn a collection into layer specs, search STAC-GeoParquet
 imagery, and search a `collections.parquet` index. Headless — no DOM and no
 map library; the controls that use it live in `@cngeo/maplibre`.
 
-Four things, each usable without the others: `layersFromCollection`,
-`imageryProfile` + `ImagerySearch`, `CatalogIndex`, and `chunksFromStac`.
+Six things, each usable without the others: `layersFromCollection`,
+`imageryProfile` + `ImagerySearch`, `CatalogIndex`, `chunksFromStac`,
+the [stac-mosaic](https://github.com/cholmes/stac-mosaic) reader
+(`mosaicProfile` + `resolveSelection`), and the two pieces that turn a whole
+raster collection into one map: `resolveMosaicTileset` and `seamlessTiers`.
 Recipes 6–9 of [`AGENTS.md`](../../AGENTS.md) run each against live data.
 How it came to be this shape is in
 [`docs/superpowers/specs/2026-11-25-map-widgets-design.md`](../../docs/superpowers/specs/2026-11-25-map-widgets-design.md).
@@ -461,6 +464,134 @@ Without one, a layer is credited with the collection's title and licence.
 
 Rejects `CATALOG_INDEX_INVALID` for something that is not a collections
 index. `close()` forgets what was read.
+
+## `mosaicProfile(collection, { asset? })` and `resolveSelection(profile, …)`
+
+The [stac-mosaic](https://github.com/cholmes/stac-mosaic) extension, read.
+It is the metadata that says how the items of a raster collection fit
+together: whether they tile their area or overlap, which asset holds the
+pixels, what a time slice is, and which item wins where several cover a
+point.
+
+```js
+import { mosaicProfile, resolveSelection } from '@cngeo/stac';
+
+const profile = mosaicProfile(collection);
+// { assets: ['data'], asset: 'data', overlap: false, sliceProperty: 'naip:year',
+//   sliceType: 'integer', slice: null, series: null, slices: [2021, 2023, 2025],
+//   default: { slice: 'latest', filter: 'eo:cloud_cover < 20', sortby: [...] } }
+
+const selection = resolveSelection(profile, { slices: [2021, 2023, 2025] });
+// { slice: 2025, where: [{ col: 'naip:year', op: '=', value: 2025 },
+//                        { col: 'eo:cloud_cover', op: '<', value: 20 }],
+//   sort: { by: 'datetime', order: 'desc' }, refused: null,
+//   description: 'naip:year = 2025 and eo:cloud_cover < 20' }
+```
+
+- The selection rule is the extension's own: *the first item, in `sortby`
+  order, whose footprint contains that location, among the items of the
+  selected slice that satisfy `filter`*. `where` is the filter half of it in
+  the one `Predicate` vocabulary (through
+  [`parseCql2Text`](../spec/README.md#cql2-text)); `sort` is the order half,
+  in `ImagerySearch`'s shape.
+- `mosaic:default.slice` may be the reserved `"latest"`, which is the
+  greatest slice by `mosaic:slice_type` — integers numerically, dates as
+  dates, strings by code point. `compareSlices` and `sortSlices` are
+  exported for a switcher that has to order them the same way.
+- The slice predicate is added **only where a slice property partitions the
+  collection**. For a series of slice collections (`mosaic:series`, one
+  collection per year) the slice IS the collection: narrowing by a property
+  that does not exist would select nothing.
+- A `filter` this client cannot honour comes back in `refused` — with the
+  reason and offset — and does **not** silently become "no filter". A page
+  that drew everything would be showing something other than what the
+  publisher selected.
+- `mosaic:overlap` defaults to **true**, as the extension says. The
+  difference matters: `false` means the items of a slice tile their area, so
+  every one in view is wanted and a server mosaic can stand in for all of
+  them; `true` means choosing between them is the whole problem.
+- `seriesOf(root, { children })` groups sibling collections of one
+  `mosaic:series` into a slice ladder.
+
+## `resolveMosaicTileset(baseUrl, itemsUrl, { assetKey?, preset?, fetch? })`
+
+The raster branch of a Portolan tiles service's lookup, as a client.
+
+A service that renders a collection's items into a mosaic publishes, under
+one sharded index, an entry keyed by the collection's **item-mirror URL**;
+the entry names a tileset id and its presets, and each preset has a static
+TileJSON. One function walks it:
+
+```js
+import { resolveMosaicTileset } from '@cngeo/stac';
+
+const found = await resolveMosaicTileset(
+  'https://tiles.portolan-sdi.org',
+  'https://data.source.coop/ftw/global-data-2e/raster/2024/items.parquet',
+  { assetKey: 'data' },
+);
+found.fields;   // { tiles: ['https://…/{z}/{x}/{y}.png'], minzoom: 0, maxzoom: 16,
+                //   bounds: [...], tileSize: 256, attribution: '…' }
+```
+
+- One shard is fetched, named by the first two hex characters of the SHA-256
+  of the href's UTF-8 bytes. **A shard that loads and holds nothing is the
+  answer** — the whole index is fetched only when there is no shard at all,
+  which is what a sharded index exists to avoid.
+- The TileJSON's `portolan:source` must equal the href the lookup was keyed
+  under, exactly. A service that answers with a tileset of some other
+  dataset is not a near miss; it is the wrong pixels.
+- A TileJSON with `vector_layers` is refused: that is a vector tileset
+  answering a raster question.
+- A service that is unreachable, or that holds nothing for this collection,
+  is **not an error**: it is one fewer tier. `resolveRasterRecords` returns
+  `[]`.
+- `lookupUrl`, `shardUrl`, `shardPrefix`, `rasterTilejsonUrl`,
+  `rasterTilejsonFields`, `loadRasterTilejson` and `rasterPreset` are
+  exported for a host that already speaks this contract (portolan-browser
+  does) and wants to use one half of it.
+
+## `seamlessTiers(collection, { baseUrl, tilesService?, … })`
+
+A whole raster collection as one map: which tiers to draw, at which zooms,
+and why. This is the headless half of the seamless raster layer — it fetches
+at most a lookup shard and a TileJSON, touches no map library, and returns a
+plan.
+
+```js
+import { seamlessTiers, showingAt } from '@cngeo/stac';
+
+const plan = await seamlessTiers(collection, { baseUrl, tilesService: 'https://tiles.portolan-sdi.org' });
+plan.tiers.map((t) => `${t.tier} z${t.minzoom}-${t.maxzoom}`);
+// ['overview z0-10', 'footprints z7-22', 'items z10-22']
+plan.skipped;    // [{ tier: 'mosaic', reason: 'the tiles service holds no mosaic for this collection' }]
+showingAt(plan, 12, { items: 3 }).line;  // 'Showing source data: 3 images at full resolution.'
+```
+
+The ladder, in order, and the rule for each rung:
+
+| tier | when | what it is |
+|---|---|---|
+| `mosaic` | the tiles service has one for this collection's item mirror | one XYZ raster source, `z0` to the GSD-derived ceiling. For a wall-to-wall collection (`mosaic:overlap: false`) this is the **whole** ladder: the service renders the overview below the item-index floor itself, so a client that added tiers under it would be drawing the same pixels twice |
+| `overview` | the collection publishes an `overview`-role COG | that COG, drawn in the browser, below the zoom where items are worth loading. A `thumbnail` is never mistaken for one; a per-slice `mosaic:slice` asset wins for the slice being shown |
+| `footprints` | there is a footprint PMTiles asset, else an item mirror | where the data is, at zooms where the data itself is too much. PMTiles where published; else a viewport-filtered read of the mirror under a row-group budget |
+| `items` | zoomed past `zooms.item` | the items' own COGs for this view, capped (16 by default). `mosaic:overlap: true` draws one — the reader's pick, else the first in `sortby` order |
+
+- `zooms.native` is the items' own resolution as a zoom (`zoomFromGsd`, the
+  same formula the tiles service uses). `zooms.item` — where footprints give
+  way to pixels — defaults to six levels below it, which is about where a
+  single-file overview of a whole collection runs out; pass `overviewZoom`
+  if you have read the overview's header, or `itemZoom` to set it outright.
+- The budget is in the plan, not hidden in a renderer: `maxItems`,
+  `maxRowGroups` and the footprint `limit` are all overridable, and a read
+  whose plan exceeds the row-group cap is refused **before a row is read**.
+- A collection with nothing to draw gets an empty `tiers` and a populated
+  `skipped`. Every absent tier has a sentence saying why, which is the
+  difference between a page that is broken and a page that is honest.
+- `tiersAtZoom(plan, z)` and `showingAt(plan, z, counts?)` are the two
+  functions a UI needs: what to draw, and what to say it is drawing.
+  `showingAt` calls it **source data** only when the items' own pixels are
+  on the map — a zoom threshold alone would promise them one frame early.
 
 ## `chunksFromStac(collection, { baseUrl, fetch?, unit?, format?, assetType? })`
 

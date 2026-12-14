@@ -163,6 +163,16 @@ function settleProfile(profile, described) {
   const has = (name) => (real ? real.has(name) : declared ? declared.has(name) : false);
   const settled = { ...profile, table: { ...profile.table }, filters: [...profile.filters] };
 
+  // The dataset's bbox COVERING (`{ kind: 'struct', column: 'bbox' }` for a
+  // stac-geoparquet mirror), as `extract-core` inferred it from the real
+  // schema. Exposed because two callers outside this file need it and have no
+  // other way to learn it: `compileConditions({ bbox })`, whose `is within
+  // box` operator is unanswerable without one, and the seamless raster
+  // layer's footprint tier, whose whole saving depends on there being a
+  // covering to filter on instead of the geometry (see `search`'s
+  // `footprints` option).
+  if (described.table?.bbox) settled.covering = described.table.bbox;
+
   if (real) {
     if (settled.table.timeColumn && !has(settled.table.timeColumn)) delete settled.table.timeColumn;
     const interval = settled.table.timeInterval;
@@ -214,6 +224,7 @@ export class ImagerySearch {
    *                        for requests (`@cngeo/extract-core`'s `resolveCoalescePolicy`). Off unless
    *                        asked for: `true` halves the request count of an s2 search for +26% bytes,
    *                        which measured no faster at the default 12 concurrent reads.
+   *   footprints?: 'geometry'|'bbox',  What a scene's footprint is read from. See `search()`.
    * }} [options]
    */
   constructor(profile, options = {}) {
@@ -235,6 +246,7 @@ export class ImagerySearch {
     // the request count costs +26% bytes, and measured no faster at the
     // engine's 12 concurrent reads (extract-core's `resolveCoalescePolicy`).
     this._coalesce = options.coalesce;
+    this._footprints = options.footprints === 'bbox' ? 'bbox' : 'geometry';
     this._generation = 0;
     /** @type {AbortController|null} */
     this._controller = null;
@@ -377,6 +389,26 @@ export class ImagerySearch {
    * `onScenes` receives matches as each row group is read, unsorted and
    * uncut; the resolved `scenes` is the sorted, limited answer.
    *
+   * `footprints` is what a scene's footprint is read from, and on a large
+   * item mirror it is the difference between a search and a download:
+   *
+   *   `'geometry'` (the default) reads the geometry column and decodes it, so
+   *      a scene carries its real polygon and the spatial filter is the exact
+   *      edge test (`spatial.mode: 'intersects'`).
+   *   `'bbox'` reads NEITHER: the projection drops the geometry column and
+   *      the spatial filter is `mode: 'bbox'`, which `columns.js`'s
+   *      `geometryNeededForFilter` answers with "the covering's own
+   *      statistics are enough". A scene's footprint is then its bbox, which
+   *      `footprintsGeoJson` already draws as a rectangle.
+   *
+   * Measured on FTW 2024's item mirror (14,593 items, 19.98 MB, ONE row
+   * group, so row-group pruning has nothing to prune and the projection is
+   * the only lever that exists): the geometry column is 18.64 MB of it and
+   * the four `bbox` struct fields are 0.28 MB. `'bbox'` is what the seamless
+   * raster layer's footprint tier uses for exactly that reason -- a national
+   * footprint read for ~0.3 MB rather than ~19 MB -- and it is why that tier
+   * can run at all on a collection with no row groups to prune.
+   *
    * @param {{
    *   area?: import('@cngeo/spec').Area|null,
    *   time?: { start?: string, end?: string, closed?: string },
@@ -384,6 +416,7 @@ export class ImagerySearch {
    *   sort?: { by?: string, order?: 'asc'|'desc' },
    *   limit?: number,
    *   scanLimit?: number,
+   *   footprints?: 'geometry'|'bbox',
    *   onScenes?: (scenes: Scene[]) => void|Promise<void>,
    *   onPlan?: (plan: object) => void,
    *   onProgress?: (progress: object) => void,
@@ -417,13 +450,23 @@ export class ImagerySearch {
         query.time && (query.time.start || query.time.end)
           ? { ...query.time, ...(query.time.start ? { start: asUtc(query.time.start) } : {}), ...(query.time.end ? { end: asUtc(query.time.end) } : {}) }
           : null;
+      const footprints = query.footprints ?? this._footprints;
+      const boxOnly = footprints === 'bbox';
       const filter = {
         spec: 'cng-filter/1.0',
-        spatial: { mode: 'intersects' },
+        spatial: { mode: boxOnly ? 'bbox' : 'intersects' },
         ...(time ? { time } : {}),
         ...(Array.isArray(query.where) && query.where.length ? { where: query.where } : {}),
         // `includeBbox`: without it extract-core drops a covering column from the output.
-        columns: { include: profile.searchColumns, includeBbox: true },
+        // `dropGeometry` is both halves of `'bbox'`: the geometry is left out of
+        // the OUTPUT by `resolveOutputColumns` and out of the READ by
+        // `resolveReadColumns`, which only forces it in when the filter needs
+        // it -- and with a covering and `mode: 'bbox'`, it does not.
+        columns: {
+          include: boxOnly ? profile.searchColumns.filter((c) => c !== profile.table.geometryColumn) : profile.searchColumns,
+          includeBbox: true,
+          ...(boxOnly ? { dropGeometry: true } : {}),
+        },
         limit: scanLimit,
       };
       /** @type {Scene[]} */
@@ -432,6 +475,9 @@ export class ImagerySearch {
         cache: this._cache,
         fetch: this._fetch,
         signal: controller.signal,
+        // With `footprints: 'bbox'` the geometry column is not read, so there
+        // is nothing to decode and nothing to hand back under its name.
+        ...(boxOnly ? { geometry: /** @type {const} */ ('none') } : {}),
         // A search's row reads are small, so a whole-response limit is safe
         // here (it is not for a download). A read that trips it is made again.
         requestTimeoutMs: this._timeoutMs,

@@ -29,12 +29,14 @@ npm run check:deck                    # the committed deck.gl bundle equals a fr
 node docs/verify-snippets.mjs         # every snippet in every doc, live data
 node docs/verify-snippets.mjs agents  # just AGENTS.md's recipes 1-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
+node docs/verify-snippets.mjs raster  # the CQL2, stac-mosaic and tier-ladder snippets
 
 python3 serve.py 8000 &
 node examples/quickstart/verify.mjs 8000
 node examples/address-search/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
 node examples/parquet-query/verify.mjs 8000
+node examples/seamless-raster/verify.mjs 8000
 
 # Address matching, measured: ~1,550 cases generated live from the
 # St. Louis gazetteer, scored per category against a 90% blended bar.

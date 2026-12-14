@@ -21,4 +21,23 @@ export { ImagerySearch, sortScenes } from './imagery-search.js';
 export { CatalogIndex } from './catalog-index.js';
 export { RENDER_FIELDS, renderFromLayers, layersFromRender } from './render-column.js';
 export { chunksFromStac } from './chunks-from-stac.js';
+// The seamless raster layer's headless half (issue #19): the stac-mosaic
+// extension read off a collection, its default-selection rule evaluated into
+// the one predicate model, the tiles service's raster branch, and the tier
+// ladder itself. No DOM and no map library, so `@cngeo/maplibre`'s adapter,
+// a Vue host and a QGIS plugin decide the ladder the same way.
+export { MOSAIC_PREFIX, MOSAIC_SCHEMA, SLICE_TYPES, LATEST, mosaicProfile, resolveSelection, compareSlices, sortSlices, latestSlice, seriesOf } from './mosaic.js';
+export {
+  RASTER_KINDS,
+  lookupUrl,
+  shardUrl,
+  rasterTilejsonUrl,
+  shardPrefix,
+  resolveRasterRecords,
+  rasterTilejsonFields,
+  loadRasterTilejson,
+  rasterPreset,
+  resolveMosaicTileset,
+} from './tiles-service.js';
+export { seamlessTiers, tiersAtZoom, showingAt, zoomFromGsd, DEFAULT_MAX_ITEMS, DEFAULT_MAX_ROW_GROUPS, DEFAULT_FOOTPRINT_LIMIT } from './seamless.js';
 export { MINISEARCH_URL, loadMinisearch, setMinisearchModules, clearMinisearchModules } from './minisearch-loader.js';

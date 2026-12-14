@@ -3944,6 +3944,20 @@ is what crosses the wire.** Our packages are budgets to hold, not measurements
 > A page that shows a timeline or imagery therefore costs about two map
 > libraries more than one that does not. It is paid on first use of such a
 > layer, and stated here so nobody finds it by measuring.
+>
+> **Amendment (2026-12-14, the seamless raster ladder, issue #19).** Three
+> rows move again, and one caveat is recorded:
+>
+> | artifact | gz | was | why |
+> |---|---|---|---|
+> | `@cngeo/spec` | **15.0 KiB** | 12.5 | `cql2.js` (+2.6): a CQL2-Text parser for the subset the stac-mosaic extension requires, producing the same `Predicate` rows `conditions.js` does. It is here for the reason `conditions.js` is here — `@cngeo/maplibre` must reach it and does not depend on `extract-core`, which re-exports it — and the alternative is a second parser with a second idea of what a filter means. |
+> | `@cngeo/stac` | **22.2 KiB** | 15.5 | Six things now, not four: the stac-mosaic reader (`mosaic.js`), the tiles-service raster lookup client (`tiles-service.js`), and the tier assembly itself (`seamless.js`). All three are headless STAC-for-the-map and belong beside `imageryProfile`, which they use; none of them touches a map library. |
+> | `@cngeo/maplibre` | **72.9 KiB** | 79.2 | +3 files (a `raster-tiles` renderer, the selection store, the seamless raster layer) and the number went **down**, because the 79.2 KiB recorded here on 2026-12-14 is not reproducible by the method this section states. Re-measuring the same unchanged code gives 67.8 KiB. The row above is one fresh measurement of the current tree; the earlier figure should be read as "measured some other way", not as a 6 KiB saving. |
+>
+> No new package and no new dependency: the ladder is three files in `stac`,
+> one parser in `spec` and three in `maplibre`. The §3.1 package-grain rule
+> (a package is a dependency boundary, not a subject heading) is what decides
+> that, and it is the same argument #21 made for the condition model.
 
 **Realistic page totals** (min+gz, excluding the map library):
 

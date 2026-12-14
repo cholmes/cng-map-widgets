@@ -52,6 +52,9 @@ import { layersFromCollection } from './layers-from-collection.js';
  * @property {string} [displayAsset]  The item asset key to draw.
  * @property {{ column?: string, asset?: string }} [thumbnail]  A URL column, or an asset key.
  * @property {'struct'|'json'|'unknown'} assets   How the `assets` column is encoded.
+ * @property {{ kind: string, column?: string }} [covering]  The item table's bbox covering, as
+ *   `@cngeo/extract-core` inferred it from the real schema. Present only after `ImagerySearch.warm()`,
+ *   and only for a dataset whose schema (or descriptor) says.
  * @property {ImageryFilter[]} filters
  * @property {string[]} searchColumns   What a search reads.
  * @property {(scene: object) => string|undefined} [assetHref]  A convention shortcut to a scene's picture.

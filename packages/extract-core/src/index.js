@@ -52,6 +52,13 @@ export {
   filterFromConditions,
   describeCondition,
   describeConditions,
+  // And the published half of the same model: a `mosaic:default.filter` in
+  // CQL2-Text, parsed into this package's own `Predicate` vocabulary
+  // (`@cngeo/spec`'s cql2.js).
+  CQL2_REFUSALS,
+  parseCql2Text,
+  describePredicate,
+  describeWhere,
 } from '@cngeo/spec';
 export { rowMatchesArea, bboxIntersectsAny, pointInGeometry, geometriesIntersect, geometryIntersectsArea } from './spatial.js';
 export { decodeWkbGeometry, bboxOfAnyGeometry } from './wkb-geometry.js';

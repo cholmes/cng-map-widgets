@@ -33,9 +33,13 @@ import { registerLayerRenderer } from './layer-manager.js';
 import { pmtilesVectorRenderer } from './renderers/pmtiles-vector.js';
 import { geojsonRenderer } from './renderers/geojson.js';
 import { cogRenderer } from './renderers/cog.js';
+import { rasterTilesRenderer } from './renderers/raster-tiles.js';
 import { timelineRenderer } from './timeline/timeline-renderer.js';
 
 registerLayerRenderer('pmtiles-vector', pmtilesVectorRenderer);
+// A plain MapLibre raster source: no deck.gl, so a page whose collection
+// resolves to a server-rendered mosaic never fetches the deck.gl bundle.
+registerLayerRenderer('raster-tiles', rasterTilesRenderer);
 registerLayerRenderer('geojson', geojsonRenderer);
 registerLayerRenderer('cog', cogRenderer);
 // `@cngeo/timeline` itself is fetched only when a timeline layer is added.
@@ -59,6 +63,12 @@ export { CatalogSearchControl, catalogAddProvider, KIND_LABELS, EXTENT_SOURCE, E
 export { QueryBuilderControl, compileNotice, validationNotice, OPERATOR_LABELS } from './query-builder-control.js';
 export { createCatalogSearchModel, catalogStatusOf, extentsGeoJson } from './catalog-search-model.js';
 export { createImagerySearchModel, footprintsGeoJson, areaFromBounds, whereFromFilters, statusOf, defaultTimeWindow } from './imagery-search-model.js';
+// The seamless raster layer (issue #19) and the selection store every view of
+// one collection's item mirror shares (plan D4). The ladder itself is
+// `@cngeo/stac`'s `seamlessTiers`; these two put it on a map and keep the
+// query panel, the scene search and the layer in step.
+export { createSelectionStore, SELECTION_EVENTS } from './selection-store.js';
+export { createSeamlessRasterLayer } from './seamless-raster-layer.js';
 export {
   createDrawTool,
   rectangleRingFromCorners,

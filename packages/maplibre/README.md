@@ -59,12 +59,17 @@ From npm: `npm i @cngeo/maplibre`.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/maplibre` src | 39 | 408.4 KiB | 125.0 KiB | **79.2 KiB** | was ≤ 8 KB min+gz |
+| `@cngeo/maplibre` src | 42 | 445.3 KiB | 135.9 KiB | **72.9 KiB** | was ≤ 8 KB min+gz |
 | `vendor/deck-stack.js` (deck.gl + deck.gl-raster) | 1 | 1.43 MiB | **0.43 MiB** | — | — |
 
-Measured 2026-12-14. The budget was set when this package was one control;
-it is now six controls, a layer manager and four renderers, and a page that
-uses only `GeocoderControl` still downloads all 79 KiB (the design doc's §4.5
+Measured 2026-12-14, after the seamless raster layer. The stripped column
+went *down* while the package gained three files: re-measuring the unchanged
+code by the stated method gives 67.8 KiB, so the 79.2 KiB recorded here
+earlier the same day was arrived at some other way, and this row is one fresh
+measurement of all three columns. The budget was set when this package was
+one control; it is now six controls and a headless selection store, a layer
+manager and five renderers, and a page that uses only `GeocoderControl`
+still downloads all 73 KiB (the design doc's §4.5
 amendment says why that was accepted). The deck.gl bundle is fetched the
 first time a COG or a timeline layer is added, and never otherwise.
 
@@ -333,8 +338,8 @@ measured weight that comparison was based on.
 
 ## Layers
 
-A layer stack for a map: styled vector tiles, COGs and GeoJSON in one ordered
-list, with a panel to drive it. Working example:
+A layer stack for a map: styled vector tiles, server-rendered XYZ raster
+tiles, COGs and GeoJSON in one ordered list, with a panel to drive it. Working example:
 [`examples/layers-demo`](../../examples/layers-demo/index.html).
 
 ```js
@@ -416,8 +421,11 @@ shows nothing in a browser without `EXT_texture_norm16` and nothing reports
 it (`deckSupport()` tells you whether the browser has either). Stretches and band composites are imagery work
 for a later phase.
 
-**What draws what.** `pmtiles-vector` and `geojson` are MapLibre style
-layers. A `geojson` layer given a `source.url` is **fetched by the renderer**
+**What draws what.** `pmtiles-vector`, `raster-tiles` and `geojson` are
+MapLibre style layers. `raster-tiles` is a server-rendered XYZ tileset as a
+plain MapLibre raster source — the cheapest renderer here, and the one a
+tile service's mosaic needs: no deck.gl, no reprojection, the service's own
+`tileSize` (256 unless it says otherwise) and its own attribution. A `geojson` layer given a `source.url` is **fetched by the renderer**
 and the parsed document becomes the source's `data`: handed to MapLibre as a
 URL, a 404 or an HTML error page is reported only as a map `error` event, and
 the layer sat in the list as `ready` with nothing drawn. A bad response or a
@@ -854,6 +862,84 @@ and `@cngeo/timeline`'s own exports (passed as `timeline` below):
 factory)` adds one for `chunk.format: name`: a `ChunkFormat` from
 `@cngeo/timeline` whose mounts also return `layers(state, beforeId)` (deck.gl
 layers). `pmtilesChunkFormat()` is exported as the example.
+
+### `createSelectionStore(options?)`
+
+One model of *which rows of this collection are we talking about*, for every
+view that shows them. A query panel, a scene search, a slice switcher and a
+layer that draws the result all read and write this one object, so they
+cannot disagree — the "one query core, many linked views" half of the
+seamless-raster design.
+
+```js
+import { createSelectionStore, QueryBuilderControl } from '@cngeo/maplibre';
+import { seamlessTiers } from '@cngeo/stac';
+
+const plan = await seamlessTiers(collection, { baseUrl });
+const store = createSelectionStore({
+  conditions: plan.selection.conditions,      // the publisher's own default selection
+  sliceProperty: plan.mosaic.sliceProperty,
+  covering: { kind: 'struct', column: 'bbox' },
+});
+
+store.bindQueryBuilder(queryControl);    // the panel edits the conditions, both ways
+store.bindImagerySearch(searchModel);    // the window and the hover, both ways
+store.where();                           // the compiled Predicate rows, base rule included
+store.filter().filter;                   // the whole FilterSpec: where + area + time + columns
+```
+
+- **The reader's conditions AND onto the publisher's rule, they do not
+  replace it.** That is `filterFromConditions({ base })` from
+  [`@cngeo/spec`](../spec/README.md#the-condition-model), and this store is
+  what uses it; the base is the collection's `mosaic:default.filter` and the
+  slice test.
+- One compile. `where()`, `filter()` and `describe()` all come from the same
+  call, so what a panel says a reader is looking at is what was run.
+- `setSlice()` clears the picked scene: a scene belongs to the slice it was
+  found in.
+- `on('change', (state, what) => …)` says *what* changed — `conditions`,
+  `slice`, `area`, `time`, `scene`, `hovered`, `columns` — so a view that
+  only cares about the hover does not re-read a file. `key()` changes only
+  when the answer would.
+- `setTable({ covering, geometryColumn })` when a file's footer has been
+  read: `is within box` compiles to comparisons on the covering, and without
+  one it is honestly `unsupported` rather than quietly approximated.
+
+### `createSeamlessRasterLayer({ map, manager, plan, store, search, … })`
+
+The ladder from [`seamlessTiers`](../stac/README.md#seamlesstiers), on a map.
+Working example:
+[`examples/seamless-raster`](../../examples/seamless-raster/index.html).
+
+```js
+const layer = createSeamlessRasterLayer({ map, manager, plan, store, search });
+layer.on('change', () => {
+  indicator.textContent = layer.state.showing.line;        // 'Showing source data: 3 images…'
+  indicator.classList.toggle('is-source', layer.state.showing.source);
+  links.replaceChildren(...layer.state.items.map(sceneLink));   // one link per scene drawn
+});
+await layer.start();
+```
+
+- It owns the tier swap: at every view it works out which rungs are in play
+  and adds or removes them through the `LayerManager`. Layers a reader added
+  themselves are never touched — the ones it owns are prefixed
+  `cng-seamless:<plan id>:`.
+- **One read serves both the footprint and the item tier**, keyed on the
+  selection, the rounded viewport and the zoom floor. Panning inside a view
+  that has been answered reads nothing.
+- The budget is enforced on the read's **plan**, which arrives before any
+  row: over the cap, the read is cancelled, `state.refused` says in words
+  what was asked for, and nothing is drawn. The cost of a refusal is the
+  file's footer.
+- `state.showing` is the indicator's text and whether it is the source data
+  — the latter only when the items' own pixels are on the map.
+  `state.items` carries, per scene, the id, the title, the layer it was
+  drawn as, and a link to the scene itself.
+- `slices()` is a switcher's model, and says whether choosing another slice
+  needs the host to fetch another collection (for a series it does: the
+  slice IS the collection). `setPlan(next)` swaps one for another and takes
+  the old tiers off.
 
 ### Loaders
 
