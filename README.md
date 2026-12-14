@@ -307,11 +307,11 @@ Three ideas carry the design:
 
 | package | what it does | size (gz, comments stripped) |
 |---|---|---|
-| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 7.7 KiB |
+| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, the condition model that compiles a reader's query into one `FilterSpec` predicate vocabulary, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 12.5 KiB |
 | [`@cngeo/geocoder-core`](packages/geocoder-core/README.md) | Manifest or STAC-Collection + index load (full or HTTP-range), prefix search, ranking with result diversity, address matching against a gazetteer that publishes addresses, geometry resolution → `Area`. No DOM. | 16.1 KiB |
 | [`@cngeo/upload-core`](packages/upload-core/README.md) | GeoJSON file/drop/paste → the same `Area`, with every repair reported. | 4.3 KiB |
 | [`@cngeo/extract-core`](packages/extract-core/README.md) | Collection resolution, the metadata-only pruning cascade, estimates with a ceiling, streaming sinks, `geojson` + `geoparquet` writers. | 41.1 KiB |
-| [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 60.3 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
+| [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 79.2 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
 | [`@cngeo/openlayers`](packages/openlayers/README.md) | The geocoder control, outline layer and fit in OpenLayers, plus the EPSG:4326 ⇄ view-projection bridge. (The 0.4.0 widgets are MapLibre only.) | 10.6 KiB |
 | [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items. | 15.5 KiB |
 | [`@cngeo/timeline`](packages/timeline/README.md) | A timeline over chunked data, with no map library: bucket keys and axis arithmetic, the rules for which chunks a view needs, the orchestrator, a playback clock and the canvas track. Any chunk format plugs in. | 16.3 KiB |
@@ -336,10 +336,12 @@ And one package that is not about vectors at all:
 
 Sizes are every `.js` file under `src/`, concatenated, comments stripped,
 `gzip -9` — the honest stand-in for the minified build that does not exist
-yet — measured 2026-11-25. Only `spec` and `upload-core` are still inside the
+yet — measured 2026-11-25, except `spec` and `maplibre`, re-measured
+2026-12-14 when the condition model and its control landed in them (the other
+rows have not been re-measured since, and some have grown). Only `upload-core` is still inside the
 [design-doc §4.5 budgets](docs/design/widgets-architecture.md#45-bundle-weight-budget),
 which were set before most of this was written; the amendment there has the
-comparison. Add `hyparquet` (46.9 KiB gz) and `hyparquet-compressors` (69.1 KiB as
+comparison, `spec` included. Add `hyparquet` (46.9 KiB gz) and `hyparquet-compressors` (69.1 KiB as
 fetched) for anything that reads parquet.
 
 Each package's own README is the API reference for it. Any further directory
@@ -347,7 +349,7 @@ under `packages/` is work in flight and gets a row here once it has one.
 
 ## Examples
 
-Twelve working demos, every one driven by a Playwright script against live
+Thirteen working demos, every one driven by a Playwright script against live
 data. Open [`examples/index.html`](examples/index.html) for the gallery with
 screenshots and readable source.
 
@@ -364,6 +366,7 @@ screenshots and readable source.
 | [`imagery-search`](examples/imagery-search/) | One search panel over three collections that agree on almost nothing — Sentinel-2, NAIP, OpenAerialMap — with footprints, thumbnails and "Add to map". |
 | [`catalog-search`](examples/catalog-search/) | The Portolan registry's 6,941 collections, searched as you type by text, map area and licence; a result becomes a layer. |
 | [`timeline-firms`](examples/timeline-firms/) | Twenty-six years of fire detections as 29 chunks (yearly, a rolling week, a monthly overview): a histogram, a selection, play / pause. |
+| [`parquet-query`](examples/parquet-query/) | Build a query over a published GeoParquet or stac-geoparquet file and run it with no query server: conditions compile to the one structured predicate model, prune row groups from the file's own statistics, and land in a table and on the map. |
 | [`address-search`](examples/address-search/) | Street addresses from a 786,159-row gazetteer, including house numbers that exist only inside a parcel range — with the retry rung and the interpolation arithmetic shown for every result. |
 
 The quickstart and geocoder-demo carry a ⚙ **gazetteer picker** (top

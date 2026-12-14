@@ -53,13 +53,19 @@ No build step exists yet, so what crosses the wire is the commented source.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/spec` src | 9 | 47.0 KiB | 13.8 KiB | **6.2 KiB** | ≤ 10 KB min+gz |
+| `@cngeo/spec` src | 11 | 93.4 KiB | 29.4 KiB | **12.5 KiB** | ≤ 10 KB min+gz |
 
-Measured with `cat src/*.js | gzip -9`; the stripped column is the same with
-block and line comments removed, which is the closest honest stand-in for the
-minified build that §4.5 budgets against. This package is comfortably inside
-its budget; the gap between columns 4 and 5 is doc comments, which a build
-would drop.
+Measured 2026-12-14 with `cat src/*.js | gzip -9`; the stripped column is the
+same with block and line comments removed, which is the closest honest
+stand-in for the minified build that §4.5 budgets against. The gap between
+columns 4 and 5 is doc comments, which a build would drop.
+
+This package is **over** its budget, by 2.5 KiB. The condition model
+(`conditions.js`) is why: it is about 4 KiB stripped, and it is here rather
+than in `@cngeo/extract-core` because `@cngeo/maplibre` has to reach it and
+does not depend on that package. The design doc's §4.5 amendment carries the
+row; the alternative — a copy of the predicate vocabulary per package — is
+the thing `@cngeo/spec` exists to prevent.
 
 ---
 
@@ -366,6 +372,88 @@ layer.attribution;  // []
 Every URL must be absolute `http(s)`: the `source` URLs above, `thumbnail`,
 and each `attribution[].url` (they end up in an `<img src>` and an `href`).
 `bbox` is `[w, s, e, n]` with `w <= e`.
+
+### The condition model
+
+A reader's query as editable rows — `{ column, op, value, kind }` — and its
+compilation into the `FilterSpec` vocabulary `@cngeo/extract-core` executes.
+This is portolan-browser's GeoParquet/Iceberg query builder, moved here so
+that a query panel, a scene search and a layer's saved default-selection rule
+mean the same thing by a filter. No DOM, no I/O.
+
+```js
+import {
+  columnsFromParquetSchema, filterableColumns,
+  addCondition, retargetCondition, patchCondition,
+  validateConditions, compileConditions, filterFromConditions,
+} from '@cngeo/spec';
+
+// Type a file's columns from its footer. GeoParquet 1.x geometry is plain
+// WKB in a BYTE_ARRAY, so the geometry column is named, not guessed.
+const columns = filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn: 'geometry' }));
+// [{ name: 'confidence', type: 'float32', kind: 'number' }, ...]
+
+let conditions = addCondition([], columns);                      // one row, first column
+conditions = patchCondition(conditions, 0, { op: 'gte', value: '98' });
+
+validateConditions(conditions);        // null, or { index, reason: 'invalidNumber' | ... }
+compileConditions(conditions).where;   // [{ col: 'confidence', op: '>=', value: 98 }]
+
+// Everything a query needs, in one object:
+const { filter, area, warnings, unsupported } = filterFromConditions(conditions, {
+  bbox: covering,        // the dataset's bbox covering; `is within box` needs it
+  geometryColumn: 'geometry',
+  limit: 200,
+  base: savedSelectionRule,   // its own `where` is kept, and these AND onto it
+});
+```
+
+| export | notes |
+|---|---|
+| `OPERATORS` / `OPERATORS_BY_KIND` | The operator vocabulary, keyed by itself so a localized view can use the key as a locale key. Kinds: `text`, `number`, `date`, `boolean`, `geometry`. |
+| `columnKind(type)` | A type label → a kind, or `other` for what no box filter can compare (a geometry in another CRS, a geography, a struct, a list, binary). Reads Iceberg names (`long`, `decimal(9,2)`, `timestamptz`) and the Arrow spellings a STAC `table:columns` carries (`int64`, `timestamp[us, tz=UTC]`). |
+| `columnsFromParquetSchema(metadata, { geometryColumn? })` / `columnsFromTableColumns(list)` | `{ name, type, kind }[]` from a parquet footer or a STAC `table:columns` (repeats collapsed). |
+| `filterableColumns(fields)` / `sridGeometryColumns(fields)` | The columns to offer; and the geometry columns nothing can place, by name, for a warning. |
+| `newCondition`, `addCondition`, `removeCondition`, `patchCondition`, `retargetCondition`, `columnsForCondition` | Pure list editing. `retargetCondition` keeps the operator and value when the new column takes them; `columnsForCondition` keeps offering a column this snapshot no longer has, so a row still says what it reads. |
+| `isCompleteCondition` / `completeConditions` / `needsValue` | A row in progress is left out of a run. A null check needs no value. |
+| `validateConditions(conditions)` | `{ index, reason }` or null. Reasons: `CONDITION_ERROR_NUMBER` (`'invalidNumber'`), `CONDITION_ERROR_DATE`, `CONDITION_ERROR_BBOX`. `index` counts complete rows. |
+| `compileConditions(conditions, options?)` | `{ where, area, spatial, warnings, unsupported }`. See the table below. |
+| `filterFromConditions(conditions, options?)` | `{ filter, area, warnings, unsupported }` — a complete `FilterSpec` for `queryRows` / `estimate` / `download`. |
+| `conditionToPredicate`, `whereFromConditions`, `conditionColumns`, `conditionsKey`, `parseBbox` | The pieces. `conditionsKey` identifies a query (row ids excluded), for a cache or a saved rule. |
+| `describeCondition` / `describeConditions` | One query in English, for a status line or a layer subtitle. A localized host builds its own from `op`. |
+
+**What each operator becomes.** Eleven of thirteen are exact: `eq`/`ne`/`gt`/
+`gte`/`lt`/`lte` are `=`/`!=`/`<`/`<=`/`>`/`>=` (SQL's null rule included — no
+comparison matches a null, not even `is not`); `isNull`/`notNull` are
+`is_null`/`is_not_null` on a column of any kind; `starts` is `ilike`
+`value%`; `within` is four comparisons on the bbox covering, which is exact
+because a geometry lies inside an axis-aligned box exactly when its bounding
+box does; `intersects` becomes the `area` + `spatial.mode: 'intersects'` the
+engine already answers with a bbox prune and an exact edge test.
+
+Two differ from the SQL the browser used to generate, and are reported in
+`warnings` so a view can say so:
+
+- `contains` and `starts` are `ilike` `%value%` and `value%`, so a `%` or `_`
+  in the value is a **wildcard** (code `like-wildcards`, raised by both).
+  `Predicate`'s LIKE has no escape, and adding one would mean a new operator
+  in a vocabulary `prune.js`, a Python reader and every serialized
+  `FilterSpec` have to agree on.
+- a number past the exactly-representable integer range is rounded (code
+  `number-precision`), because `ScalarValue` is `string|number|boolean|null`:
+  a `FilterSpec` is embedded in a shareable `DownloadRequest` and must
+  survive `JSON.stringify`. The test asks the parsed value, not its spelling,
+  so `9007199254740993.0` and `+9007199254740993` warn exactly as the bare
+  digits do. A caller that needs exactness can put a `BigInt` into the
+  compiled `where` — both the evaluator and the row-group pruner compare
+  BigInts exactly.
+
+And one has no predicate: `geoContains` ("the geometry contains this box") is
+a containment test on decoded geometry, which neither `Predicate` nor
+`SpatialFilter` offers. It is listed in `unsupported` (`reason:
+'no-predicate'`) rather than approximated — a bbox-level answer would be
+wrong, not merely loose, for any concave shape. The other reasons are
+`no-bbox-covering`, `not-the-geometry-column` and `one-area-per-filter`.
 
 ### Errors
 

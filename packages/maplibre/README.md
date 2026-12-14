@@ -59,12 +59,12 @@ From npm: `npm i @cngeo/maplibre`.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/maplibre` src | 38 | 351.5 KiB | 106.2 KiB | **60.3 KiB** | was ≤ 8 KB min+gz |
+| `@cngeo/maplibre` src | 39 | 408.4 KiB | 125.0 KiB | **79.2 KiB** | was ≤ 8 KB min+gz |
 | `vendor/deck-stack.js` (deck.gl + deck.gl-raster) | 1 | 1.43 MiB | **0.43 MiB** | — | — |
 
-Measured 2026-11-25. The budget was set when this package was one control;
-it is now five controls, a layer manager and four renderers, and a page that
-uses only `GeocoderControl` still downloads all 60 KiB (the design doc's §4.5
+Measured 2026-12-14. The budget was set when this package was one control;
+it is now six controls, a layer manager and four renderers, and a page that
+uses only `GeocoderControl` still downloads all 79 KiB (the design doc's §4.5
 amendment says why that was accepted). The deck.gl bundle is fetched the
 first time a COG or a timeline layer is added, and never otherwise.
 
@@ -601,6 +601,62 @@ the stack is slotted under your layers instead. Declare again after
 `map.setStyle()`; `setTopLayers([])` lets go — and an owner that lets go
 keeps its place in the order, so declaring again does not put it above
 someone who declared later.
+
+### `new QueryBuilderControl({ columns?, conditions?, title?, help?, collapsed?, onRun?, onClear? })`
+
+Rows of a column, an operator and a value, which all must hold. Every
+decision about the query — which columns are offered, which operators each
+kind takes, which rows are finished, what is wrong with a value, what the
+conditions compile to — belongs to [`@cngeo/spec`'s condition
+model](../spec/README.md#the-condition-model); this control is the DOM.
+
+It deliberately does **not** run the query. A query needs a dataset, an
+engine, a cache and somewhere to put the rows; the host owns all four. The
+panel emits `run`, the host answers with `setStatus` / `setBusy`.
+
+```js
+import { queryRows, filterFromConditions, columnsFromParquetSchema, filterableColumns } from '@cngeo/extract-core';
+import { QueryBuilderControl } from '@cngeo/maplibre';
+
+const control = new QueryBuilderControl({ title: 'Query' });
+map.addControl(control, 'top-left');
+control.setColumns(filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn })));
+
+control.on('run', async (conditions) => {
+  control.setBusy(true);
+  // One compile: `filterFromConditions` returns the `warnings` and
+  // `unsupported` that `setCompileNotice` reads.
+  const compiled = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: 200 });
+  control.setCompileNotice(compiled);
+  const { filter, area } = compiled;
+  const { rows } = await queryRows(dataset, area, filter, { geometry: 'geojson' });
+  control.setStatus(`Matched ${rows.length} rows.`);
+  control.setBusy(false);
+});
+control.on('clear', () => { /* the reader emptied it */ });
+```
+
+| member | notes |
+|---|---|
+| `setColumns(columns)` | Offer another file's columns. Passed through `filterableColumns`, so a geometry in another CRS or a struct is never offered. A row naming a column this file lacks is kept and still shown. |
+| `setConditions(list)` / `conditions` / `completeConditions` | The rows. `completeConditions` is what a run reads. |
+| `on('run' \| 'clear' \| 'change', fn)` | Returns an unsubscribe. `run` carries the complete conditions. |
+| `run()` | What the Run button does: validate, then emit. Returns whether it emitted. An invalid row is named instead, and focus moves to the box that is wrong. |
+| `setStatus(text \| { tone, line })` / `setBusy(busy)` | What the panel says under the buttons; `busy` disables Run and says "Running…". |
+| `setCompileNotice(compiled)` | Say, in words, whatever `compileConditions` could not do — an unsupported operator, a LIKE wildcard, a rounded integer. `null` clears it. |
+| `compileNotice(compiled)` / `validationNotice(problem)` / `OPERATOR_LABELS` | The same wordings, exported, for a host that says them somewhere else. |
+
+The column picker is a plain `<select>`, not the combobox `GeocoderControl`
+builds: a combobox earns its ARIA when the list is a ranked search over
+thousands of rows, and a file's columns are a short fixed list that a screen
+reader and a phone keyboard already handle best. A value keystroke never
+rebuilds its row, so the caret and an IME survive; a column or operator
+change does rebuild (both the operator list and the kind of value box follow
+from the column) and focus is put back where it was. Buttons carry
+`data-cng-action="add" | "run" | "clear"`, so automation finds them by what
+they do rather than by their label.
+
+Live in [`examples/parquet-query`](../../examples/parquet-query/).
 
 ### `new CatalogSearchControl({ index, manager, limit?, collapsed?, useView?, title? })`
 

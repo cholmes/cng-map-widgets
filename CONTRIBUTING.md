@@ -34,6 +34,7 @@ python3 serve.py 8000 &
 node examples/quickstart/verify.mjs 8000
 node examples/address-search/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
+node examples/parquet-query/verify.mjs 8000
 
 # Address matching, measured: ~1,550 cases generated live from the
 # St. Louis gazetteer, scored per category against a 90% blended bar.

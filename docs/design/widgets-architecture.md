@@ -3926,7 +3926,8 @@ is what crosses the wire.** Our packages are budgets to hold, not measurements
 
 > **Amendment (2026-11-25, the map widgets).** The budgets above were set
 > before most of the code was written, and by 0.4.0 only `spec` (7.7 KiB of
-> ≤ 10) and `upload-core` (4.3 of ≤ 10) are inside theirs. Measured the same
+> ≤ 10) and `upload-core` (4.3 of ≤ 10) are inside theirs. (`spec` left its
+> budget on 2026-12-14: see the row below.) Measured the same
 > way for all (`src/**/*.js` concatenated, comments stripped, `gzip -9`,
 > 2026-11-25): `geocoder-core` 16.1 KiB (budget 15), `extract-core` 41.1
 > (30), `openlayers` 10.6 (9) — those three had drifted before the widgets —
@@ -3936,7 +3937,8 @@ is what crosses the wire.** Our packages are budgets to hold, not measurements
 > |---|---|---|---|
 > | `@cngeo/stac` | **15.5 KiB** | "≤ 6 KB, pure JSON traversal" | It is four things, two of which read parquet (through `extract-core`). The 6 KB charter was for one function. |
 > | `@cngeo/timeline` | **16.3 KiB** | — (new) | Includes the canvas track, about a third of it. |
-> | `@cngeo/maplibre` | **60.3 KiB** | "≤ 8 KB" | Five controls, a layer manager and four renderers, where there was one control. A page that uses only `GeocoderControl` still downloads all of it: the price of fewer packages, accepted (§3.1 amendment). |
+> | `@cngeo/spec` | **12.5 KiB** (2026-12-14, was 7.7) | "≤ 10 KB, bbox math, antimeridian, Visvalingam, validators. Types erase to nothing" | The condition model (`conditions.js`, #20) — a reader's query compiled into the one `FilterSpec` predicate vocabulary. It is here rather than in `extract-core` because `@cngeo/maplibre` has to reach it and does not depend on that package; the file's own header has the argument. The budget was written for "bbox math, antimeridian, Visvalingam, validators"; a shared predicate vocabulary is a fifth thing, and one every other package would otherwise copy. |
+> | `@cngeo/maplibre` | **79.2 KiB** (2026-12-14, was 60.3) | "≤ 8 KB" | Six controls, a layer manager and four renderers, where there was one control. A page that uses only `GeocoderControl` still downloads all of it: the price of fewer packages, accepted (§3.1 amendment). |
 > | deck.gl bundle (`packages/maplibre/vendor/deck-stack.js`) | **0.43 MiB** (1.43 MiB raw) | — | deck.gl core, layers, `MVTLayer`, `DataFilterExtension`, the MapLibre overlay, deck.gl-raster and its decode worker, as ONE module. Fetched the first time a COG or a timeline is drawn; never by a page that draws neither. |
 >
 > A page that shows a timeline or imagery therefore costs about two map
