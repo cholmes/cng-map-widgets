@@ -85,7 +85,6 @@
 import {
   queryRows,
   filterFromConditions,
-  compileConditions,
   describeConditions,
   columnsFromParquetSchema,
   filterableColumns,
@@ -330,12 +329,16 @@ async function run(conditions) {
   control.setStatus('Running…');
   setStatus(conditions.length ? `Running: ${describeConditions(conditions)}` : 'Reading the first rows…');
 
-  // What the conditions compile to, and what they could not say. The panel
-  // shows the second part; a condition this predicate model has no answer
-  // for is never silently dropped.
-  const compiled = compileConditions(conditions, { bbox: covering, geometryColumn });
+  // What the conditions compile to, and what they could not say. ONE
+  // compile: `filterFromConditions` hands back the `warnings` and
+  // `unsupported` of the `compileConditions` it ran, which is the shape
+  // `setCompileNotice` reads -- calling `compileConditions` again here just
+  // to ask the same question would be a second answer to keep in step with
+  // the first. A condition this predicate model has no answer for is never
+  // silently dropped.
+  const compiled = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: LIMIT });
+  const { filter, area } = compiled;
   control.setCompileNotice(compiled);
-  const { filter, area } = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: LIMIT });
 
   try {
     const result = await queryRows(dataset, area, filter, { cache, geometry: 'geojson', signal, onPlan: (plan) => {

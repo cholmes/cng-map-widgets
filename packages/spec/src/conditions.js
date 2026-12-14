@@ -444,17 +444,59 @@ const COMPARE_OPS = Object.freeze({
   [OPERATORS.lte]: '<=',
 });
 
-// LIKE's own metacharacters. A reader typing them into a "contains" box
-// means them literally; `predicate.js`'s `likeToRegExp` reads them as
-// wildcards and offers no escape. `compileConditions` reports this as a
-// warning rather than silently changing what the query means.
+// LIKE's own metacharacters. A reader typing them into a "contains" or
+// "starts with" box means them literally; `predicate.js`'s `likeToRegExp`
+// reads them as wildcards and offers no escape. `compileConditions` reports
+// this as a warning rather than silently changing what the query means.
 const LIKE_WILDCARDS = /[%_]/;
+
+/**
+ * The operators that compile to a LIKE, and so carry the reader's text into
+ * a pattern unescaped. Kept as a set beside `conditionToPredicate`'s two
+ * `ilike` branches so that adding a third there without warning about its
+ * wildcards is a test failure, not a silent one: `starts` shipped exactly
+ * that way -- `foo_bar` matched `fooXbar` and nothing said so.
+ */
+const LIKE_OPS = Object.freeze([OPERATORS.contains, OPERATORS.starts]);
+
+/** A decimal literal that names a whole number, as an exact BigInt, or null. */
+function integerLiteral(text) {
+  const match = /^([+-]?\d+)(?:\.0*)?$/.exec(text);
+  return match ? BigInt(match[1].replace(/^\+/, '')) : null;
+}
+
+/**
+ * Does this value lose digits on its way to a JavaScript `number`?
+ *
+ * Asked of the PARSED value rather than of a `/^-?\d+$/` spelling, which
+ * missed `9007199254740993.0` and `+9007199254740993` -- both round, and
+ * both used to compile silently.
+ *
+ * An integer literal is compared with the double EXACTLY, through BigInt, so
+ * a large value that happens to be representable does not warn. Past that,
+ * the test is magnitude: a literal in exponent notation above the
+ * exactly-representable integer range warns even when it is representable
+ * (`1e20`), which is the safe direction for a warning. A fraction INSIDE
+ * that range is an ordinary double and is not what this is about.
+ */
+function losesPrecision(value) {
+  const text = String(value ?? '').trim();
+  const n = parseNumber(text);
+  if (n === null || Number.isSafeInteger(n)) return false;
+  const exact = integerLiteral(text);
+  if (exact !== null) return exact !== BigInt(n);
+  return Math.abs(n) > Number.MAX_SAFE_INTEGER;
+}
 
 /** The scalar a condition's text stands for, by kind. @returns {string|number|boolean} */
 function scalarValue(condition) {
   const text = String(condition.value ?? '').trim();
   if (condition.kind === 'number') return parseNumber(text) ?? Number.NaN;
-  if (condition.kind === 'boolean') return text === 'true';
+  // Case-folded: the value is `'true'`/`'false'` when it comes from this
+  // package's own `defaultValue`/a `<select>`, but a saved rule, a URL
+  // parameter or a non-JavaScript producer can spell it `True`, which
+  // `=== 'true'` would read as FALSE -- the opposite of what was asked.
+  if (condition.kind === 'boolean') return text.toLowerCase() === 'true';
   // Epoch milliseconds, NOT the text: hyparquet decodes a DATE/TIMESTAMP
   // column to a `Date`, and `compareScalar` compares a Date against a
   // number. Against a string it would compare a number with a string, which
@@ -522,31 +564,37 @@ function bboxWithin(covering, box) {
  * |---|---|---|
  * | `eq`/`ne`/`gt`/`gte`/`lt`/`lte` | `=`/`!=`/`<`/`<=`/`>`/`>=` | 1:1, including SQL's null rule: `compareScalar` returns `null` for a null operand and every comparison on it is false, exactly as `col <> 'x'` on a NULL row is NULL and excludes it. |
  * | `isNull`/`notNull` | `is_null`/`is_not_null` | 1:1, on a column of any kind, geometry included. |
- * | `starts`        | `ilike` `value%`            | 1:1 -- both are case-insensitive. |
+ * | `starts`        | `ilike` `value%`            | Case-insensitive, as the browser's `STRPOS(LOWER(..)) = 1` was -- but see divergence 1, which it shares with `contains`. |
  * | `within`        | four comparisons on the bbox covering | 1:1 and EXACT: a geometry lies inside an axis-aligned box exactly when its bounding box does. Needs `options.bbox`; without a covering it is unsupported. |
  * | `intersects`    | `area` + `spatial.mode: 'intersects'` | 1:1, and better: the engine's bbox prune plus an exact edge test, not a box-against-box guess. Only one area per `FilterSpec`, so only the first `intersects` compiles. |
  *
  * Two diverge, and `predicate.js` wins:
  *
- *  1. `contains` becomes `ilike` `%value%`. The browser used
- *     `STRPOS(LOWER(col), LOWER(text)) > 0`, where a `%` or `_` in the text
- *     matches itself. `likeToRegExp` reads both as wildcards and has no
- *     escape. Adding one would mean a new operator in the shared predicate
- *     vocabulary -- which `prune.js`, the Python reader and the serialized
- *     `FilterSpec` all have to agree on -- for a character almost no reader
- *     types. So the compile is the plain `ilike`, and a value containing
- *     either character comes back as a `like-wildcards` warning for a view
- *     to show.
+ *  1. `contains` and `starts` become `ilike` `%value%` and `value%`. The
+ *     browser used `STRPOS(LOWER(col), LOWER(text))`, where a `%` or `_` in
+ *     the text matches itself. `likeToRegExp` reads both as wildcards and
+ *     has no escape. Adding one would mean a new operator in the shared
+ *     predicate vocabulary -- which `prune.js`, the Python reader and the
+ *     serialized `FilterSpec` all have to agree on -- for a character almost
+ *     no reader types. So the compile is the plain `ilike`, and a value
+ *     containing either character comes back as a `like-wildcards` warning
+ *     for a view to show. BOTH operators warn: `starts` shipped with the
+ *     same unescaped pattern and no warning at all, so `foo_bar` matched
+ *     `fooXbar` silently. `LIKE_OPS` is the list, beside the two branches in
+ *     `conditionToPredicate` that build the patterns.
  *  2. A `number` condition becomes a JSON `number`. The browser emitted a
  *     BigInt SQL literal for an integer past 2^53 so that
  *     `9007199254740993` did not match `…92`. `ScalarValue` is
  *     `string|number|boolean|null` by design -- a `FilterSpec` is embedded
  *     in a shareable `DownloadRequest` and must survive `JSON.stringify` --
- *     so the exactness is lost here, and a value past the safe range comes
- *     back as a `number-precision` warning. (A caller that needs it can put
- *     a `BigInt` into the compiled `where`: both `evaluatePredicate` and
- *     `prune.js`'s `predicateExcludesRowGroup` compare BigInts exactly. It
- *     is the serialized form, not the evaluator, that rules it out.)
+ *     so the exactness is lost here, and such a value comes back as a
+ *     `number-precision` warning. The test is `losesPrecision`, which asks
+ *     the PARSED value, not the spelling: `9007199254740993.0` and
+ *     `+9007199254740993` round exactly as the bare digits do. (A caller
+ *     that needs the exactness can put a `BigInt` into the compiled `where`:
+ *     both `evaluatePredicate` and `prune.js`'s `predicateExcludesRowGroup`
+ *     compare BigInts exactly. It is the serialized form, not the evaluator,
+ *     that rules it out.)
  *
  * And one has no predicate at all: `geoContains` ("the geometry contains
  * this box") is a real containment test on decoded geometry, which neither
@@ -581,11 +629,8 @@ export function compileConditions(conditions, options = {}) {
     const note = (code) => warnings.push({ index, column, code });
     const refuse = (reason) => unsupported.push({ index, column, op, reason });
 
-    if (op === OPERATORS.contains && LIKE_WILDCARDS.test(String(condition.value ?? ''))) note('like-wildcards');
-    if (kind === 'number' && needsValue(op)) {
-      const text = String(condition.value ?? '').trim();
-      if (/^-?\d+$/.test(text) && !Number.isSafeInteger(Number(text))) note('number-precision');
-    }
+    if (LIKE_OPS.includes(op) && LIKE_WILDCARDS.test(String(condition.value ?? ''))) note('like-wildcards');
+    if (kind === 'number' && needsValue(op) && losesPrecision(condition.value)) note('number-precision');
 
     if (kind !== 'geometry' || op === OPERATORS.isNull || op === OPERATORS.notNull) {
       const predicate = conditionToPredicate(condition);

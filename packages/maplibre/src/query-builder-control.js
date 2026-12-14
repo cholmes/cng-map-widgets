@@ -63,8 +63,8 @@ const UNSUPPORTED = {
 
 /** The words for a compile warning. */
 const WARNINGS = {
-  'like-wildcards': (column) => `${column}: % and _ are wildcards in a "contains" value.`,
-  'number-precision': (column) => `${column}: whole numbers above 9,007,199,254,740,991 are rounded.`,
+  'like-wildcards': (column) => `${column}: % and _ are wildcards in a "contains" or "starts with" value.`,
+  'number-precision': (column) => `${column}: that number is past the range a query carries exactly, and is rounded.`,
 };
 
 /**
@@ -400,10 +400,17 @@ export class QueryBuilderControl {
    */
   _renderRows() {
     if (!this._rows) return;
+    // Which field of which row had focus. Only an element that CARRIES a
+    // `data-cng-field` can be found again: the remove button does not have
+    // one, and reading it anyway built the selector
+    // `[data-cng-field="undefined"]`, which matches nothing -- a silent
+    // no-op that looked like working focus restoration. The remove button
+    // does its own restoring (it knows where the row it deleted was), so
+    // the honest answer here is to leave focus alone.
     const focused = this._doc.activeElement;
-    const focusKey = focused?.closest?.('.cng-qb-row')
-      ? [focused.closest('.cng-qb-row').dataset.index, focused.dataset.cngField]
-      : null;
+    const row = focused?.closest?.('.cng-qb-row');
+    const field = focused?.dataset?.cngField;
+    const focusKey = row && field ? [row.dataset.index, field] : null;
     this._rows.replaceChildren();
     this._conditions.forEach((condition, index) => this._rows.append(this._renderRow(condition, index)));
     if (focusKey) {

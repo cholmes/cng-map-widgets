@@ -59,12 +59,12 @@ From npm: `npm i @cngeo/maplibre`.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/maplibre` src | 38 | 351.5 KiB | 106.2 KiB | **60.3 KiB** | was ≤ 8 KB min+gz |
+| `@cngeo/maplibre` src | 39 | 408.4 KiB | 125.0 KiB | **79.2 KiB** | was ≤ 8 KB min+gz |
 | `vendor/deck-stack.js` (deck.gl + deck.gl-raster) | 1 | 1.43 MiB | **0.43 MiB** | — | — |
 
-Measured 2026-11-25. The budget was set when this package was one control;
-it is now five controls, a layer manager and four renderers, and a page that
-uses only `GeocoderControl` still downloads all 60 KiB (the design doc's §4.5
+Measured 2026-12-14. The budget was set when this package was one control;
+it is now six controls, a layer manager and four renderers, and a page that
+uses only `GeocoderControl` still downloads all 79 KiB (the design doc's §4.5
 amendment says why that was accepted). The deck.gl bundle is fetched the
 first time a COG or a timeline layer is added, and never otherwise.
 
@@ -615,7 +615,7 @@ engine, a cache and somewhere to put the rows; the host owns all four. The
 panel emits `run`, the host answers with `setStatus` / `setBusy`.
 
 ```js
-import { queryRows, filterFromConditions, compileConditions, columnsFromParquetSchema, filterableColumns } from '@cngeo/extract-core';
+import { queryRows, filterFromConditions, columnsFromParquetSchema, filterableColumns } from '@cngeo/extract-core';
 import { QueryBuilderControl } from '@cngeo/maplibre';
 
 const control = new QueryBuilderControl({ title: 'Query' });
@@ -624,8 +624,11 @@ control.setColumns(filterableColumns(columnsFromParquetSchema(metadata, { geomet
 
 control.on('run', async (conditions) => {
   control.setBusy(true);
-  control.setCompileNotice(compileConditions(conditions, { bbox: covering, geometryColumn }));
-  const { filter, area } = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: 200 });
+  // One compile: `filterFromConditions` returns the `warnings` and
+  // `unsupported` that `setCompileNotice` reads.
+  const compiled = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: 200 });
+  control.setCompileNotice(compiled);
+  const { filter, area } = compiled;
   const { rows } = await queryRows(dataset, area, filter, { geometry: 'geojson' });
   control.setStatus(`Matched ${rows.length} rows.`);
   control.setBusy(false);

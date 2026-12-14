@@ -53,13 +53,19 @@ No build step exists yet, so what crosses the wire is the commented source.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/spec` src | 9 | 47.0 KiB | 13.8 KiB | **6.2 KiB** | ≤ 10 KB min+gz |
+| `@cngeo/spec` src | 11 | 93.4 KiB | 29.4 KiB | **12.5 KiB** | ≤ 10 KB min+gz |
 
-Measured with `cat src/*.js | gzip -9`; the stripped column is the same with
-block and line comments removed, which is the closest honest stand-in for the
-minified build that §4.5 budgets against. This package is comfortably inside
-its budget; the gap between columns 4 and 5 is doc comments, which a build
-would drop.
+Measured 2026-12-14 with `cat src/*.js | gzip -9`; the stripped column is the
+same with block and line comments removed, which is the closest honest
+stand-in for the minified build that §4.5 budgets against. The gap between
+columns 4 and 5 is doc comments, which a build would drop.
+
+This package is **over** its budget, by 2.5 KiB. The condition model
+(`conditions.js`) is why: it is about 4 KiB stripped, and it is here rather
+than in `@cngeo/extract-core` because `@cngeo/maplibre` has to reach it and
+does not depend on that package. The design doc's §4.5 amendment carries the
+row; the alternative — a copy of the predicate vocabulary per package — is
+the thing `@cngeo/spec` exists to prevent.
 
 ---
 
@@ -428,15 +434,19 @@ engine already answers with a bbox prune and an exact edge test.
 Two differ from the SQL the browser used to generate, and are reported in
 `warnings` so a view can say so:
 
-- `contains` is `ilike` `%value%`, so a `%` or `_` in the value is a
-  **wildcard** (code `like-wildcards`). `Predicate`'s LIKE has no escape, and
-  adding one would mean a new operator in a vocabulary `prune.js`, a Python
-  reader and every serialized `FilterSpec` have to agree on.
-- a whole number past 2^53 is rounded (code `number-precision`), because
-  `ScalarValue` is `string|number|boolean|null`: a `FilterSpec` is embedded in
-  a shareable `DownloadRequest` and must survive `JSON.stringify`. A caller
-  that needs exactness can put a `BigInt` into the compiled `where` — both
-  the evaluator and the row-group pruner compare BigInts exactly.
+- `contains` and `starts` are `ilike` `%value%` and `value%`, so a `%` or `_`
+  in the value is a **wildcard** (code `like-wildcards`, raised by both).
+  `Predicate`'s LIKE has no escape, and adding one would mean a new operator
+  in a vocabulary `prune.js`, a Python reader and every serialized
+  `FilterSpec` have to agree on.
+- a number past the exactly-representable integer range is rounded (code
+  `number-precision`), because `ScalarValue` is `string|number|boolean|null`:
+  a `FilterSpec` is embedded in a shareable `DownloadRequest` and must
+  survive `JSON.stringify`. The test asks the parsed value, not its spelling,
+  so `9007199254740993.0` and `+9007199254740993` warn exactly as the bare
+  digits do. A caller that needs exactness can put a `BigInt` into the
+  compiled `where` — both the evaluator and the row-group pruner compare
+  BigInts exactly.
 
 And one has no predicate: `geoContains` ("the geometry contains this box") is
 a containment test on decoded geometry, which neither `Predicate` nor

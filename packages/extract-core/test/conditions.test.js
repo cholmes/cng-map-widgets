@@ -267,13 +267,36 @@ test('contains and starts are case-insensitive, as the browser STRPOS(LOWER(..))
   assert.deepEqual(conditionToPredicate(cond('n', 'text', OPERATORS.contains, 'a')), { col: 'n', op: 'ilike', value: '%a%' });
 });
 
-test('DIVERGENCE: % and _ in a contains value are wildcards here, and are reported', () => {
+test('DIVERGENCE: % and _ are wildcards here, for BOTH LIKE operators, and are reported', () => {
   // The browser's STRPOS matched them literally. `predicate.js`'s LIKE has
   // no escape, so predicate.js wins and the compile says so.
   const compiled = compileConditions([cond('n', 'text', OPERATORS.contains, '50%')]);
   assert.deepEqual(compiled.warnings, [{ index: 0, column: 'n', code: 'like-wildcards' }]);
   assert.equal(evaluateWhere(compiled.where, { n: '50 percent' }), true, 'the documented divergence');
   assert.deepEqual(compileConditions([cond('n', 'text', OPERATORS.contains, '50')]).warnings, []);
+
+  // `starts` compiles to the same unescaped pattern and once warned about
+  // nothing, so `foo_bar` matched `fooXbar` in silence.
+  const starts = compileConditions([cond('n', 'text', OPERATORS.starts, 'foo_bar')]);
+  assert.deepEqual(starts.warnings, [{ index: 0, column: 'n', code: 'like-wildcards' }]);
+  assert.equal(evaluateWhere(starts.where, { n: 'fooXbar and more' }), true, 'the same divergence');
+  assert.deepEqual(compileConditions([cond('n', 'text', OPERATORS.starts, 'foobar')]).warnings, []);
+});
+
+test('every operator that compiles to a LIKE warns about wildcards', () => {
+  // The audit, as a test: anything in the vocabulary whose predicate is a
+  // `like`/`ilike`/`not_like` carries the reader's text into a pattern
+  // unescaped, and must say so.
+  const wildcardValue = 'a_b%c';
+  for (const operators of Object.values(OPERATORS_BY_KIND)) {
+    for (const op of operators) {
+      if (!needsValue(op)) continue;
+      const predicate = conditionToPredicate(cond('n', 'text', op, wildcardValue));
+      if (!predicate || !['like', 'ilike', 'not_like'].includes(predicate.op)) continue;
+      const { warnings } = compileConditions([cond('n', 'text', op, wildcardValue)]);
+      assert.deepEqual(warnings.map((w) => w.code), ['like-wildcards'], `${op} compiles to ${predicate.op} without warning`);
+    }
+  }
 });
 
 test('DIVERGENCE: an integer past 2^53 loses exactness, and is reported', () => {
@@ -286,6 +309,24 @@ test('DIVERGENCE: an integer past 2^53 loses exactness, and is reported', () => 
   assert.equal(evaluatePredicate(exact, { n: 9007199254740993n }), true);
   assert.equal(evaluatePredicate(exact, { n: 9007199254740992n }), false);
   assert.deepEqual(compileConditions([cond('n', 'number', OPERATORS.eq, '42')]).warnings, []);
+});
+
+test('the precision warning asks the parsed value, not the spelling', () => {
+  // These three name the same unrepresentable integer. A `/^-?\d+$/` test on
+  // the TEXT caught only the first, and the other two rounded in silence.
+  for (const text of ['9007199254740993', '9007199254740993.0', '+9007199254740993']) {
+    const { warnings, where } = compileConditions([cond('n', 'number', OPERATORS.eq, text)]);
+    assert.deepEqual(warnings.map((w) => w.code), ['number-precision'], text);
+    assert.equal(where[0].value, 9007199254740992, text);
+  }
+  assert.deepEqual(compileConditions([cond('n', 'number', OPERATORS.lt, '-9007199254740993')]).warnings.map((w) => w.code), ['number-precision']);
+  // And does not cry wolf: inside the safe range, integer or not, and for a
+  // large integer the double carries exactly.
+  for (const text of ['42', '-42', '0.1', '98.481', '9007199254740991', '1e15', '1152921504606846976']) {
+    assert.deepEqual(compileConditions([cond('n', 'number', OPERATORS.eq, text)]).warnings, [], text);
+  }
+  // A null check has no value to lose digits from.
+  assert.deepEqual(compileConditions([cond('n', 'number', OPERATORS.isNull, '9007199254740993')]).warnings, []);
 });
 
 test('a date compiles to epoch milliseconds, because that is what a Date row compares against', () => {
@@ -307,6 +348,20 @@ test('an INT64 column compared against a fractional threshold is exact', () => {
   const row = { 'naip:year': 2024n };
   assert.equal(matches(cond('naip:year', 'number', OPERATORS.gte, '2023.5'), row), true);
   assert.equal(matches(cond('naip:year', 'number', OPERATORS.lt, '2024.5'), row), true);
+});
+
+test('a boolean value is read case-insensitively', () => {
+  // `'true'` is what this package's own `defaultValue` and a `<select>`
+  // produce, but a saved rule, a URL parameter or a non-JavaScript producer
+  // can spell it `True` -- which `=== 'true'` read as FALSE, the opposite of
+  // what was asked.
+  for (const text of ['true', 'True', 'TRUE', ' True ']) {
+    assert.equal(matches(cond('ok', 'boolean', OPERATORS.eq, text), { ok: true }), true, text);
+    assert.equal(matches(cond('ok', 'boolean', OPERATORS.eq, text), { ok: false }), false, text);
+  }
+  for (const text of ['false', 'False', 'FALSE']) {
+    assert.equal(matches(cond('ok', 'boolean', OPERATORS.eq, text), { ok: false }), true, text);
+  }
 });
 
 test('a boolean condition carries a real boolean, not the string from the select', () => {
