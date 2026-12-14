@@ -89,7 +89,6 @@ export function createSeamlessRasterLayer(options) {
   const listeners = new Set();
   /** Layer ids this object put in the manager, so it never removes one a reader added. */
   const owned = new Set();
-  let generation = 0;
   let destroyed = false;
   let started = false;
   /** The key of the last read actually performed, so a pan inside one tier does not re-read. */
@@ -117,9 +116,19 @@ export function createSeamlessRasterLayer(options) {
   const activeTiers = () => plan.tiers.filter((t) => state.zoom >= t.minzoom && state.zoom <= t.maxzoom);
 
   /**
-   * What a "now showing" indicator says. The rule is `@cngeo/stac`'s
-   * `showingAt` -- it is a property of the ladder, not of the map -- with the
-   * two counts only a live map knows.
+   * What a "now showing" indicator says.
+   *
+   * The rule belongs to the ladder, not to the map, and `@cngeo/stac` states
+   * it once as `showingAt(plan, zoom, { items, footprints })`. This is a
+   * second copy of it ONLY because `@cngeo/maplibre` must not import
+   * `@cngeo/stac` (the §3.1 grain rule: `add-providers.test.js` says it in
+   * so many words, and it is why `layersFromCollection` is injected rather
+   * than imported). The copy is held to the original by
+   * `test/showing-agreement.test.js`, which imports both and compares every
+   * line; if they drift again, that test fails before a reader sees it.
+   *
+   * One line is deliberately NOT the same, and it is the one a plan cannot
+   * know: whether the read is still running.
    */
   const describeShowing = () => {
     const active = activeTiers();
@@ -131,9 +140,12 @@ export function createSeamlessRasterLayer(options) {
     }
     if (top.tier === 'items') {
       const n = state.items.length;
-      return n > 0
-        ? { tier: 'items', source: true, line: `Showing source data: ${n} ${n === 1 ? 'image' : 'images'} at full resolution.` }
-        : { tier: 'items', source: false, line: state.status === 'reading' ? 'Finding the source images for this view…' : 'No source image covers this view.' };
+      if (n > 0) return { tier: 'items', source: true, line: `Showing source data: ${n} ${n === 1 ? 'image' : 'images'} at full resolution.` };
+      // The map's own knowledge: `showingAt` says "Loading…" because from a
+      // plan alone that is all it can say. Here the read has finished and
+      // found nothing, which is a different sentence.
+      if (state.status !== 'reading') return { tier: 'items', source: false, line: 'No source image covers this view.' };
+      return { tier: 'items', source: false, line: 'Loading the source images for this view…' };
     }
     if (top.tier === 'mosaic') {
       const source = state.zoom >= (plan.zooms.native ?? top.maxzoom);
@@ -184,17 +196,27 @@ export function createSeamlessRasterLayer(options) {
    */
   async function sync(reason) {
     if (destroyed) return;
-    const mine = ++generation;
-    const current = () => mine === generation && !destroyed;
     const active = activeTiers();
     state.tiers = active.map((t) => t.tier);
+    // Every error this pass is about to find is this pass's. Keeping the
+    // last one would leave a healthy map reporting a scene that failed three
+    // views ago; `state.error` is what a host shows, so it has to mean "now".
+    state.error = undefined;
 
     // Tiers that bring their own LayerSpec (a server mosaic, an overview COG,
     // footprint PMTiles) are a straight add/remove against the zoom range.
+    // A tier whose layer will not load is ONE tier missing, reported: it must
+    // not reject a promise nobody awaits (`sync` is called as `void sync()`
+    // from the map's own events).
     for (const tier of plan.tiers) {
       if (!tier.spec) continue;
-      if (active.includes(tier)) await own(tier.spec);
-      else disown(tier.spec.id);
+      try {
+        if (active.includes(tier)) await own(tier.spec);
+        else disown(tier.spec.id);
+      } catch (error) {
+        if (destroyed) return;
+        state.error = error;
+      }
     }
 
     const wantsScenes = active.some((t) => (t.tier === 'footprints' && t.source === 'mirror') || t.tier === 'items');
@@ -222,13 +244,13 @@ export function createSeamlessRasterLayer(options) {
     const key = JSON.stringify({ selection: store.key(), box: roundBox(area), zoom: Math.floor(state.zoom) });
 
     // A read's results belong to the VIEW it was asked for, not to the sync
-    // that asked. `generation` cannot guard it: MapLibre fires `moveend` more
-    // than once for one movement, and a second sync for the same view would
-    // otherwise orphan the read in flight and then skip re-reading it,
-    // because the key says the view is already answered. (That is exactly
-    // what it did, and the view stayed empty.) So the read is guarded by its
-    // own key: it stays valid while the view it belongs to is still the one
-    // on screen, and the second sync hands the drawing to it.
+    // that asked. A per-sync counter cannot guard it: MapLibre fires
+    // `moveend` more than once for one movement, and a second sync for the
+    // same view would otherwise orphan the read in flight and then skip
+    // re-reading it, because the key says the view is already answered.
+    // (That is exactly what it did, and the view stayed empty.) So the read
+    // is guarded by its own key: it stays valid while the view it belongs to
+    // is still the one on screen, and the second sync hands the drawing to it.
     const alive = () => !destroyed && lastReadKey === key;
     if (key === lastReadKey && state.status === 'reading') {
       state.showing = describeShowing();
@@ -287,7 +309,13 @@ export function createSeamlessRasterLayer(options) {
     if (active.some((t) => t.tier === 'footprints' && t.source === 'mirror') && state.scenes.length) {
       state.footprints = state.scenes.length;
       disown(ids.footprints);
-      await own(footprintSpec(state.scenes));
+      try {
+        await own(footprintSpec(state.scenes));
+      } catch (error) {
+        if (!alive()) return;
+        state.footprints = 0;
+        state.error = error;
+      }
     } else {
       state.footprints = active.some((t) => t.tier === 'footprints') ? state.scenes.length : 0;
       disown(ids.footprints);
@@ -304,9 +332,8 @@ export function createSeamlessRasterLayer(options) {
       const layerId = ids.item(scene.id);
       try {
         const spec = await search.layerSpecFor(scene, itemTier.asset ? { asset: itemTier.asset } : {});
-        // The key, not the generation: a sync for this same view may have run
-        // (and bumped the generation) while this scene's asset was being
-        // resolved, and it handed the drawing back to this one.
+        // The key: a sync for this same view may have run while this
+        // scene's asset was being resolved, and handed the drawing back here.
         if (!alive()) return;
         await own({ ...spec, id: layerId, group: plan.id });
         drawn.push({
@@ -384,6 +411,15 @@ export function createSeamlessRasterLayer(options) {
       return plan;
     },
 
+    /**
+     * What `state.showing` would say for the state as it stands. The layer
+     * keeps `state.showing` up to date itself; this is the same rule exposed
+     * so `test/showing-agreement.test.js` can compare it, line for line,
+     * with `@cngeo/stac`'s `showingAt` -- the one this package may not
+     * import. A host should read `state.showing`.
+     */
+    describeShowing,
+
     /** Subscribe to `change`; the handler gets `(state, what)`. Returns the unsubscribe. */
     on(event, handler) {
       if (event !== 'change') throw new TypeError(`A seamless raster layer has no "${event}" event.`);
@@ -454,7 +490,10 @@ export function createSeamlessRasterLayer(options) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      generation += 1;
+      // `lastReadKey` is what a read in flight checks through `alive()`:
+      // clearing it abandons one that is still running, so a destroyed layer
+      // draws nothing more.
+      lastReadKey = null;
       map.off('moveend', onMove);
       offStore();
       for (const id of [...owned]) disown(id);

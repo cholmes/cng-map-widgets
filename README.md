@@ -313,7 +313,7 @@ Three ideas carry the design:
 | [`@cngeo/extract-core`](packages/extract-core/README.md) | Collection resolution, the metadata-only pruning cascade, estimates with a ceiling, streaming sinks, `geojson` + `geoparquet` writers. | 41.1 KiB |
 | [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 72.9 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
 | [`@cngeo/openlayers`](packages/openlayers/README.md) | The geocoder control, outline layer and fit in OpenLayers, plus the EPSG:4326 ⇄ view-projection bridge. (The 0.4.0 widgets are MapLibre only.) | 10.6 KiB |
-| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items. | 22.1 KiB |
+| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items. | 22.2 KiB |
 | [`@cngeo/timeline`](packages/timeline/README.md) | A timeline over chunked data, with no map library: bucket keys and axis arithmetic, the rules for which chunks a view needs, the orchestrator, a playback clock and the canvas track. Any chunk format plugs in. | 16.3 KiB |
 
 Output-format plugins. Each registers itself with its **weight declared up

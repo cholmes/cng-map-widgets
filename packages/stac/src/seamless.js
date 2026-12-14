@@ -135,24 +135,39 @@ function centreLatitude(collection) {
 /**
  * Which collection-level COG is the overview for `slice`.
  *
- * Order: an asset whose `mosaic:slice` is this slice (a per-slice overview --
+ * Assets that declare a DIFFERENT `mosaic:slice` are out of the running
+ * entirely -- they are another slice's pixels. Among what is left the order
+ * is: an asset whose `mosaic:slice` is this slice (a per-slice overview --
  * the extension allows `mosaic:slice` on an asset for exactly this), then one
- * with role `overview` and no slice of its own, then any collection-level
- * GeoTIFF. A thumbnail is never one: it is a picture of the data, not the data.
+ * with role `overview`, then any collection-level GeoTIFF. A thumbnail is
+ * never one: it is a picture of the data, not the data.
+ *
+ * Returns `{ asset, why }`, or `{ asset: null, reason }` with a sentence for
+ * the ladder's `skipped` -- "every overview here belongs to another slice" is
+ * a different thing from "there is no overview", and a reader deserves to be
+ * told which.
  */
 function overviewAssetOf(collection, slice) {
   const entries = Object.entries(isObject(collection?.assets) ? collection.assets : {})
     .filter(([, a]) => isObject(a) && !hasRole(a, 'thumbnail'))
     .map(([key, a]) => ({ key, ...a }));
-  const cogs = entries.filter((a) => isTiffType(a.type) || hasRole(a, 'overview'));
-  if (!cogs.length) return null;
+  const all = entries.filter((a) => isTiffType(a.type) || hasRole(a, 'overview'));
+  if (!all.length) return { asset: null, reason: 'the collection publishes no overview COG' };
+
+  // An asset that declares a `mosaic:slice` belongs to THAT slice. Drawing
+  // one under another slice is not a near miss -- it is a different year's
+  // pixels, labelled as this year's. So a mismatching asset is removed here
+  // rather than reached by any later fallback.
+  const cogs = all.filter((a) => a['mosaic:slice'] === undefined || a['mosaic:slice'] === slice);
   const sliced = slice === null || slice === undefined ? null : cogs.find((a) => a['mosaic:slice'] === slice);
   if (sliced) return { asset: sliced, why: 'per-slice overview asset' };
-  const unsliced = cogs.find((a) => hasRole(a, 'overview') && a['mosaic:slice'] === undefined);
-  if (unsliced) return { asset: unsliced, why: 'overview-role asset' };
   const byRole = cogs.find((a) => hasRole(a, 'overview'));
   if (byRole) return { asset: byRole, why: 'overview-role asset' };
-  return { asset: cogs[0], why: 'the collection’s only GeoTIFF asset' };
+  if (cogs.length) return { asset: cogs[0], why: 'the collection’s only GeoTIFF asset' };
+  return {
+    asset: null,
+    reason: `the collection’s overview COGs all belong to another slice (${all.map((a) => JSON.stringify(a['mosaic:slice'])).join(', ')})`,
+  };
 }
 
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
@@ -249,6 +264,17 @@ export async function seamlessTiers(collection, options = {}) {
     ? { url: itemsUrl, kind: scenes.source.items.kind, collectionUrl: scenes.source.collectionUrl }
     : null;
 
+  // One rule, one number, declared before the first path that can return:
+  // `plan()` reports `zooms.footprint` and the footprint tier uses it as
+  // `minzoom`, and they are the same variable so they cannot say different
+  // things. An earlier version computed the plan's copy with its own
+  // expression, and reported `itemZoom - 3` for a ladder whose footprints
+  // really started at z0.
+  const footprintZoomFor = (under) => clamp(Math.trunc(options.footprintZoom ?? (under ? itemZoom - 3 : 0)), 0, itemZoom);
+  // The seamless path returns with a mosaic under them and no tier built;
+  // every other path reassigns this once `hasOverview` is known.
+  let footprintZoom = footprintZoomFor(true);
+
   // --- tier (a): the server mosaic -----------------------------------------
   const resolved = await resolveServerMosaic(itemsUrl, mosaic, options);
   if (resolved) {
@@ -304,7 +330,7 @@ export async function seamlessTiers(collection, options = {}) {
 
   // --- tier (b): the overview COG ------------------------------------------
   const overview = tiers.length ? null : overviewAssetOf(collection, selection.slice);
-  const overviewUrl = overview ? httpUrl(overview.asset.href, options.baseUrl) : null;
+  const overviewUrl = overview?.asset ? httpUrl(overview.asset.href, options.baseUrl) : null;
   if (overviewUrl) {
     tiers.push({
       tier: 'overview',
@@ -327,7 +353,7 @@ export async function seamlessTiers(collection, options = {}) {
       }),
     });
   } else if (!tiers.length) {
-    skipped.push({ tier: 'overview', reason: 'the collection publishes no overview COG' });
+    skipped.push({ tier: 'overview', reason: overview?.reason ?? 'the collection publishes no overview COG' });
   }
 
   // --- tier (c): footprints -------------------------------------------------
@@ -335,7 +361,7 @@ export async function seamlessTiers(collection, options = {}) {
   // With an overview (or a mosaic) under them, footprints are an index to the
   // source data and belong near the zoom it appears at. With nothing under
   // them they are the low-zoom tier, and start at the top of the world.
-  const footprintZoom = clamp(Math.trunc(options.footprintZoom ?? (hasOverview ? itemZoom - 3 : 0)), 0, itemZoom);
+  footprintZoom = footprintZoomFor(hasOverview);
   if (pmtiles && scenes) {
     // A raster collection that also publishes vector tiles is publishing its
     // own footprint index: cheap at any scale, and the first rung of the
@@ -395,7 +421,7 @@ export async function seamlessTiers(collection, options = {}) {
       mosaic,
       selection,
       tiers,
-      zooms: { native, item: itemZoom, footprint: clamp(Math.trunc(options.footprintZoom ?? itemZoom - 3), 0, itemZoom) },
+      zooms: { native, item: itemZoom, footprint: footprintZoom },
       seamless,
       skipped,
       attribution,

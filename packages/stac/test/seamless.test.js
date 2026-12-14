@@ -304,3 +304,52 @@ test('it refuses the caller\'s own mistakes, as layersFromCollection does', asyn
   await assert.rejects(() => seamlessTiers(ftw, {}), /baseUrl/);
   await assert.rejects(() => seamlessTiers('not a collection', { baseUrl: FTW_URL }), /STAC collection/);
 });
+
+test('zooms.footprint is the number the footprint tier actually uses', async () => {
+  // These were two expressions, and they disagreed: the plan reported
+  // `itemZoom - 3` for a no-overview ladder whose footprints really started
+  // at z0, so a host that sized a control from `zooms.footprint` drew the
+  // wrong threshold.
+  const withOverview = await seamlessTiers(ftw, { baseUrl: FTW_URL });
+  assert.equal(withOverview.zooms.footprint, tier(withOverview, 'footprints').minzoom);
+  assert.equal(withOverview.zooms.footprint, 7);
+
+  const noOverview = { ...ftw, assets: { mirror: ftw.assets.mirror } };
+  const plan = await seamlessTiers(noOverview, { baseUrl: FTW_URL });
+  assert.equal(plan.zooms.footprint, 0);
+  assert.equal(plan.zooms.footprint, tier(plan, 'footprints').minzoom);
+
+  // And an explicit one is honoured by both.
+  const asked = await seamlessTiers(noOverview, { baseUrl: FTW_URL, footprintZoom: 5 });
+  assert.equal(asked.zooms.footprint, 5);
+  assert.equal(asked.zooms.footprint, tier(asked, 'footprints').minzoom);
+});
+
+test('an overview that belongs to another slice is never drawn under this one', async () => {
+  // The dangerous fallback: with per-slice overviews for 2023 and 2024 and
+  // the reader on 2025, a "first asset with role overview" rung hands back
+  // 2023's pixels labelled as 2025's. Wrong data beats no data only in the
+  // telling.
+  const sliced = {
+    ...ftw,
+    'mosaic:slice_property': 'year',
+    'mosaic:slice_type': 'integer',
+    assets: {
+      mirror: ftw.assets.mirror,
+      'overview-2023': { ...ftw.assets.overview, href: './overview-2023.tif', 'mosaic:slice': 2023 },
+      'overview-2024': { ...ftw.assets.overview, href: './overview-2024.tif', 'mosaic:slice': 2024 },
+    },
+  };
+  const plan = await seamlessTiers(sliced, { baseUrl: FTW_URL, slice: 2025, slices: [2023, 2024, 2025] });
+  assert.equal(tier(plan, 'overview'), undefined);
+  assert.match(reasonFor(plan, 'overview'), /belong to another slice/);
+  // Which also means the footprint tier is now the low-zoom one.
+  assert.equal(tier(plan, 'footprints').minzoom, 0);
+
+  // An unsliced overview beside them is still fair game for any slice: it is
+  // the collection's own, not a year's.
+  const both = { ...sliced, assets: { ...sliced.assets, overview: ftw.assets.overview } };
+  const fallback = await seamlessTiers(both, { baseUrl: FTW_URL, slice: 2025, slices: [2023, 2024, 2025] });
+  assert.match(tier(fallback, 'overview').spec.source.url, /\/overview\.tif$/);
+  assert.equal(tier(fallback, 'overview').why, 'the collection’s overview-role asset, drawn in the browser');
+});

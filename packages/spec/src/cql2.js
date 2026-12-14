@@ -76,6 +76,8 @@ const NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
 export const CQL2_REFUSALS = Object.freeze({
   EMPTY: 'empty',
   SYNTAX: 'syntax',
+  /** `filter-lang` names a language this parser does not read (cql2-json, say). */
+  UNSUPPORTED_LANG: 'unsupported-lang',
   NOT_A_PROPERTY: 'not-a-property',
   NOT_A_LITERAL: 'not-a-literal',
   PROPERTY_TO_PROPERTY: 'property-to-property',
@@ -413,7 +415,7 @@ function rowsOf(tree) {
  * @param {unknown} text
  * @param {{ lang?: string }} [options] `lang` is the rule's `filter-lang`.
  *   Anything but `cql2-text` (the extension's only permitted value, and its
- *   default) is refused.
+ *   default) is refused as `CQL2_REFUSALS.UNSUPPORTED_LANG`.
  * @returns {{
  *   ok: true,
  *   where: import('./types.js').Predicate[],
@@ -426,7 +428,10 @@ function rowsOf(tree) {
 export function parseCql2Text(text, options = {}) {
   const refuse = (reason, at = -1) => ({ ok: /** @type {false} */ (false), reason, at, where: /** @type {[]} */ ([]), conditions: null, columns: /** @type {[]} */ ([]), warnings: /** @type {[]} */ ([]) });
   const lang = options.lang;
-  if (lang !== undefined && lang !== null && String(lang).toLowerCase() !== 'cql2-text') return refuse(CQL2_REFUSALS.FUNCTION);
+  // Its own reason, not FUNCTION: "this rule is written in cql2-json" is a
+  // different thing for a host to say -- and a different thing to fix --
+  // from "this rule uses a function this subset excludes".
+  if (lang !== undefined && lang !== null && String(lang).toLowerCase() !== 'cql2-text') return refuse(CQL2_REFUSALS.UNSUPPORTED_LANG);
   if (typeof text !== 'string' || !text.trim()) return refuse(CQL2_REFUSALS.EMPTY);
   let parsed;
   try {

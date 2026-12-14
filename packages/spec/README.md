@@ -53,7 +53,7 @@ No build step exists yet, so what crosses the wire is the commented source.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/spec` src | 12 | 114.2 KiB | 35.5 KiB | **15.0 KiB** | ≤ 10 KB min+gz |
+| `@cngeo/spec` src | 12 | 114.6 KiB | 35.6 KiB | **15.0 KiB** | ≤ 10 KB min+gz |
 
 Measured 2026-12-14 with `cat src/*.js | gzip -9`; the stripped column is the
 same with block and line comments removed, which is the closest honest
@@ -491,7 +491,10 @@ filterFromConditions(readerConditions, { columns, base: { where: rule.where } })
   approximated: `CQL2_REFUSALS.SPATIAL` (`S_INTERSECTS` and the rest),
   `.TEMPORAL` (`T_AFTER`), `.ARITHMETIC`, `.ARRAY`, `.FUNCTION`,
   `.PROPERTY_TO_PROPERTY`, `.NOT_A_LITERAL`, `.SYNTAX`, `.EMPTY`,
-  `.TRAILING`. A refusal is a published rule this client cannot honour, and
+  `.TRAILING`, and `.UNSUPPORTED_LANG` for a rule whose `filter-lang` names a
+  language this parser does not read — a different thing for a host to say,
+  and a different thing for a publisher to fix, from "it uses a function the
+  subset excludes". A refusal is a published rule this client cannot honour, and
   a caller that draws the data anyway is drawing something other than what
   the publisher selected — so `ok: false` is worth showing, not swallowing.
 - `NOT` parses, and warns `not-null-logic`: SQL's three-valued logic and this

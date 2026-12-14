@@ -146,7 +146,12 @@ test('a refusal is never an approximation: nothing comes back to AND in', () => 
 });
 
 test('a non-cql2-text filter-lang is refused rather than guessed at', () => {
+  // Its own reason: a host that reports "this uses a function we exclude"
+  // for a rule written in cql2-json sends the publisher after the wrong bug.
   assert.equal(parseCql2Text('a = 1', { lang: 'cql2-json' }).ok, false);
+  assert.equal(parseCql2Text('a = 1', { lang: 'cql2-json' }).reason, CQL2_REFUSALS.UNSUPPORTED_LANG);
+  assert.notEqual(CQL2_REFUSALS.UNSUPPORTED_LANG, CQL2_REFUSALS.FUNCTION);
+  assert.equal(parseCql2Text('CASEI(a) LIKE CASEI(\'x\')', {}).reason, CQL2_REFUSALS.FUNCTION, 'which still means what it meant');
   assert.equal(parseCql2Text('a = 1', { lang: 'cql2-text' }).ok, true);
   assert.equal(parseCql2Text('a = 1', { lang: 'CQL2-TEXT' }).ok, true);
   assert.equal(parseCql2Text('a = 1', {}).ok, true);

@@ -59,7 +59,7 @@ From npm: `npm i @cngeo/maplibre`.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/maplibre` src | 42 | 443.4 KiB | 135.3 KiB | **72.9 KiB** | was ≤ 8 KB min+gz |
+| `@cngeo/maplibre` src | 42 | 445.3 KiB | 135.9 KiB | **72.9 KiB** | was ≤ 8 KB min+gz |
 | `vendor/deck-stack.js` (deck.gl + deck.gl-raster) | 1 | 1.43 MiB | **0.43 MiB** | — | — |
 
 Measured 2026-12-14, after the seamless raster layer. The stripped column

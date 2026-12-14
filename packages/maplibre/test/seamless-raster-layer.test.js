@@ -348,3 +348,71 @@ test('a second moveend for the SAME view does not orphan the read in flight', as
   assert.equal(search.calls.length, 1, 'and it still only read once');
   layer.destroy();
 });
+
+test('a scene that fails to resolve is reported, and the report goes away when it stops failing', async () => {
+  // `state.error` is what a host shows. Leaving the last one set meant a
+  // healthy map reporting a scene that failed three views ago.
+  let failing = true;
+  const base = fakeSearch({ scenes: [scene('a', [-1, 50, 0, 51])] });
+  const search = { ...base, async layerSpecFor(s) {
+    if (failing) throw new Error('that asset is not where the item says');
+    return base.layerSpecFor(s);
+  } };
+  const { manager, layer, map, setZoom } = setup({ zoom: 12, search });
+  await layer.start();
+  await manager.settled();
+  assert.match(String(layer.state.error?.message), /not where the item says/);
+  assert.deepEqual(layer.state.items, [], 'and nothing was drawn for it');
+
+  failing = false;
+  setZoom(12.5); // a different view, so the read is not deduped
+  map.fire('moveend');
+  await manager.settled();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(layer.state.error, undefined, 'the stale error is cleared');
+  assert.equal(layer.state.items.length, 1);
+  layer.destroy();
+});
+
+test('a tier whose own layer will not load is one tier missing, not an unhandled rejection', async () => {
+  // `sync` is called as `void sync(...)` from the map's events, so a
+  // rejection here goes nowhere a host can see it -- and in Node it takes
+  // the process down.
+  const rejections = [];
+  const onUnhandled = (e) => rejections.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const { map, manager, layer } = setup({ zoom: 4 });
+    const add = manager.add.bind(manager);
+    manager.add = async (spec) => {
+      if (spec.kind === 'cog') throw new Error('the overview COG would not open');
+      return add(spec);
+    };
+    await layer.start();
+    await manager.settled();
+    assert.match(String(layer.state.error?.message), /would not open/);
+    assert.deepEqual(layer.state.tiers, ['overview'], 'the ladder still says what it wanted');
+
+    // And the same through the map's own event path, which awaits nothing.
+    map.fire('moveend');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(rejections, []);
+    layer.destroy();
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('a footprint layer that will not add is reported, and the count is not a lie', async () => {
+  const { manager, layer } = setup({ zoom: 8, scenes: [scene('a', [-1, 50, 0, 51]), scene('b', [0, 51, 1, 52])] });
+  const add = manager.add.bind(manager);
+  manager.add = async (spec) => {
+    if (spec.kind === 'geojson') throw new Error('the footprints would not draw');
+    return add(spec);
+  };
+  await layer.start();
+  await manager.settled();
+  assert.match(String(layer.state.error?.message), /would not draw/);
+  assert.equal(layer.state.footprints, 0, 'nothing is on the map, so nothing is counted');
+  layer.destroy();
+});
