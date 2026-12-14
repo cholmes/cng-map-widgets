@@ -6,8 +6,8 @@ const ok = { spec: 'cng-layer/1.0', id: 'a', title: 'A', kind: 'cog', source: { 
 
 test('the contract version and kinds are what the design names', () => {
   assert.equal(LAYER_SPEC, 'cng-layer/1.0');
-  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline', 'table', 'unsupported']);
-  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'timeline']);
+  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'timeline', 'table', 'unsupported']);
+  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'timeline']);
   assert.throws(() => LAYER_KINDS.push('wms'));
 });
 
@@ -122,4 +122,30 @@ test('layerSlug keeps ids usable as MapLibre ids', () => {
   assert.equal(layerSlug('a/b c:d'), 'a-b-c-d');
   assert.equal(layerSlug('ok_id-1'), 'ok_id-1');
   assert.equal(layerSlug('naip:overview_national'), 'naip-overview_national');
+});
+
+// `raster-tiles` (issue #19): a server-rendered XYZ tileset, read off a
+// tiles-service TileJSON. The one tier of the seamless raster ladder that
+// needs no client renderer beyond a MapLibre raster source.
+test('raster-tiles needs tile templates, each an absolute http(s) URL', () => {
+  const tiles = { ...ok, kind: 'raster-tiles', source: { tiles: ['https://t/raster/x/p/{z}/{x}/{y}.png'] } };
+  assert.equal(validateLayerSpec(tiles).source.tiles.length, 1);
+  assert.throws(() => validateLayerSpec({ ...tiles, source: { tiles: [] } }), (e) => e.context.field === 'source.tiles');
+  assert.throws(() => validateLayerSpec({ ...tiles, source: {} }), (e) => e.context.field === 'source.tiles');
+  assert.throws(() => validateLayerSpec({ ...tiles, source: { tiles: ['/r/{z}/{x}/{y}.png'] } }), (e) => e.context.field === 'source.tiles[0]');
+});
+
+test('raster-tiles checks the numbers a MapLibre raster source reads', () => {
+  const base = { ...ok, kind: 'raster-tiles', source: { tiles: ['https://t/{z}/{x}/{y}.png'] } };
+  const full = validateLayerSpec({ ...base, source: { ...base.source, minzoom: 0, maxzoom: 16, tileSize: 256, bounds: [-180, -85, 180, 85] } });
+  assert.equal(full.source.maxzoom, 16);
+  for (const field of ['minzoom', 'maxzoom', 'tileSize']) {
+    assert.throws(() => validateLayerSpec({ ...base, source: { ...base.source, [field]: '16' } }), (e) => e.context.field === `source.${field}`);
+  }
+  assert.throws(() => validateLayerSpec({ ...base, source: { ...base.source, bounds: [-180, -85, 180] } }), (e) => e.context.field === 'source.bounds');
+});
+
+test('raster-tiles is a renderable kind', () => {
+  assert.equal(LAYER_KINDS.includes('raster-tiles'), true);
+  assert.equal(RENDERABLE_KINDS.includes('raster-tiles'), true);
 });

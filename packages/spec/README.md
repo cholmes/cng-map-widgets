@@ -53,17 +53,18 @@ No build step exists yet, so what crosses the wire is the commented source.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/spec` src | 11 | 93.4 KiB | 29.4 KiB | **12.5 KiB** | ≤ 10 KB min+gz |
+| `@cngeo/spec` src | 12 | 114.2 KiB | 35.5 KiB | **15.0 KiB** | ≤ 10 KB min+gz |
 
 Measured 2026-12-14 with `cat src/*.js | gzip -9`; the stripped column is the
 same with block and line comments removed, which is the closest honest
 stand-in for the minified build that §4.5 budgets against. The gap between
 columns 4 and 5 is doc comments, which a build would drop.
 
-This package is **over** its budget, by 2.5 KiB. The condition model
-(`conditions.js`) is why: it is about 4 KiB stripped, and it is here rather
-than in `@cngeo/extract-core` because `@cngeo/maplibre` has to reach it and
-does not depend on that package. The design doc's §4.5 amendment carries the
+This package is **over** its budget, by 5.0 KiB. The condition model is why:
+`conditions.js` is about 4 KiB stripped and `cql2.js` — the CQL2-Text parser
+that reads a publisher's filter into the same vocabulary — about 2.6 KiB, and
+both are here rather than in `@cngeo/extract-core` because `@cngeo/maplibre`
+has to reach them and does not depend on that package. The design doc's §4.5 amendment carries the
 row; the alternative — a copy of the predicate vocabulary per package — is
 the thing `@cngeo/spec` exists to prevent.
 
@@ -454,6 +455,51 @@ a containment test on decoded geometry, which neither `Predicate` nor
 'no-predicate'`) rather than approximated — a bbox-level answer would be
 wrong, not merely loose, for any concave shape. The other reasons are
 `no-bbox-covering`, `not-the-geometry-column` and `one-area-per-filter`.
+
+### CQL2-Text
+
+The same predicate vocabulary, read from the filter language STAC writes in.
+A publisher's default selection for a mosaic
+([stac-mosaic](https://github.com/cholmes/stac-mosaic)'s `mosaic:default.filter`)
+is CQL2-Text; so is a `filter` in an Item Search request. This parses the
+subset the extension requires into the `Predicate` rows `compileConditions`
+produces, so a published rule and a reader's own conditions are one model and
+compose:
+
+```js
+import { parseCql2Text, filterFromConditions } from '@cngeo/spec';
+
+const rule = parseCql2Text("eo:cloud_cover < 20 AND datetime >= TIMESTAMP('2024-01-01T00:00:00Z')");
+rule.ok;           // true
+rule.where;        // [{ col: 'eo:cloud_cover', op: '<', value: 20 },
+                   //  { col: 'datetime', op: '>=', value: Date(2024-01-01) }]
+rule.conditions;   // the same rule as editable rows, or null when it is not a flat AND
+rule.columns;      // ['eo:cloud_cover', 'datetime'] -- what the file must hold
+
+// The publisher's rule as the base, the reader's conditions ANDed onto it.
+filterFromConditions(readerConditions, { columns, base: { where: rule.where } });
+```
+
+- The subset is the one the extension requires: `AND`, `OR`, `NOT`,
+  parentheses, `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IN`,
+  `BETWEEN`, `LIKE`, and `DATE(...)`/`TIMESTAMP(...)` literals, over a
+  property on the left and a literal on the right. Property names may be
+  quoted (`"eo:cloud_cover"`) and may contain colons unquoted. A date
+  literal becomes a real `Date`, which is what hyparquet decodes a timestamp
+  column to and what `compareScalar` compares.
+- Anything outside it is **refused, with a reason and an offset**, never
+  approximated: `CQL2_REFUSALS.SPATIAL` (`S_INTERSECTS` and the rest),
+  `.TEMPORAL` (`T_AFTER`), `.ARITHMETIC`, `.ARRAY`, `.FUNCTION`,
+  `.PROPERTY_TO_PROPERTY`, `.NOT_A_LITERAL`, `.SYNTAX`, `.EMPTY`,
+  `.TRAILING`. A refusal is a published rule this client cannot honour, and
+  a caller that draws the data anyway is drawing something other than what
+  the publisher selected — so `ok: false` is worth showing, not swallowing.
+- `NOT` parses, and warns `not-null-logic`: SQL's three-valued logic and this
+  evaluator's two-valued one differ on `NOT (a = 1)` where `a` is null. The
+  divergence is the extension's own known issue; the warning says where it
+  can bite.
+- `describeWhere(where)` renders a compiled rule as one line of English, for
+  a panel that has to say what a reader is looking at.
 
 ### Errors
 

@@ -8,7 +8,7 @@
  * Run it:   node docs/verify-snippets.mjs            (all groups)
  *           node docs/verify-snippets.mjs spec       (one or more groups)
  *
- * Groups: spec, geocoder, upload, download, openlayers, agents, widgets
+ * Groups: spec, geocoder, upload, download, openlayers, agents, widgets, raster
  *
  * Network: the geocoder, download, agents and widgets groups hit real published
  * data at data.source.coop -- the published geoBoundaries gazetteer, the
@@ -1692,6 +1692,108 @@ async function groupWidgets() {
 }
 
 // ===========================================================================
+// packages/spec/README.md "CQL2-Text", packages/stac/README.md
+// "mosaicProfile", "resolveMosaicTileset" and "seamlessTiers"
+// (live: the FTW 2nd-edition raster catalog on source.coop)
+// ===========================================================================
+async function groupRaster() {
+  console.log('\n@cngeo/spec + @cngeo/stac, the seamless raster ladder (live: source.coop)');
+  const { parseCql2Text, filterFromConditions, CQL2_REFUSALS } = await import('@cngeo/spec');
+  const { mosaicProfile, resolveSelection, seamlessTiers, showingAt, resolveMosaicTileset, shardPrefix } = await import('@cngeo/stac');
+  const { setHyparquetModules: setExtractModules } = await import('@cngeo/extract-core');
+  setExtractModules({ hyparquet, compressors, writer: hyparquetWriter });
+
+  await snippet('packages/spec/README.md', 'CQL2-Text: a published rule and a reader\'s conditions are one model', async () => {
+    const rule = parseCql2Text("eo:cloud_cover < 20 AND datetime >= TIMESTAMP('2024-01-01T00:00:00Z')");
+    assert.equal(rule.ok, true);
+    assert.deepEqual(rule.where[0], { col: 'eo:cloud_cover', op: '<', value: 20 });
+    assert.ok(rule.where[1].value instanceof Date, 'a timestamp literal is a real Date');
+    assert.deepEqual(rule.columns, ['eo:cloud_cover', 'datetime']);
+
+    // The reader's own condition ANDs onto it; it does not replace it.
+    const columns = [{ name: 'gsd', type: 'float32', kind: 'number' }];
+    const { filter } = filterFromConditions([{ id: 1, column: 'gsd', kind: 'number', op: 'lte', value: '10' }], {
+      columns,
+      base: { where: rule.where },
+    });
+    assert.equal(filter.where.length, 3);
+    assert.deepEqual(filter.where[2], { col: 'gsd', op: '<=', value: 10 });
+
+    // And what it cannot honour is refused with a reason, not approximated.
+    assert.equal(parseCql2Text('S_INTERSECTS(geometry, BBOX(0,0,1,1))').reason, CQL2_REFUSALS.SPATIAL);
+    return `${rule.where.length} predicates from the rule, 3 after the reader's own`;
+  });
+
+  const url = 'https://data.source.coop/ftw/global-data-2e/raster/2024/collection.json';
+  const collection = await fetch(url).then((r) => r.json());
+
+  await snippet('packages/stac/README.md', 'mosaicProfile + resolveSelection on a live collection', async () => {
+    // FTW does not publish stac-mosaic fields yet (plan W4), so this is the
+    // shape the reader returns for a collection that says nothing: the
+    // extension's own defaults, and no invented selection.
+    const bare = mosaicProfile(collection);
+    assert.equal(bare.overlap, true, 'mosaic:overlap defaults to true, as the extension says');
+    assert.equal(bare.sliceProperty, null);
+    assert.equal(resolveSelection(bare, {}).where.length, 0);
+
+    // With the fields it will publish, the same reader answers fully.
+    const declared = mosaicProfile({ ...collection, 'mosaic:assets': ['data'], 'mosaic:overlap': false, 'mosaic:slice_property': 'year', 'mosaic:slice_type': 'integer', 'mosaic:default': { slice: 'latest', filter: 'cloud_cover < 10' } });
+    const selection = resolveSelection(declared, { slices: [2023, 2024] });
+    assert.equal(declared.asset, 'data');
+    assert.equal(selection.slice, 2024, '"latest" is the greatest slice by its declared type');
+    assert.deepEqual(selection.where, [
+      { col: 'cloud_cover', op: '<', value: 10 },
+      { col: 'year', op: '=', value: 2024 },
+    ]);
+    return selection.description;
+  });
+
+  await snippet('packages/stac/README.md', 'seamlessTiers: the live FTW 2024 ladder, and its zooms', async () => {
+    const plan = await seamlessTiers(collection, { baseUrl: url });
+    assert.deepEqual(plan.tiers.map((t) => t.tier), ['overview', 'footprints', 'items']);
+    assert.equal(plan.zooms.native, 16, "the items' own 2.5 m resolution as a zoom");
+    assert.equal(plan.zooms.item, 10);
+    assert.equal(plan.tiers[0].spec.kind, 'cog');
+    assert.match(plan.tiers[0].spec.source.url, /overview\.tif$/);
+    assert.match(plan.tiers[1].items.url, /items\.parquet$/);
+    assert.equal(plan.tiers[2].asset, 'data');
+    // Every absent tier says why it is absent.
+    assert.equal(plan.skipped.find((sk) => sk.tier === 'mosaic').reason, 'no tiles service was given');
+    assert.equal(showingAt(plan, 4).source, false);
+    assert.equal(showingAt(plan, 12, { items: 2 }).source, true);
+    return `${plan.tiers.map((t) => `${t.tier} z${t.minzoom}-${t.maxzoom}`).join(', ')}`;
+  });
+
+  await snippet('packages/stac/README.md', 'resolveMosaicTileset: the sharded lookup, against a stubbed service', async () => {
+    // No mosaic of this collection is published yet, so the contract is
+    // exercised against a stub -- but the shard name is computed for real,
+    // from the live mirror's URL, and the strict `portolan:source` check is
+    // the published one.
+    const mirror = 'https://data.source.coop/ftw/global-data-2e/raster/2024/items.parquet';
+    const prefix = await shardPrefix(mirror);
+    assert.match(prefix, /^[0-9a-f]{2}$/);
+    const record = { id: 'ftw/raster-2024/mosaic/data', kind: 'cog-mosaic', asset_key: 'data', presets: ['natural'] };
+    const docs = {
+      [`https://tiles.example.org/lookup/${prefix}.json`]: { by_raster_href: { [mirror]: [record] } },
+      'https://tiles.example.org/raster/ftw/raster-2024/mosaic/data/natural/tilejson.json': {
+        tilejson: '3.0.0', tiles: ['https://tiles.example.org/t/{z}/{x}/{y}.png'],
+        minzoom: 0, maxzoom: 16, tileSize: 256, 'portolan:source': mirror,
+      },
+    };
+    const stub = async (u) => (docs[String(u)] ? { ok: true, status: 200, json: async () => docs[String(u)] } : { ok: false, status: 404, json: async () => ({}) });
+    const found = await resolveMosaicTileset('https://tiles.example.org', mirror, { assetKey: 'data', fetch: stub });
+    assert.equal(found.record.id, record.id);
+    assert.deepEqual([found.fields.minzoom, found.fields.maxzoom, found.fields.tileSize], [0, 16, 256]);
+
+    // A TileJSON that names another dataset is refused, not accepted loosely.
+    const wrong = { ...docs, 'https://tiles.example.org/raster/ftw/raster-2024/mosaic/data/natural/tilejson.json': { ...docs['https://tiles.example.org/raster/ftw/raster-2024/mosaic/data/natural/tilejson.json'], 'portolan:source': 'https://elsewhere/x.parquet' } };
+    const refused = await resolveMosaicTileset('https://tiles.example.org', mirror, { assetKey: 'data', fetch: async (u) => (wrong[String(u)] ? { ok: true, status: 200, json: async () => wrong[String(u)] } : { ok: false, status: 404, json: async () => ({}) }) });
+    assert.equal(refused, null);
+    return `shard ${prefix}.json -> ${found.record.id}, preset ${found.preset}`;
+  });
+}
+
+// ===========================================================================
 
 const GROUPS = {
   spec: groupSpec,
@@ -1701,6 +1803,7 @@ const GROUPS = {
   openlayers: groupOpenLayers,
   agents: groupAgents,
   widgets: groupWidgets,
+  raster: groupRaster,
 };
 
 const requested = process.argv.slice(2).filter((a) => !a.startsWith('-'));

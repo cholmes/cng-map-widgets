@@ -39,9 +39,15 @@ async function fetchGeojson(ctx, url, signal) {
 export function geojsonRenderer(ctx) {
   const source = `cng-layer-${ctx.slug}--data`;
   const url = ctx.spec.source.data === undefined ? ctx.spec.source.url : undefined;
+  // `style.color` is the one thing this renderer takes from a spec's style: a
+  // layer that is an INDEX of other layers (the seamless raster layer's
+  // footprints, which `ImagerySearchControl` already colours with its own
+  // `footprintColor`) has to be told apart from the data under it. Everything
+  // else about a default style stays the default's.
+  const color = typeof ctx.spec.style?.color === 'string' ? ctx.spec.style.color : undefined;
   const planFor = (data) => ({
     sources: creditSources({ [source]: { type: 'geojson', data } }, ctx.spec.attribution),
-    layers: defaultGeojsonLayers({ slug: ctx.slug, source }),
+    layers: defaultGeojsonLayers({ slug: ctx.slug, source, ...(color ? { color } : {}) }),
   });
   /** Built once; a basemap change re-adds from it without fetching again. */
   let plan = url ? null : planFor(ctx.spec.source.data);
