@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cng-map-widgets — parquet query</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
+  #map { position: absolute; inset: 0 0 42% 0; }
+  /* Top centre: clear of the query panel (top left) and the credits (bottom). */
+  #info {
+    position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5;
+    width: min(440px, calc(100vw - 740px)); min-width: 260px; padding: 8px 12px; border-radius: 8px; box-sizing: border-box;
+    background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  #info h1 { font-size: 14px; margin: 0 0 2px; }
+  #info p { font-size: 12px; color: #555; margin: 0 0 6px; }
+  #info label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; color: #555; margin-bottom: 3px; }
+  #dataset { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; font-size: 12px; }
+  #status { font-size: 12px; color: #555; margin-top: 6px; overflow-wrap: anywhere; }
+  #results {
+    position: absolute; inset: 58% 0 0 0; display: flex; flex-direction: column;
+    border-top: 1px solid #ccc; background: #fff;
+  }
+  #results-head { display: flex; align-items: baseline; gap: 10px; padding: 6px 12px; border-bottom: 1px solid #eee; }
+  #count { font-weight: 600; font-size: 13px; }
+  #plan { font-size: 12px; color: #666; overflow-wrap: anywhere; }
+  #table-wrap { overflow: auto; flex: 1; min-height: 0; }
+  table { border-collapse: collapse; font-size: 12px; width: 100%; }
+  th, td { text-align: left; padding: 3px 10px; border-bottom: 1px solid #f0f0f0; white-space: nowrap; }
+  th { position: sticky; top: 0; background: #fafafa; font-weight: 600; border-bottom: 1px solid #ddd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.is-hovered td { background: #e8f0fe; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #e8e8e6; }
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info p, #info label, #status, #plan { color: #a3a3a0; }
+    #dataset { background: #1e1f22; color: #e8e8e6; border: 1px solid #46484d; }
+    #results { background: #1e1f22; border-top-color: #46484d; }
+    #results-head { border-bottom-color: #2c2d31; }
+    th { background: #26272b; border-bottom-color: #46484d; }
+    th, td { border-bottom-color: #2c2d31; }
+    tr.is-hovered td { background: #2a3a52; }
+  }
+</style>
+<!--
+  Zero-build ESM. hyparquet is NOT in this map: @cngeo/extract-core loads it
+  itself, from the pinned CDN URL in its own src/cdn.js.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "../../packages/spec/src/index.js",
+    "@cngeo/extract-core": "../../packages/extract-core/src/index.js",
+    "@cngeo/maplibre": "../../packages/maplibre/src/index.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="info">
+  <h1>Query a parquet file</h1>
+  <p>
+    No query server and no database: the conditions compile to one predicate model, and
+    <code>queryRows</code> answers them over HTTP range requests against the file itself.
+  </p>
+  <label for="dataset">File</label>
+  <select id="dataset"></select>
+  <div id="status" role="status">Loading…</div>
+</div>
+
+<div id="results">
+  <div id="results-head">
+    <span id="count">—</span>
+    <span id="plan"></span>
+  </div>
+  <div id="table-wrap"><table><thead><tr id="head-row"></tr></thead><tbody id="body-rows"></tbody></table></div>
+</div>
+
+<script type="module">
+import {
+  queryRows,
+  filterFromConditions,
+  compileConditions,
+  describeConditions,
+  columnsFromParquetSchema,
+  filterableColumns,
+  createPlanCache,
+  loadHyparquet,
+  isCngError,
+} from '@cngeo/extract-core';
+import { LayerManager, QueryBuilderControl, compileNotice } from '@cngeo/maplibre';
+
+const statusEl = document.getElementById('status');
+const countEl = document.getElementById('count');
+const planEl = document.getElementById('plan');
+const headRow = document.getElementById('head-row');
+const bodyRows = document.getElementById('body-rows');
+const setStatus = (text) => { statusEl.textContent = text; };
+const params = new URLSearchParams(location.search);
+const verifying = params.has('verify');
+
+// Three published files that agree on nothing but the format: a GeoParquet
+// 1.1 slice with real row-group statistics, and two stac-geoparquet item
+// mirrors -- one tiny with many row groups, one with a quarter of a million
+// rows. Each preset is a URL, a place to look, and one condition to open
+// with, so the page shows a FILTERED answer rather than "the first 200 rows".
+const PRESETS = {
+  ftw: {
+    label: 'Fields of The World — Liechtenstein (795 rows)',
+    url: 'https://data.source.coop/ftw/global-data/predictions/vectors/alpha/results-by-admin-conf/admin:country_code=LI/Liechtenstein.parquet',
+    center: [9.52, 47.16],
+    zoom: 10.4,
+    conditions: [{ column: 'confidence', kind: 'number', op: 'gte', value: '98' }],
+    attribution: 'Fields of The World (CC-BY-4.0)',
+  },
+  'naip-overviews': {
+    label: 'NAIP state-year overviews, stac-geoparquet (115 rows, 16 row groups)',
+    url: 'https://data.source.coop/nthh/naip/stac/naip-overviews.parquet',
+    center: [-98, 39],
+    zoom: 2.9,
+    conditions: [{ column: 'naip:year', kind: 'number', op: 'gte', value: '2023' }],
+    attribution: 'USDA NAIP, index by nthh/data-publications',
+  },
+  naip: {
+    label: 'NAIP quads, stac-geoparquet (245,554 rows, 30 row groups)',
+    url: 'https://data.source.coop/nthh/naip/stac/naip.parquet',
+    center: [-71.5, 41.7],
+    zoom: 8.2,
+    conditions: [{ column: 'naip:state', kind: 'text', op: 'eq', value: 'ri' }],
+    attribution: 'USDA NAIP, index by nthh/data-publications',
+  },
+};
+
+// `?file=` is a preset key, or the URL of any GeoParquet file.
+const chosen = params.get('file') ?? 'ftw';
+const custom = /^https?:\/\//i.test(chosen);
+const preset = custom ? { label: chosen, url: chosen, center: [0, 20], zoom: 1.4, conditions: [] } : (PRESETS[chosen] ?? PRESETS.ftw);
+const presetKey = custom ? chosen : (PRESETS[chosen] ? chosen : 'ftw');
+
+const picker = document.getElementById('dataset');
+for (const [key, p] of Object.entries(PRESETS)) picker.append(new Option(p.label, key));
+if (custom) picker.append(new Option(chosen, chosen));
+picker.value = presetKey;
+picker.addEventListener('change', () => {
+  const next = new URLSearchParams(location.search);
+  next.set('file', picker.value);
+  location.search = next.toString();
+});
+
+const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const MATCHES_LAYER = 'query-matches';
+const LIMIT = Number(params.get('limit') ?? 200);
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: STYLE_URL,
+  center: preset.center,
+  zoom: preset.zoom,
+  // Only so verify.mjs can read pixels back; a real page leaves this off.
+  ...(verifying ? { canvasContextAttributes: { preserveDrawingBuffer: true }, fadeDuration: 0 } : {}),
+});
+
+const manager = new LayerManager(map);
+// One cache for the page: the second query of a file pays for row reads only.
+const cache = createPlanCache();
+
+/** The dataset descriptor, its bbox covering and its geometry column. Set by `open()`. */
+let dataset = null;
+let covering = undefined;
+let geometryColumn = 'geometry';
+/** The last finished query, for the verifier and for anyone poking at the console. */
+let lastResult = null;
+/** The rows the table is showing, so a click can find a row's geometry again. */
+let rowsShown = [];
+let runId = 0;
+let abort = null;
+
+const control = new QueryBuilderControl({
+  title: 'Query',
+  help: 'Every condition must hold. Enter runs the query.',
+});
+map.addControl(control, 'top-left');
+
+/**
+ * A GeoParquet file's own `geo` metadata: which column holds geometry, and
+ * the bbox covering a `within` condition needs. Both are things no parquet
+ * SCHEMA can say -- GeoParquet 1.x geometry is plain WKB in a BYTE_ARRAY.
+ */
+function geoMetadata(metadata) {
+  const raw = metadata.key_value_metadata?.find((kv) => kv.key === 'geo')?.value;
+  let geo = {};
+  try {
+    geo = raw ? JSON.parse(raw) : {};
+  } catch {
+    geo = {};
+  }
+  const column = geo.primary_column ?? 'geometry';
+  const bbox = geo.columns?.[column]?.covering?.bbox;
+  const paths = bbox ? [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax] : null;
+  if (!paths || paths.some((p) => !Array.isArray(p) || p.length === 0)) return { column, covering: undefined };
+  // `{ xmin: ['bbox','xmin'], … }` is the struct covering; four one-element
+  // paths are four top-level columns. Anything else, we do not claim to know.
+  if (paths.every((p) => p.length === 2 && p[0] === paths[0][0])) {
+    const [[parent]] = paths;
+    return { column, covering: { kind: 'struct', column: parent, fields: { xmin: bbox.xmin[1], ymin: bbox.ymin[1], xmax: bbox.xmax[1], ymax: bbox.ymax[1] } } };
+  }
+  if (paths.every((p) => p.length === 1)) {
+    return { column, covering: { kind: 'columns', xmin: bbox.xmin[0], ymin: bbox.ymin[0], xmax: bbox.xmax[0], ymax: bbox.ymax[0] } };
+  }
+  return { column, covering: undefined };
+}
+
+/**
+ * Open the file: read its footer once, type its columns, and hand the
+ * filterable ones to the panel.
+ *
+ * hyparquet comes from `loadHyparquet()` -- @cngeo/extract-core's pinned CDN
+ * seam -- so this page has no bundler, no import-map line for it, and
+ * exactly one copy of the parser on the page.
+ */
+async function open(url) {
+  setStatus('Reading the file’s schema…');
+  const { hyparquet } = await loadHyparquet();
+  const file = await hyparquet.asyncBufferFromUrl({ url });
+  const metadata = await hyparquet.parquetMetadataAsync(file);
+  const geo = geoMetadata(metadata);
+  geometryColumn = geo.column;
+  covering = geo.covering;
+  // No `table`: extract-core infers the geometry column and the covering from
+  // the footer itself. The covering above is for the CONDITIONS -- `is within
+  // box` compiles to comparisons on those columns.
+  dataset = { spec: 'cng-dataset/1.0', id: presetKey, title: preset.label, source: { kind: 'parquet', url } };
+  const all = columnsFromParquetSchema(metadata, { geometryColumn });
+  const columns = filterableColumns(all);
+  control.setColumns(columns);
+  return { metadata, columns, all };
+}
+
+const isNumber = (value) => typeof value === 'number' || typeof value === 'bigint';
+
+/** A decoded value as one line of text. Lists and structs are JSON; geometry is its type. */
+function cellText(value) {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) return value.toISOString().slice(0, 19).replace('T', ' ');
+  if (typeof value === 'number') return Number.isInteger(value) ? String(value) : String(Math.round(value * 1000) / 1000);
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+/** Draw the table. Every cell goes in through `textContent`. */
+function renderTable(rows, columnNames) {
+  headRow.replaceChildren();
+  bodyRows.replaceChildren();
+  for (const name of columnNames) {
+    const th = document.createElement('th');
+    th.textContent = name;
+    th.scope = 'col';
+    headRow.append(th);
+  }
+  rows.forEach((row, index) => {
+    const tr = document.createElement('tr');
+    tr.dataset.row = String(index);
+    for (const name of columnNames) {
+      const td = document.createElement('td');
+      if (isNumber(row[name])) td.className = 'num';
+      td.textContent = cellText(row[name]);
+      tr.append(td);
+    }
+    bodyRows.append(tr);
+  });
+}
+
+/** The matched rows as a FeatureCollection, and the box around them. */
+function featuresOf(rows) {
+  const features = [];
+  let bbox = null;
+  rows.forEach((row, index) => {
+    const geometry = row[geometryColumn];
+    if (!geometry) return;
+    features.push({ type: 'Feature', id: index, properties: { row: index }, geometry });
+    for (const [x, y] of coordinatesOf(geometry)) {
+      bbox = bbox ? [Math.min(bbox[0], x), Math.min(bbox[1], y), Math.max(bbox[2], x), Math.max(bbox[3], y)] : [x, y, x, y];
+    }
+  });
+  return { collection: { type: 'FeatureCollection', features }, bbox };
+}
+
+function* coordinatesOf(geometry) {
+  const walk = function* (node) {
+    if (!Array.isArray(node)) return;
+    if (typeof node[0] === 'number') yield node;
+    else for (const child of node) yield* walk(child);
+  };
+  yield* walk(geometry.coordinates ?? []);
+}
+
+/** Put the matches on the map, replacing whatever the last query left there. */
+async function draw(rows) {
+  if (manager.get(MATCHES_LAYER)) manager.remove(MATCHES_LAYER);
+  const { collection, bbox } = featuresOf(rows);
+  if (collection.features.length === 0) return;
+  await manager.add({
+    spec: 'cng-layer/1.0',
+    id: MATCHES_LAYER,
+    title: 'Matching rows',
+    kind: 'geojson',
+    source: { data: collection },
+    ...(bbox ? { bbox } : {}),
+    ...(preset.attribution ? { attribution: [{ text: preset.attribution, shareAlike: false }] } : {}),
+  });
+  if (bbox && !params.has('nofit')) map.fitBounds([[bbox[0], bbox[1]], [bbox[2], bbox[3]]], { padding: 40, maxZoom: 13, duration: 0 });
+}
+
+/**
+ * Run what the panel shows. One in flight at a time: a second Run cancels
+ * the first, as the imagery search does.
+ */
+async function run(conditions) {
+  if (!dataset) return;
+  const id = ++runId;
+  abort?.abort();
+  abort = new AbortController();
+  const signal = abort.signal;
+  control.setBusy(true);
+  control.setStatus('Running…');
+  setStatus(conditions.length ? `Running: ${describeConditions(conditions)}` : 'Reading the first rows…');
+
+  // What the conditions compile to, and what they could not say. The panel
+  // shows the second part; a condition this predicate model has no answer
+  // for is never silently dropped.
+  const compiled = compileConditions(conditions, { bbox: covering, geometryColumn });
+  control.setCompileNotice(compiled);
+  const { filter, area } = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: LIMIT });
+
+  try {
+    const result = await queryRows(dataset, area, filter, { cache, geometry: 'geojson', signal, onPlan: (plan) => {
+      if (id !== runId) return;
+      planEl.textContent = `${plan.rowGroups.selected} of ${plan.rowGroups.total} row groups, ${plan.requests} requests — ${plan.prune.at(-1)?.basis ?? ''}`;
+    } });
+    if (id !== runId) return;
+    const names = Object.keys(result.rows[0] ?? {}).filter((name) => name !== geometryColumn);
+    rowsShown = result.rows;
+    renderTable(result.rows, names);
+    await draw(result.rows);
+    if (id !== runId) return;
+    const matched = result.rows.length;
+    countEl.textContent = `${matched.toLocaleString('en-US')}${result.truncated ? '+' : ''} row${matched === 1 ? '' : 's'}`;
+    const line = `Matched ${matched.toLocaleString('en-US')} row${matched === 1 ? '' : 's'}${result.truncated ? ` (capped at ${LIMIT})` : ''}.`;
+    setStatus(compileNotice(compiled) ? `${line} ${compileNotice(compiled)}` : line);
+    control.setStatus(line);
+    lastResult = { matched, truncated: result.truncated, plan: result.plan, where: filter.where ?? [], area: area ? area.bbox : null, unsupported: compiled.unsupported, warnings: compiled.warnings };
+    window.__cngLastResult = lastResult;
+  } catch (err) {
+    if (signal.aborted || id !== runId) return;
+    const message = isCngError(err) ? `${err.code} — ${err.message}` : err.message;
+    setStatus(`Query failed: ${message}`);
+    control.setStatus({ tone: 'error', line: `Query failed: ${message}` });
+    window.__cngLastError = { code: err.code, message: err.message };
+  } finally {
+    if (id === runId) control.setBusy(false);
+  }
+}
+
+control.on('run', (conditions) => { run(conditions); });
+control.on('clear', () => { run([]); });
+
+// The table and the map are two views of one answer: hovering a row marks
+// it, and choosing one takes the map to that row's shape. (The reverse --
+// clicking a shape to find its row -- wants the selection store D4 of the
+// seamless-raster plan describes, and is deliberately not improvised here.)
+const rowOf = (node) => node?.closest?.('tr')?.dataset.row;
+bodyRows.addEventListener('pointerover', (event) => {
+  bodyRows.querySelector('tr.is-hovered')?.classList.remove('is-hovered');
+  event.target.closest('tr')?.classList.add('is-hovered');
+});
+bodyRows.addEventListener('pointerout', (event) => {
+  if (!bodyRows.contains(event.relatedTarget)) bodyRows.querySelector('tr.is-hovered')?.classList.remove('is-hovered');
+});
+bodyRows.addEventListener('click', (event) => {
+  const index = Number(rowOf(event.target));
+  const geometry = lastResult && Number.isInteger(index) ? rowsShown[index]?.[geometryColumn] : null;
+  if (!geometry) return;
+  let box = null;
+  for (const [x, y] of coordinatesOf(geometry)) {
+    box = box ? [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)] : [x, y, x, y];
+  }
+  if (box) map.fitBounds([[box[0], box[1]], [box[2], box[3]]], { padding: 80, maxZoom: 15 });
+});
+
+try {
+  await new Promise((resolve) => map.once('load', resolve));
+  const { columns } = await open(preset.url);
+  if (columns.length === 0) {
+    setStatus('No column of this file can be filtered.');
+  } else {
+    control.setConditions(preset.conditions.map((c, index) => ({ id: index + 1, ...c })));
+    setStatus(`${columns.length} of its columns can be filtered. Running the example query…`);
+    await run(control.completeConditions);
+  }
+} catch (err) {
+  const message = isCngError(err) ? `${err.code} — ${err.message}` : err.message;
+  setStatus(`Couldn’t open the file: ${message}`);
+  window.__cngLastError = { code: err.code, message: err.message };
+}
+
+// Test hooks for examples/parquet-query/verify.mjs, and for anyone poking at
+// the console. `grab` reads real pixels out of the map inside a geographic
+// box -- the same helper examples/imagery-search uses, and the reason
+// `preserveDrawingBuffer` is on under `?verify`.
+const settle = () => new Promise((resolve) => {
+  map.triggerRepaint();
+  const done = () => requestAnimationFrame(() => requestAnimationFrame(resolve));
+  const timer = setTimeout(done, 2000);
+  map.once('idle', () => { clearTimeout(timer); done(); });
+});
+const grab = (box, inset = 0.2) => {
+  const a = map.project([box[0], box[3]]);
+  const b = map.project([box[2], box[1]]);
+  const w = b.x - a.x;
+  const h = b.y - a.y;
+  const rect = { x: a.x + w * inset, y: a.y + h * inset, w: w * (1 - 2 * inset), h: h * (1 - 2 * inset) };
+  const canvas = map.getCanvas();
+  const scale = canvas.width / canvas.getBoundingClientRect().width;
+  const out = document.createElement('canvas');
+  out.width = 48;
+  out.height = 48;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(canvas, rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale, 0, 0, 48, 48);
+  return Array.from(ctx.getImageData(0, 0, 48, 48).data);
+};
+/** The matches as MapLibre holds them: asked of the source, not of this page. */
+const features = async () => {
+  const source = map.getSource(`cng-layer-${MATCHES_LAYER}--data`);
+  if (!source) return null;
+  const data = typeof source.getData === 'function' ? await source.getData() : (source._data?.geojson ?? source._data);
+  return data?.features ?? null;
+};
+window.__cngParquetQuery = {
+  map,
+  manager,
+  control,
+  run,
+  settle,
+  grab,
+  features,
+  dataset: () => dataset,
+  covering: () => covering,
+  columns: () => control.columns,
+  conditions: () => control.conditions,
+  lastResult: () => lastResult,
+  rows: () => rowsShown,
+};
+</script>
+</body>
+</html>

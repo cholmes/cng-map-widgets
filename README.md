@@ -307,7 +307,7 @@ Three ideas carry the design:
 
 | package | what it does | size (gz, comments stripped) |
 |---|---|---|
-| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 7.7 KiB |
+| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, the condition model that compiles a reader's query into one `FilterSpec` predicate vocabulary, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 7.7 KiB |
 | [`@cngeo/geocoder-core`](packages/geocoder-core/README.md) | Manifest or STAC-Collection + index load (full or HTTP-range), prefix search, ranking with result diversity, address matching against a gazetteer that publishes addresses, geometry resolution → `Area`. No DOM. | 16.1 KiB |
 | [`@cngeo/upload-core`](packages/upload-core/README.md) | GeoJSON file/drop/paste → the same `Area`, with every repair reported. | 4.3 KiB |
 | [`@cngeo/extract-core`](packages/extract-core/README.md) | Collection resolution, the metadata-only pruning cascade, estimates with a ceiling, streaming sinks, `geojson` + `geoparquet` writers. | 41.1 KiB |
@@ -347,7 +347,7 @@ under `packages/` is work in flight and gets a row here once it has one.
 
 ## Examples
 
-Twelve working demos, every one driven by a Playwright script against live
+Thirteen working demos, every one driven by a Playwright script against live
 data. Open [`examples/index.html`](examples/index.html) for the gallery with
 screenshots and readable source.
 
@@ -364,6 +364,7 @@ screenshots and readable source.
 | [`imagery-search`](examples/imagery-search/) | One search panel over three collections that agree on almost nothing — Sentinel-2, NAIP, OpenAerialMap — with footprints, thumbnails and "Add to map". |
 | [`catalog-search`](examples/catalog-search/) | The Portolan registry's 6,941 collections, searched as you type by text, map area and licence; a result becomes a layer. |
 | [`timeline-firms`](examples/timeline-firms/) | Twenty-six years of fire detections as 29 chunks (yearly, a rolling week, a monthly overview): a histogram, a selection, play / pause. |
+| [`parquet-query`](examples/parquet-query/) | Build a query over a published GeoParquet or stac-geoparquet file and run it with no query server: conditions compile to the one structured predicate model, prune row groups from the file's own statistics, and land in a table and on the map. |
 | [`address-search`](examples/address-search/) | Street addresses from a 786,159-row gazetteer, including house numbers that exist only inside a parcel range — with the retry rung and the interpolation arithmetic shown for every result. |
 
 The quickstart and geocoder-demo carry a ⚙ **gazetteer picker** (top

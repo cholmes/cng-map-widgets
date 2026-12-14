@@ -372,6 +372,29 @@
   </div>
 
   <div class="card">
+    <img class="shot" src="parquet-query/screenshot.png" alt="A map of Liechtenstein with sixteen field boundaries highlighted, a query panel reading &quot;confidence at least 98&quot;, and a table of the matching rows below the map." loading="lazy" />
+    <div class="body">
+      <h3><a href="parquet-query/index.html">parquet-query</a></h3>
+      <p>
+        Build a query over a published GeoParquet or stac-geoparquet file &mdash; a column, an
+        operator, a value &mdash; and run it with no query server and no database. The conditions
+        compile to the same structured predicate the download and scene-search paths use, so they
+        prune row groups from the file's own statistics before a row is read. The matching rows
+        land in a table and on the map.
+      </p>
+      <div class="links">
+        <a href="parquet-query/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="parquet-query/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/extract-core</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <img class="shot" src="layers-demo/screenshot.png" alt="A map of Jamaica with a satellite image, parish boundaries and a drawn box, and a layer panel listing all three." loading="lazy" />
     <div class="body">
       <h3><a href="layers-demo/index.html">layers-demo</a></h3>
@@ -416,6 +439,7 @@
     <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, and the credits owed.</td></tr>
     <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added and its pixels on the map.</td></tr>
     <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer.</td></tr>
+    <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, every row shown satisfying them, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
     <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>
   </tbody>
 </table>

@@ -29,6 +29,43 @@ export { visvalingamRingAsync, simplifyToVertexCeilingAsync } from './simplify-a
 export { yieldToMain, forEachChunked } from './yield.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from './errors.js';
 export { LAYER_SPEC, LAYER_KINDS, RENDERABLE_KINDS, validateLayerSpec, layerSlug } from './layer.js';
+// The condition model (conditions.js): a reader's query as editable rows,
+// compiled into the `where`/`area`/`spatial` of a FilterSpec. Here, not in
+// `@cngeo/extract-core`, so that one predicate vocabulary serves a query
+// panel, a scene search and a layer's default-selection rule -- see that
+// file's header for the full argument.
+export {
+  OPERATORS,
+  OPERATORS_BY_KIND,
+  CONDITION_KINDS,
+  CONDITION_ERROR_NUMBER,
+  CONDITION_ERROR_DATE,
+  CONDITION_ERROR_BBOX,
+  columnKind,
+  sridGeometryColumns,
+  filterableColumns,
+  columnsFromTableColumns,
+  columnsFromParquetSchema,
+  needsValue,
+  newCondition,
+  addCondition,
+  removeCondition,
+  patchCondition,
+  retargetCondition,
+  columnsForCondition,
+  isCompleteCondition,
+  completeConditions,
+  parseBbox,
+  validateConditions,
+  conditionColumns,
+  conditionsKey,
+  conditionToPredicate,
+  whereFromConditions,
+  compileConditions,
+  filterFromConditions,
+  describeCondition,
+  describeConditions,
+} from './conditions.js';
 
 // §O11: a runtime singleton guard so two different `@cngeo/spec` versions
 // loaded on one zero-build page don't silently diverge on `instanceof`

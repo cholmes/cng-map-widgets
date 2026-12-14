@@ -602,6 +602,59 @@ the stack is slotted under your layers instead. Declare again after
 keeps its place in the order, so declaring again does not put it above
 someone who declared later.
 
+### `new QueryBuilderControl({ columns?, conditions?, title?, help?, collapsed?, onRun?, onClear? })`
+
+Rows of a column, an operator and a value, which all must hold. Every
+decision about the query — which columns are offered, which operators each
+kind takes, which rows are finished, what is wrong with a value, what the
+conditions compile to — belongs to [`@cngeo/spec`'s condition
+model](../spec/README.md#the-condition-model); this control is the DOM.
+
+It deliberately does **not** run the query. A query needs a dataset, an
+engine, a cache and somewhere to put the rows; the host owns all four. The
+panel emits `run`, the host answers with `setStatus` / `setBusy`.
+
+```js
+import { queryRows, filterFromConditions, compileConditions, columnsFromParquetSchema, filterableColumns } from '@cngeo/extract-core';
+import { QueryBuilderControl } from '@cngeo/maplibre';
+
+const control = new QueryBuilderControl({ title: 'Query' });
+map.addControl(control, 'top-left');
+control.setColumns(filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn })));
+
+control.on('run', async (conditions) => {
+  control.setBusy(true);
+  control.setCompileNotice(compileConditions(conditions, { bbox: covering, geometryColumn }));
+  const { filter, area } = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: 200 });
+  const { rows } = await queryRows(dataset, area, filter, { geometry: 'geojson' });
+  control.setStatus(`Matched ${rows.length} rows.`);
+  control.setBusy(false);
+});
+control.on('clear', () => { /* the reader emptied it */ });
+```
+
+| member | notes |
+|---|---|
+| `setColumns(columns)` | Offer another file's columns. Passed through `filterableColumns`, so a geometry in another CRS or a struct is never offered. A row naming a column this file lacks is kept and still shown. |
+| `setConditions(list)` / `conditions` / `completeConditions` | The rows. `completeConditions` is what a run reads. |
+| `on('run' \| 'clear' \| 'change', fn)` | Returns an unsubscribe. `run` carries the complete conditions. |
+| `run()` | What the Run button does: validate, then emit. Returns whether it emitted. An invalid row is named instead, and focus moves to the box that is wrong. |
+| `setStatus(text \| { tone, line })` / `setBusy(busy)` | What the panel says under the buttons; `busy` disables Run and says "Running…". |
+| `setCompileNotice(compiled)` | Say, in words, whatever `compileConditions` could not do — an unsupported operator, a LIKE wildcard, a rounded integer. `null` clears it. |
+| `compileNotice(compiled)` / `validationNotice(problem)` / `OPERATOR_LABELS` | The same wordings, exported, for a host that says them somewhere else. |
+
+The column picker is a plain `<select>`, not the combobox `GeocoderControl`
+builds: a combobox earns its ARIA when the list is a ranked search over
+thousands of rows, and a file's columns are a short fixed list that a screen
+reader and a phone keyboard already handle best. A value keystroke never
+rebuilds its row, so the caret and an IME survive; a column or operator
+change does rebuild (both the operator list and the kind of value box follow
+from the column) and focus is put back where it was. Buttons carry
+`data-cng-action="add" | "run" | "clear"`, so automation finds them by what
+they do rather than by their label.
+
+Live in [`examples/parquet-query`](../../examples/parquet-query/).
+
 ### `new CatalogSearchControl({ index, manager, limit?, collapsed?, useView?, title? })`
 
 Find collections in a catalog and add them to the map. A search box, an

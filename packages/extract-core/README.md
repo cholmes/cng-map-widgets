@@ -1257,6 +1257,40 @@ Operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not_in`, `between`,
 struct with `[n]` list subscripts; a path through a MAP is unvalidatable and is
 passed through unchecked.
 
+### The condition model, re-exported
+
+A reader's query as editable rows, compiled into the `where` / `area` /
+`spatial` of a `FilterSpec`. It lives in
+[`@cngeo/spec`](../spec/README.md#the-condition-model) — pure functions, no
+I/O, and reachable from `@cngeo/maplibre`, which does not depend on this
+package — and is re-exported here, the way `CngError` is, so a consumer that
+knows only this package imports it from one place.
+
+```js
+import { columnsFromParquetSchema, filterableColumns, filterFromConditions, queryRows } from '@cngeo/extract-core';
+
+const columns = filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn: 'geometry' }));
+const { filter, area } = filterFromConditions(
+  [{ column: 'confidence', kind: 'number', op: 'gte', value: '98' }],
+  { bbox: covering, geometryColumn: 'geometry', limit: 200 },
+);
+const { rows, plan } = await queryRows(dataset, area, filter, { geometry: 'geojson' });
+```
+
+Everything the conditions compile to is an ordinary `Predicate`, so
+`prune.js` pushes it down to row-group statistics before a row is read —
+which a SQL fragment run over already-decoded rows could not do.
+
+`OPERATORS`, `OPERATORS_BY_KIND`, `CONDITION_KINDS`, `CONDITION_ERROR_NUMBER`,
+`CONDITION_ERROR_DATE`, `CONDITION_ERROR_BBOX`, `columnKind`,
+`sridGeometryColumns`, `filterableColumns`, `columnsFromTableColumns`,
+`columnsFromParquetSchema`, `needsValue`, `newCondition`, `addCondition`,
+`removeCondition`, `patchCondition`, `retargetCondition`,
+`columnsForCondition`, `isCompleteCondition`, `completeConditions`,
+`parseBbox`, `validateConditions`, `conditionColumns`, `conditionsKey`,
+`conditionToPredicate`, `whereFromConditions`, `compileConditions`,
+`filterFromConditions`, `describeCondition`, `describeConditions`.
+
 ### Also exported
 
 `registerFormat`, `registerLazyFormat`, `formats`, `getFormat`,

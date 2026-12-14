@@ -18,6 +18,41 @@ export { createGeoJsonFormat } from './formats/geojson.js';
 export { createGeoParquetFormat } from './formats/geoparquet.js';
 export { defaultCeiling, effectiveCeiling, memoryFactorOf, maxOutputBytesOf, requirementsOf, UNBOUNDED_BYTES, MEMORY_BUDGET_DEFAULT } from './ceiling.js';
 export { evaluatePredicate, evaluateWhere, getPath } from './predicate.js';
+// The condition model. It lives in `@cngeo/spec` (see that file's header for
+// why) and is re-exported here, the way `CngError` is, so a consumer that
+// knows only this package imports it from one place.
+export {
+  OPERATORS,
+  OPERATORS_BY_KIND,
+  CONDITION_KINDS,
+  CONDITION_ERROR_NUMBER,
+  CONDITION_ERROR_DATE,
+  CONDITION_ERROR_BBOX,
+  columnKind,
+  sridGeometryColumns,
+  filterableColumns,
+  columnsFromTableColumns,
+  columnsFromParquetSchema,
+  needsValue,
+  newCondition,
+  addCondition,
+  removeCondition,
+  patchCondition,
+  retargetCondition,
+  columnsForCondition,
+  isCompleteCondition,
+  completeConditions,
+  parseBbox,
+  validateConditions,
+  conditionColumns,
+  conditionsKey,
+  conditionToPredicate,
+  whereFromConditions,
+  compileConditions,
+  filterFromConditions,
+  describeCondition,
+  describeConditions,
+} from '@cngeo/spec';
 export { rowMatchesArea, bboxIntersectsAny, pointInGeometry, geometriesIntersect, geometryIntersectsArea } from './spatial.js';
 export { decodeWkbGeometry, bboxOfAnyGeometry } from './wkb-geometry.js';
 export { boundedExact, boundedRange, addBounded, sumBounded, scaleBounded, capBounded, isEstimateWide } from './bounded.js';
