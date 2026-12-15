@@ -10,8 +10,17 @@
 // `cancel()`, `profile`). This package does not import that one.
 
 import { buildArea } from '@cngeo/spec';
+import { bboxesOf } from './fit-bounds.js';
 
 const DEFAULT_LIMIT = 200;
+/**
+ * How many scenes one "add all" puts on the map. Each `cog` layer opens a
+ * file of its own and keeps reading tiles for as long as it is shown, so
+ * "all" of a 200-scene answer is not a thing to hand a browser: the top of
+ * the order shown is. A caller who means another number says so
+ * (`addAllMax`), and `addAll()` reports what it did either way.
+ */
+const DEFAULT_ADD_ALL_MAX = 10;
 const isEmpty = (v) => v === undefined || v === null || v === '' || (typeof v === 'number' && Number.isNaN(v));
 const numberOf = (v) => (isEmpty(v) ? null : Number.isFinite(Number(v)) ? Number(v) : null);
 
@@ -84,6 +93,10 @@ export function statusOf(state, notice = null) {
   let line = '';
   let progress = '';
   if (notice) line = notice;
+  // An "add all" in flight is the most immediate thing the panel has to say:
+  // it is a run of adds the person started and can stop, and it outlives the
+  // search that found the scenes.
+  else if (state.addingAll) line = `Adding ${count(Math.min(state.addingAll.done + 1, state.addingAll.total))} of ${plural(state.addingAll.total, 'scene')} to the map…`;
   else if (state.status === 'error') {
     // The library's message names the step; the cause, when there is one, is
     // usually what a person can act on.
@@ -105,7 +118,7 @@ export function statusOf(state, notice = null) {
 
   const plan = state.status === 'error' ? null : (state.plan ?? null);
   return {
-    tone: state.status === 'error' && !notice ? 'error' : 'info',
+    tone: state.status === 'error' && !notice && !state.addingAll ? 'error' : 'info',
     line,
     progress,
     // Row groups and files, not `plan.requests`: that figure models one
@@ -186,6 +199,57 @@ export function footprintsGeoJson(scenes, hoveredId) {
   return { type: 'FeatureCollection', features };
 }
 
+/**
+ * The box (or two) a scene covers, for `fitAreaBounds`: its declared `bbox`,
+ * split where that wraps the antimeridian, else the extent of its own
+ * footprint geometry. `[]` for a scene with neither — there is nothing to
+ * zoom to then, and a view that jumps to the whole world would be a lie.
+ *
+ * The scene's own `bbox` is preferred over the geometry because it is what
+ * the publisher states and what `layerSpecFor` puts on the layer, so the card
+ * and the layer panel zoom to the same place.
+ * @param {object|null|undefined} scene
+ * @returns {[number, number, number, number][]}
+ */
+export function sceneBboxes(scene) {
+  const fromBox = bboxesOf(scene?.bbox);
+  if (fromBox.length) return fromBox;
+  const geometry = footprintOf(scene);
+  if (!geometry) return [];
+  const lons = [];
+  let s = Infinity;
+  let n = -Infinity;
+  const walk = (node) => {
+    if (!Array.isArray(node)) return;
+    if (typeof node[0] === 'number' && typeof node[1] === 'number') {
+      lons.push(node[0]);
+      s = Math.min(s, node[1]);
+      n = Math.max(n, node[1]);
+      return;
+    }
+    for (const child of node) walk(child);
+  };
+  walk(geometry.coordinates);
+  if (!lons.length || !Number.isFinite(s) || !Number.isFinite(n)) return [];
+  // A footprint at the antimeridian has longitudes near +180 AND near -180,
+  // whose plain min and max are -180 and 180: nearly the whole globe, which
+  // is not where the scene is. So measure the span both ways -- as the
+  // numbers read, and with the western half shifted past +180 -- and keep the
+  // narrower one. The shifted answer comes back with west > east, which is
+  // what `bboxesOf` splits into the two boxes `fitAreaBounds` wants.
+  let west = Math.min(...lons);
+  let east = Math.max(...lons);
+  const shifted = lons.map((lon) => (lon < 0 ? lon + 360 : lon));
+  const shiftedWest = Math.min(...shifted);
+  const shiftedEast = Math.max(...shifted);
+  if (shiftedEast - shiftedWest < east - west) {
+    const unwrap = (lon) => (lon > 180 ? lon - 360 : lon);
+    west = unwrap(shiftedWest);
+    east = unwrap(shiftedEast);
+  }
+  return bboxesOf([west, s, east, n]);
+}
+
 function footprintOf(scene) {
   const g = scene?.geometry;
   if (g && (g.type === 'Polygon' || g.type === 'MultiPolygon')) return g;
@@ -203,10 +267,16 @@ function footprintOf(scene) {
  * @param {object} [options.profile] Its profile. Default `search.profile`.
  * @param {object} options.manager   A `LayerManager`: where an added scene goes.
  * @param {number} [options.limit]   Most scenes to show. Default 200.
+ * @param {(bboxes: [number, number, number, number][], scene: object) => void} [options.fit]
+ *   What "zoom to" means. The model has no map, so a view hands in the one
+ *   call that moves it -- `fitAreaBounds(map, bboxes)` in the shipped control.
+ *   Without it, `focus()` reports `false` and nothing moves.
+ * @param {number} [options.addAllMax]  Most scenes one `addAll()` adds. Default 10.
  */
 export function createImagerySearchModel(options) {
   const { search, manager } = options;
   const limit = options.limit ?? DEFAULT_LIMIT;
+  const addAllMax = Number.isFinite(options.addAllMax) && options.addAllMax > 0 ? Math.trunc(options.addAllMax) : DEFAULT_ADD_ALL_MAX;
   /** @type {Set<(state: object) => void>} */
   const listeners = new Set();
   /** layer id -> scene id, for scenes this model added. */
@@ -240,6 +310,8 @@ export function createImagerySearchModel(options) {
     added: new Set(),
     /** @type {Set<string>} */
     adding: new Set(),
+    /** An `addAll()` in flight: how many scenes it means to add and how many are done. @type {{ total: number, done: number }|null} */
+    addingAll: null,
     /** @type {object|null} */
     area: null,
     /** @type {{ start?: string, end?: string }|null} */
@@ -278,6 +350,9 @@ export function createImagerySearchModel(options) {
 
   const api = {
     state,
+
+    /** Most scenes one `addAll()` will add. A view shows this number before it runs. */
+    addAllMax,
 
     /** Subscribe to changes. Returns the unsubscribe. */
     on(type, fn) {
@@ -355,7 +430,10 @@ export function createImagerySearchModel(options) {
     async run() {
       const mine = ++generation;
       const current = () => mine === generation && !destroyed;
-      Object.assign(state, { status: 'searching', scenes: [], truncated: false, partial: false, matched: 0, plan: null, progress: null, error: undefined, addError: undefined });
+      // `addingAll: null` also STOPS an add-all in flight: it was a run over
+      // the list this search is about to replace, and carrying on down a list
+      // that no longer exists is not "add all" of anything.
+      Object.assign(state, { status: 'searching', scenes: [], truncated: false, partial: false, matched: 0, plan: null, progress: null, error: undefined, addError: undefined, addingAll: null });
       emit();
       const where = whereFromFilters(state.profile?.filters, state.filters);
       try {
@@ -461,6 +539,133 @@ export function createImagerySearchModel(options) {
       } finally {
         state.adding.delete(id);
       }
+      emit();
+    },
+
+    /**
+     * Take one scene off the map again: the reverse of `add`, and what makes
+     * the card's icon a real toggle rather than a one-way trip. Removing the
+     * layer in the layer panel does exactly the same thing to this state (see
+     * the manager subscription above), so the two can never disagree.
+     *
+     * Quiet about a scene that is not on the map, and never rejects.
+     * @param {string} id
+     */
+    remove(id) {
+      const mine = [...layerIds].filter(([, sceneId]) => sceneId === id).map(([layerId]) => layerId);
+      const wasAdded = state.added.has(id);
+      if (!mine.length && !wasAdded) return false;
+      // The bookkeeping is dropped FIRST, on purpose. `manager.remove()`
+      // emits `remove` synchronously, and the subscription above acts on an
+      // event whose layer is still one of ours -- which would render the
+      // panel once there and once here for one removal. Forgetting the layer
+      // first makes that event none of our business, so this method does the
+      // whole thing and emits exactly once. It also leaves the method correct
+      // against a manager that does not emit at all.
+      for (const layerId of mine) layerIds.delete(layerId);
+      state.added.delete(id);
+      if (state.addError?.id === id) state.addError = undefined;
+      let removed = false;
+      for (const layerId of mine) {
+        try {
+          manager.remove?.(layerId);
+          removed = true;
+        } catch {
+          // Already gone from the manager (removed in the panel while this
+          // ran): the bookkeeping above is still right.
+        }
+      }
+      emit();
+      return removed;
+    },
+
+    /**
+     * Add the scene, or take it off again if it is already on the map. The
+     * one primitive behind every "click to add" in the panel and on the map:
+     * a card, a footprint, the add-all run.
+     * @param {string} id
+     */
+    async toggle(id) {
+      if (state.added.has(id)) {
+        api.remove(id);
+        return;
+      }
+      if (state.adding.has(id)) return; // mid-add: let it land rather than racing it
+      await api.add(id);
+    },
+
+    /**
+     * Move the map to one scene. The model has no map: it resolves the
+     * scene's boxes (`sceneBboxes`) and hands them to `options.fit`.
+     * @param {string} id
+     * @returns {boolean} False when there is no such scene, it declares no
+     *   extent, or no `fit` was given -- i.e. when nothing moved.
+     */
+    focus(id) {
+      const scene = state.scenes.find((s) => s.id === id);
+      const boxes = sceneBboxes(scene);
+      if (!boxes.length || typeof options.fit !== 'function') return false;
+      options.fit(boxes, scene);
+      return true;
+    },
+
+    /**
+     * Of several scene ids -- the footprints under a click, in whatever order
+     * the map reported them -- the one highest in the list of results: "the
+     * top result at this point". Scenes overlap heavily (a month of
+     * Sentinel-2 puts a dozen on one tile), so a click has to choose, and the
+     * order on screen is the only ranking the person can see.
+     * @param {Iterable<string>} ids
+     * @returns {string|null}
+     */
+    topOf(ids) {
+      const wanted = new Set(ids ?? []);
+      if (!wanted.size) return null;
+      for (const scene of state.scenes) if (wanted.has(scene.id)) return scene.id;
+      return null;
+    },
+
+    /**
+     * Add the top of the list -- at most `addAllMax` scenes -- one after
+     * another, skipping what is already on the map. One at a time, not all at
+     * once: each `cog` layer opens its own file and reads tiles, and twenty
+     * in parallel is a browser that stops answering.
+     *
+     * Never rejects. A scene that fails is reported the way one added on its
+     * own is (`state.addError`) and the run goes on to the next.
+     * @returns {Promise<{ added: number, requested: number, skipped: number, cancelled: boolean }>}
+     */
+    async addAll() {
+      if (state.addingAll) return { added: 0, requested: 0, skipped: 0, cancelled: false };
+      const top = state.scenes.slice(0, addAllMax);
+      const ids = top.filter((s) => !state.added.has(s.id)).map((s) => s.id);
+      const run = { total: ids.length, done: 0 };
+      if (!ids.length) return { added: 0, requested: 0, skipped: top.length, cancelled: false };
+      state.addingAll = run;
+      emit();
+      let added = 0;
+      for (const id of ids) {
+        // `cancelAddAll()` replaces the run; a destroyed model stops too.
+        if (destroyed || state.addingAll !== run) break;
+        await api.add(id);
+        if (state.added.has(id)) added += 1;
+        if (state.addingAll === run) {
+          run.done += 1;
+          emit();
+        }
+      }
+      const cancelled = state.addingAll !== run;
+      if (!destroyed && !cancelled) {
+        state.addingAll = null;
+        emit();
+      }
+      return { added, requested: ids.length, skipped: top.length - ids.length, cancelled };
+    },
+
+    /** Stop an `addAll()` after the scene it is on. What is already on the map stays. */
+    cancelAddAll() {
+      if (!state.addingAll) return;
+      state.addingAll = null;
       emit();
     },
 

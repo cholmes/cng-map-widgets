@@ -52,13 +52,19 @@
     No search server: scenes are found by reading the collection's published STAC-GeoParquet index from
     object storage. Search the view, then add a scene.
   </p>
+  <p>
+    Click a card or its footprint on the map to add that scene, click again to take it off, and
+    double-click to zoom to it. <em>Add all</em> walks the top of the list. Each scene is read in the
+    browser, straight from its COG; where a Portolan tiles service holds a collection's own files
+    (<code>?tiles=off</code> to see the difference), those are drawn as server-rendered tiles instead.
+  </p>
   <label for="collection">Collection</label>
   <select id="collection"></select>
   <div id="status" role="status">Loading…</div>
 </div>
 
 <script type="module">
-import { imageryProfile, ImagerySearch } from '@cngeo/stac';
+import { imageryProfile, ImagerySearch, layersFromCollection, preferServerTiles } from '@cngeo/stac';
 import { LayerManager, LayerControl, ImagerySearchControl } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
@@ -147,10 +153,47 @@ try {
   const control = new ImagerySearchControl({ search, manager, time: preset.time });
   map.addControl(control, 'top-left');
 
+  // --- What the tiles service already renders --------------------------------
+  //
+  // A collection-level COG (NAIP publishes a national overview) is drawn as
+  // server-rendered tiles when tiles.portolan-sdi.org holds it, instead of
+  // being read in this browser. A scene found by the search is NOT: the
+  // service's index keys collection-level COGs, item mirrors and zarr, and no
+  // per-item asset href is in it, so scene-level viewing stays on the
+  // client-side COG path. `?tiles=` points at another service; `?tiles=off`
+  // turns the lookup off entirely.
+  // Both steps are guarded, and separately. `layersFromCollection` is
+  // SYNCHRONOUS: a collection whose assets it refuses (LAYER_INVALID) throws
+  // before `preferServerTiles` is called at all, so a `.catch()` on the
+  // promise would never see it and one malformed asset would take the whole
+  // page down with it. This shortcut is a nicety; searching the collection is
+  // the demo. Neither failure may cost the search.
+  const tilesArg = params.get('tiles');
+  const tilesService = tilesArg === 'off' ? null : (tilesArg || 'https://tiles.portolan-sdi.org');
+  let collectionLayers = [];
+  let layersError = null;
+  try {
+    collectionLayers = layersFromCollection(collection, { baseUrl: preset.url });
+  } catch (error) {
+    layersError = error;
+  }
+  const served = await preferServerTiles(collectionLayers, { tilesService })
+    .catch((error) => ({ layers: [], moved: [], kept: [], error }));
+  if (layersError && !served.error) served.error = layersError;
+  for (const layer of served.layers.filter((l) => l.kind === 'raster-tiles')) {
+    // Under everything the search adds: it is the backdrop, not the subject.
+    await manager.add(layer, { index: 0 }).catch(() => {});
+  }
+
   // Resolve the dataset and read what the index really holds, before the first search.
   await search.warm();
   await control.ready;
-  setStatus(`ready: ${profile.id}`);
+  const servedNote = served.moved.length
+    ? ` — ${served.moved.length} layer${served.moved.length === 1 ? '' : 's'} served by ${new URL(tilesService).host}`
+    : tilesService
+      ? ` — ${new URL(tilesService).host} holds none of this collection's files; scenes are read in the browser`
+      : '';
+  setStatus(`ready: ${profile.id}${servedNote}`);
 
   // --- Hooks for verify.mjs ---------------------------------------------------
   const settle = () => new Promise((resolve) => {
@@ -192,6 +235,8 @@ try {
   window.DEMO = {
     map, manager, search, profile, control, settle, grab, grabWithCoords, viewBox, footprints,
     styleUrl: STYLE_URL,
+    /** What the tiles service took over, and what it did not hold. */
+    tiles: { service: tilesService, moved: served.moved, kept: served.kept, error: served.error?.message ?? null },
     /** The control's CURRENT model: it makes a new one if it is removed and added again. */
     get model() { return control.model; },
   };

@@ -459,6 +459,32 @@ gives the proj4 string, or `null`. A CRS outside those families still goes to
 epsg.io; to avoid that, define it yourself before adding the layer —
 `deck.proj4.defs('EPSG:2154', '…')`, or `deck.registerProjection(2154, wktOrProjjson)`.
 
+**A COG with more than 8 bits a sample is given a display range.**
+deck.gl-raster infers how to draw a file from its own TIFF tags, and a uint16
+band becomes an `r16unorm` texture — the shader reads DN / 65535. A 2016
+DigitalGlobe panchromatic scene in OpenAerialMap holds digital numbers around
+450–1200, under 2% of that: black, on a layer that reports `ready` and whose
+tiles all load. So the `cog` renderer finds a range, in this order, and
+appends a `linearRescale` stage after everything deck.gl inferred (the nodata
+test and the colour expansion still run first):
+
+1. `spec.source.rescale`, `[min, max]` in the file's own digital numbers —
+   what `@cngeo/stac`'s `layerSpecFor` puts there when the publisher declares
+   `raster:bands[].statistics`. Nothing is read to learn it.
+2. Otherwise the image's own pixels: the 2nd–98th percentile of **one tile of
+   its smallest overview** (`stretchFromArray`), which for a 19,584-px scene
+   is a single 306-px tile. Per-scene, measured, and said on the layer
+   (`entry.note`, shown under its row in the panel): *"Shown at 508–1010
+   (2nd–98th percentile of 93,636 pixels of its smallest overview)"*.
+
+An 8-bit file is left exactly as deck.gl drew it — nothing read, nothing
+stretched, nothing said — and so is one with no overviews, one whose sample
+is wider than 16 bits, or one whose overview is all nodata: each says so on
+the layer instead of being guessed at. The stretch rides on a private hook of
+deck.gl-raster 0.10 (`_renderTileCallback`); a version that renames it draws
+the file as it would have anyway, and `cogSupportsStretch(deck)` is the probe
+that notices.
+
 **Decoding survives a strict CSP.** Tiles are decompressed in web workers,
 which the prebuilt bundle starts from a Blob URL. A page whose
 Content-Security-Policy does not allow `blob:` in `worker-src` cannot start
@@ -484,6 +510,15 @@ A keyboard move rebuilds the panel's rows, so focus is put back on the row it
 was on. That request is dropped the moment it is honoured, or the moment the
 person clicks or focuses something else — a click into another control's text
 box keeps the caret it was given.
+
+**Every row that knows where it is also carries a "zoom to"**
+(`.cng-layer-zoom-btn`, named `Zoom to <layer>`), from the layer's declared
+`bbox` through `fitAreaBounds` — the menu's zoom is behind a right-click and
+most people never find it, and for a stack of imagery scenes "show me that
+one" is the commonest thing to want. A layer with no extent (a `geojson`
+fetched by URL, a timeline) gets no button rather than a dead one. The
+buttons are put back after every rebuild of the rows, which the panel does
+whenever anything changes.
 
 `addProviders` are what the Add button offers.
 `urlAddProvider({ layersFromCollection })` accepts a `collection.json`,
@@ -516,7 +551,7 @@ rule (`.cng-timeline.is-dark`), so it also beats the one-class host rule
 above. To re-colour a timeline that asks for a theme, say so as precisely:
 `.cng-timeline.is-dark { --cng-bg: … }`.
 
-### `new ImagerySearchControl({ search, manager, area?, time?, limit?, collapsed? })`
+### `new ImagerySearchControl({ search, manager, area?, time?, limit?, addAllMax?, collapsed?, fitPadding?, fitMaxZoom? })`
 
 Find imagery scenes and add them to the map. A panel with where to search,
 a date range, the property filters the collection offers, an order and
@@ -562,6 +597,28 @@ that one. The host owns it: call `search.close()` when you are done with it.
   panel's status line, named. Removing a still-loading layer from the layer
   panel is not a failure, and leaves the card addable again rather than
   "Added" over an empty map.
+- **Every "add" and "zoom to" is one of two model primitives**, so the card,
+  the map and "Add all" cannot drift apart:
+  - **The add icon shows the state and is a toggle.** A plus for "not on the
+    map", a tick (`aria-pressed="true"`) for "on it"; clicking a scene that
+    is already added takes it off. Only *adding* is `aria-disabled` — still
+    focusable, so clicking it does not throw focus to `<body>`.
+  - **One click anywhere on a card** adds or removes it; **a double click
+    zooms to it**; a **magnifier icon** on the card does the same from the
+    keyboard. The single click waits `CLICK_DELAY_MS` (250) to see whether a
+    second one follows, and the second (`event.detail > 1`) is left to the
+    `dblclick` handler, so the two never both fire. A double click on one of
+    the two ICONS is two presses of that icon and never a zoom — pressing a
+    toggle twice leaves it where it started, and the map stays put.
+  - **A click on a footprint** does what that scene's card would do, for
+    whichever scene is highest in the list of results at that point
+    (`model.topOf`). Hovering highlights the same one, so what is highlighted
+    is always what a click would act on.
+  - **Add all** runs down the top of the list, one scene at a time, up to
+    `addAllMax` (default 10 — each `cog` layer opens a file of its own and
+    keeps reading tiles, and "all" of a 200-scene answer is not a thing to
+    hand a browser). The button becomes its own Stop while it runs, and
+    stopping keeps what already landed.
 - **Footprints** are one GeoJSON source and two style layers
   (`cng-layer-imagery-footprints--fill` / `--line`), kept just above the
   layer stack and below the labels — so they stay visible over an image you
@@ -593,11 +650,15 @@ and the panel itself is checked in a real browser by
 Everything from a remote document reaches the panel as text; a thumbnail is
 shown only from an `http(s)` URL, lazily.
 
-**Without the panel.** `createImagerySearchModel({ search, manager })` is the
-same state with no DOM — `setArea`, `setTime`, `setFilter`, `setSort`, `run`,
-`cancel`, `hover`, `add`, `on('change')`, `destroy` — for a host with its own
-UI. `footprintsGeoJson(scenes, hoveredId)` and `areaFromBounds([w, s, e, n])`
-are exported too.
+**Without the panel.** `createImagerySearchModel({ search, manager, fit?, addAllMax? })`
+is the same state with no DOM — `setArea`, `setTime`, `setFilter`, `setSort`,
+`run`, `cancel`, `hover`, `add`, `remove`, `toggle`, `focus`, `topOf`,
+`addAll`, `cancelAddAll`, `on('change')`, `destroy` — for a host with its own
+UI. The model holds no map: `focus(sceneId)` resolves the scene's boxes and
+hands them to the `fit` you pass in (the panel passes `fitAreaBounds`), and
+reports `false` when there was nothing to move to.
+`footprintsGeoJson(scenes, hoveredId)`, `sceneBboxes(scene)` and
+`areaFromBounds([w, s, e, n])` are exported too.
 
 **Drawing something of your own just above the stack.** Add your style
 layers before `manager.anchor()` (the layer the stack sits below), then

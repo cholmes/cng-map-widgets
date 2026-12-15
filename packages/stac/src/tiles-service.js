@@ -36,6 +36,8 @@
 // rebuilt from a different asset. Drawing it would put another publisher's
 // pixels on the map under this collection's attribution.
 
+import { LAYER_SPEC, validateLayerSpec } from '@cngeo/spec';
+
 const trimSlash = (url) => String(url ?? '').replace(/\/+$/, '');
 
 /** The kinds of raster record the service publishes. Anything else is left alone, not guessed at. */
@@ -191,6 +193,40 @@ export function rasterPreset(record, preferred = null) {
 }
 
 /**
+ * Resolve ONE server-rendered tileset of a single COG the service holds: the
+ * record, the preset and the TileJSON fields, with `portolan:source` checked
+ * against the href it was resolved under, exactly as `resolveMosaicTileset`
+ * does for a mosaic.
+ *
+ * The href here is the COG'S OWN URL -- a collection-level asset, typically
+ * one with `roles: ['overview']`: a single file depicting the whole
+ * collection. That is the one kind of COG the service's index keys. **A
+ * per-ITEM asset href is not keyed** (checked against the live index on
+ * 2026-12-15: nine scene hrefs across Sentinel-2, NAIP and OpenAerialMap, all
+ * absent), so a scene is still drawn from its own bytes by the client and
+ * this function answers null for one.
+ *
+ * @param {string} baseUrl
+ * @param {string} href The COG's published URL.
+ * @param {{ assetKey?: string|null, preset?: string|null, fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ record: object, preset: string, fields: object, tilejson: string }|null>}
+ */
+export async function resolveCogTileset(baseUrl, href, options = {}) {
+  const records = await resolveRasterRecords(baseUrl, href, options);
+  const wanted = options.assetKey ?? null;
+  const record = records.find((r) => r.kind === 'cog' && (!wanted || !r.assetKey || r.assetKey === wanted));
+  if (!record) return null;
+  const preset = rasterPreset(record, options.preset);
+  const tilejson = rasterTilejsonUrl(baseUrl, record.id, preset);
+  const fields = await loadRasterTilejson(tilejson, options);
+  if (!fields) return null;
+  // The same strict check as a mosaic's, and for the same reason: a stale
+  // shard can name a tileset rebuilt from another publisher's file.
+  if (fields.source !== undefined && fields.source !== href) return null;
+  return { record, preset, fields, tilejson };
+}
+
+/**
  * Resolve ONE server-rendered mosaic for a collection's item mirror: the
  * record, the preset, and the TileJSON fields, with `portolan:source` checked
  * against the href it was resolved under.
@@ -222,4 +258,82 @@ export async function resolveMosaicTileset(baseUrl, itemsUrl, options = {}) {
   // this tileset renders, and the safe reading of that is "no mosaic".
   if (fields.source !== undefined && fields.source !== itemsUrl) return null;
   return { record, preset, fields, tilejson };
+}
+
+/**
+ * The `source` of a `raster-tiles` LayerSpec, from a raster TileJSON's
+ * fields: the one place that mapping is written down, so a mosaic tier
+ * (`seamlessTiers`) and a swapped-over collection COG (`preferServerTiles`)
+ * cannot describe the same document differently.
+ *
+ * The tile templates themselves go in, not the TileJSON's URL: a LayerSpec is
+ * self-contained, and handing MapLibre the document URL would cost a second
+ * fetch of it per layer.
+ * @param {{ tiles: string[], tileSize: number, minzoom?: number, maxzoom?: number, bounds?: number[], attribution?: string }} fields
+ */
+export function rasterTilesSource(fields) {
+  return {
+    tiles: fields.tiles,
+    tileSize: fields.tileSize,
+    ...(fields.minzoom === undefined ? {} : { minzoom: fields.minzoom }),
+    ...(fields.maxzoom === undefined ? {} : { maxzoom: fields.maxzoom }),
+    ...(fields.bounds ? { bounds: fields.bounds } : {}),
+    // An empty string is what the service sends for "no credit of its own",
+    // and MapLibre would render it as an empty attribution entry.
+    ...(fields.attribution ? { attribution: fields.attribution } : {}),
+  };
+}
+
+/**
+ * Draw what the tiles service already renders, instead of reading it in the
+ * browser: every `cog` layer whose file the service holds becomes a
+ * `raster-tiles` layer of the same id, title, extent and credit.
+ *
+ * Takes the layers `layersFromCollection` produced, so the decision of WHAT a
+ * collection shows stays in one place and this only changes HOW one of them
+ * is drawn. Everything else -- vector tiles, the scenes table, anything the
+ * service does not hold -- is passed through untouched, which is the point:
+ * **this never takes a layer away**. A service that is down, or that holds
+ * nothing, leaves the list exactly as it came in.
+ *
+ * What the live service holds, measured 2026-12-15 against the three
+ * collections `examples/imagery-search` searches: one file, NAIP's
+ * `overview_national` national overview COG. Sentinel-2 C1 L2A and
+ * OpenAerialMap have nothing in the index at all -- not their item mirrors,
+ * not their collection documents, and not one of the nine per-scene hrefs
+ * sampled from them.
+ *
+ * @param {import('@cngeo/spec').LayerSpec[]} layers
+ * @param {{ tilesService?: string|null, preset?: string|null, fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ layers: import('@cngeo/spec').LayerSpec[], moved: { id: string, url: string, tilesetId: string, preset: string, tilejson: string }[], kept: { id: string, url: string }[] }>}
+ */
+export async function preferServerTiles(layers, options = {}) {
+  const list = Array.isArray(layers) ? layers : [];
+  const baseUrl = options.tilesService;
+  const moved = [];
+  const kept = [];
+  if (!baseUrl) return { layers: list, moved, kept: list.filter((l) => l?.kind === 'cog').map((l) => ({ id: l.id, url: l.source?.url })) };
+  const out = [];
+  for (const layer of list) {
+    if (layer?.kind !== 'cog' || typeof layer.source?.url !== 'string') {
+      out.push(layer);
+      continue;
+    }
+    const resolved = await resolveCogTileset(baseUrl, layer.source.url, options);
+    if (!resolved) {
+      kept.push({ id: layer.id, url: layer.source.url });
+      out.push(layer);
+      continue;
+    }
+    moved.push({ id: layer.id, url: layer.source.url, tilesetId: resolved.record.id, preset: resolved.preset, tilejson: resolved.tilejson });
+    out.push(
+      validateLayerSpec({
+        ...layer,
+        spec: LAYER_SPEC,
+        kind: 'raster-tiles',
+        source: rasterTilesSource(resolved.fields),
+      }),
+    );
+  }
+  return { layers: out, moved, kept };
 }

@@ -1010,9 +1010,11 @@ In a browser (`examples/imagery-search/verify.mjs`, per collection):
 
 ```js
 import { LayerManager, ImagerySearchControl } from '@cngeo/maplibre';
-map.addControl(new ImagerySearchControl({ search, manager }), 'top-left');
+map.addControl(new ImagerySearchControl({ search, manager, addAllMax: 10 }), 'top-left');
 // area (the map view, or one you hand it: `area: () => Area`), dates, the profile's filters, cards with
 // thumbnails, footprints on the map, and "Add to map" -> manager.add(layerSpecFor(scene))
+// One click on a card (or on its footprint) adds or removes it; a double click, or the card's
+// magnifier, zooms to it; "Add all" walks the top of the list, up to `addAllMax`, and can be stopped.
 ```
 
 Hard rules:
@@ -1075,6 +1077,34 @@ Hard rules:
 - A non-finite or non-positive `limit` (`0`, a negative number, `NaN`) is
   not refused: it falls back to the default (200).
 - `truncated: true` means `limit` cut the list, not that the search failed.
+- **Every way of adding or zooming goes through two model primitives**,
+  `model.toggle(id)` and `model.focus(id)` — the card, the card's icons, a
+  click on a footprint (`model.topOf(ids)` picks the one highest in the
+  result list, the same one hovering highlights) and `model.addAll()`. Add
+  a way of your own by calling those, not by calling `manager.add` again:
+  the add icon's state, the `is-added` card and the Stop button all read one
+  piece of state. The single/double click pair is settled by a 250 ms timer
+  (`CLICK_DELAY_MS`), and a click with `event.detail > 1` is left to
+  `dblclick`.
+- **`addAll` is capped** (`addAllMax`, default 10) and sequential. Each
+  scene is a `cog` layer holding its own open file and reading its own
+  tiles; "add all" of a 200-scene answer is not a thing to hand a browser.
+  The button says which it is doing — `Add all 6` against `Add top 10` —
+  and becomes `Stop (3/10)` while it runs.
+- **A 16-bit scene is stretched, and says so.** `layerSpecFor` copies a
+  declared `raster:bands[].statistics` onto the layer as `source.rescale`;
+  with nothing declared, the `cog` renderer measures the 2nd–98th percentile
+  of one tile of the file's smallest overview and notes the range on the
+  layer. Without this, OpenAerialMap's 2016 DigitalGlobe scenes (uint16, DN
+  450–1200, no statistics anywhere) draw as black rectangles that report
+  `ready`. 8-bit files are untouched. See pitfall 14.
+- **Ask a tiles service before reading a COG in the browser.**
+  `preferServerTiles(layers, { tilesService })` turns each collection-level
+  `cog` the service holds into a `raster-tiles` layer and leaves the rest
+  alone, reporting `{ moved, kept }`. It is for collection-level assets
+  only: a Portolan tiles service keys collection assets, item mirrors and
+  zarr, **not** the per-item hrefs a scene search returns, so scenes stay on
+  the client-side COG path no matter what the service holds.
 
 ## Recipe 8 — catalog search over a `collections.parquet`
 
@@ -1698,6 +1728,27 @@ or collection is being added or is added, so it keeps focus.** Playwright's
 the refusal must dispatch the click (`el.click()`). The first panel of a
 kind on a map keeps the documented source/layer ids; a second one derives
 its own with a numeric suffix.
+
+**W9. A COG that reports `ready` with every tile loaded can still be
+black.** deck.gl-raster draws a file by what its TIFF tags say, and a uint16
+band becomes an `r16unorm` texture — the shader reads DN / 65535, so a scene
+whose digital numbers top out near 1,200 is at 2% brightness. Nothing fails:
+no error, no missing tile. The `cog` renderer therefore gives any file wider
+than 8 bits a display range — `spec.source.rescale` when the publisher
+declares one, otherwise the 2nd–98th percentile of one tile of the file's
+smallest overview — and writes what it used onto the layer (`entry.note`).
+When you add a `cog` layer of your own from a 16-bit file, put the range in
+`source.rescale` if you know it; and if an image looks black, read the note
+before suspecting the data.
+
+**W10. A tiles service's answer for one file says nothing about the next.**
+`preferServerTiles` asks per href, because a Portolan tiles service keys
+collection-level assets, collection item mirrors and zarr only. The scene
+hrefs an imagery search returns are not in its index — checked against
+tiles.portolan-sdi.org on 2026-12-15: NAIP's national overview is served,
+and none of nine sampled scene COGs across NAIP, Sentinel-2 and
+OpenAerialMap are. Never make "the service has this collection" mean "the
+service has this file": `moved` and `kept` are the per-file answer.
 
 ---
 

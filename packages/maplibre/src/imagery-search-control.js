@@ -19,6 +19,34 @@
 import { createImagerySearchModel, footprintsGeoJson, areaFromBounds, statusOf, defaultTimeWindow } from './imagery-search-model.js';
 import { attributionHtml } from './layer-attribution.js';
 import { TOKENS_LIGHT, TOKENS_DARK } from './layer-control-theme.js';
+import { fitAreaBounds } from './fit-bounds.js';
+
+/**
+ * How long a single click waits to see whether it is the first of a double
+ * one. Below about 200 ms a real double click gets through as two singles
+ * (which here would add a scene and take it straight off again); much above
+ * it and a plain click feels broken. Browsers' own dblclick thresholds sit
+ * around 500 ms, but they report `detail: 2` on the second click, which is
+ * what actually cancels the pending single -- this is only the backstop.
+ */
+export const CLICK_DELAY_MS = 250;
+
+/**
+ * The card icons. Static author-written markup, the one place in this file
+ * that reaches the DOM as markup rather than as `textContent`: nothing from a
+ * remote document is interpolated into them, and the accessible name is set
+ * separately with `aria-label`.
+ */
+const ICONS = Object.freeze({
+  // A plus: not on the map yet.
+  add: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg>',
+  // A tick: on the map. Click again to take it off.
+  added: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>',
+  // A half-drawn ring: being added.
+  adding: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M8 2a6 6 0 1 1-4.24 1.76"/></svg>',
+  // A magnifier over a frame: move the map to this scene's footprint.
+  zoom: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4"/><path d="M10 10l4 4"/></svg>',
+});
 
 // The ids the FIRST panel on a map uses. A second one derives its own from
 // them (see the constructor): one source and one set of layers cannot be
@@ -78,14 +106,31 @@ const CSS = `
 .cng-is-status summary { cursor: pointer; }
 .cng-is-status ol { margin: 4px 0 0; padding-left: 18px; }
 .cng-is-results { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; }
-.cng-is-card { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--cng-border); }
+/* The whole card is a click target (single click adds or removes, double
+   click zooms), so it says so with the pointer. The two icons are real
+   buttons inside it: they are the keyboard path and the only labelled one. */
+.cng-is-card { display: grid; grid-template-columns: 64px 1fr auto; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--cng-border); cursor: pointer; }
 .cng-is-card.is-hovered { background: var(--cng-selected-bg); }
+.cng-is-card.is-added { box-shadow: inset 3px 0 0 var(--cng-focus); }
+.cng-is-card-actions { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+.cng-is-icon {
+  font: inherit; display: grid; place-items: center; width: 26px; height: 26px; padding: 0; cursor: pointer;
+  border: 1px solid var(--cng-border); border-radius: 3px; background: var(--cng-bg); color: var(--cng-ink);
+}
+.cng-is-icon:hover { border-color: var(--cng-focus); color: var(--cng-focus); }
+/* Added is a STATE, not a disabled button: it stays focusable and clicking it
+   again takes the layer off the map. */
+.cng-is-icon[aria-pressed="true"] { background: var(--cng-focus); border-color: var(--cng-focus); color: var(--cng-on-focus); }
+.cng-is-icon[aria-pressed="true"]:hover { color: var(--cng-on-focus); filter: brightness(0.92); }
+.cng-is-icon[data-state="adding"] { color: var(--cng-meta); cursor: default; }
+.cng-is-icon svg { width: 15px; height: 15px; display: block; }
 .cng-is-thumb { width: 64px; height: 64px; border-radius: 3px; background: var(--cng-badge-bg); object-fit: cover; display: block; }
 .cng-is-card-main { min-width: 0; display: grid; gap: 2px; align-content: start; }
 .cng-is-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cng-is-meta { color: var(--cng-meta); font-size: 12px; overflow-wrap: anywhere; }
 .cng-is-card .cng-is-btn { justify-self: start; margin-top: 2px; padding: 2px 8px; }
 .cng-is-card-error { color: var(--cng-error); font-size: 12px; }
+.cng-is-hint { padding: 0 10px 6px; color: var(--cng-meta); font-size: 11px; }
 .cng-is-credit { padding: 6px 10px; border-top: 1px solid var(--cng-border); color: var(--cng-meta); font-size: 11px; }
 .cng-is-credit a { color: inherit; }
 `;
@@ -126,8 +171,12 @@ export class ImagerySearchControl {
    *   time. With it, the panel offers "Selected area" beside "This view".
    * @param {{ start?: string, end?: string }} [options.time]  Initial dates, `YYYY-MM-DD`.
    * @param {number} [options.limit]   Most scenes to show. Default 200.
+   * @param {number} [options.addAllMax]  Most scenes "Add all" puts on the map at once. Default 10.
    * @param {boolean} [options.collapsed]  Start closed. Default false.
    * @param {string} [options.footprintColor]  Default `#e8590c`.
+   * @param {number} [options.fitPadding]  Padding, in pixels, for "zoom to". Default 40.
+   * @param {number} [options.fitMaxZoom]  A ceiling for "zoom to", for a footprint small enough that
+   *   fitting it exactly would be absurd. Default none: the footprint is fitted.
    */
   constructor(options = {}) {
     if (!options.search || !options.manager) throw new TypeError('ImagerySearchControl needs a search and a LayerManager: new ImagerySearchControl({ search, manager })');
@@ -147,11 +196,25 @@ export class ImagerySearchControl {
     this._cleanup = [];
     this._rendered = { scenes: null, profile: null, status: null, plan: undefined };
     this._hoverFromMap = false;
+    /** A single click waiting to see whether a second one follows it. @type {{ id: string, timer: any }|null} */
+    this._pendingClick = null;
   }
 
   _newModel() {
     const o = this._options;
-    return createImagerySearchModel({ search: o.search, profile: o.profile, manager: o.manager, limit: o.limit });
+    return createImagerySearchModel({
+      search: o.search,
+      profile: o.profile,
+      manager: o.manager,
+      limit: o.limit,
+      addAllMax: o.addAllMax,
+      // "Zoom to", wherever it is asked for: a card's icon, a double click on
+      // a card, or a host driving the model itself. The model holds no map,
+      // so this is the one line that moves one.
+      fit: (bboxes) => {
+        if (this._map) fitAreaBounds(this._map, bboxes, { padding: o.fitPadding ?? 40, ...(o.fitMaxZoom === undefined ? {} : { maxZoom: o.fitMaxZoom }) });
+      },
+    });
   }
 
   getDefaultPosition() {
@@ -240,7 +303,17 @@ export class ImagerySearchControl {
     this._stop.type = 'button';
     this._stop.hidden = true;
     this._stop.addEventListener('click', () => this.model.cancel());
-    actions.append(this._go, this._stop);
+    // "Add all": the same `add` primitive the cards and the footprints use,
+    // run down the top of the list. While it runs it is its own Stop.
+    this._addAll = this._el('button', 'cng-is-btn');
+    this._addAll.type = 'button';
+    this._addAll.dataset.role = 'add-all';
+    this._addAll.hidden = true;
+    this._addAll.addEventListener('click', () => {
+      if (this.model.state.addingAll) this.model.cancelAddAll();
+      else this.model.addAll();
+    });
+    actions.append(this._go, this._stop, this._addAll);
     form.append(actions);
 
     // --- status, results, credit ------------------------------------------------
@@ -263,10 +336,13 @@ export class ImagerySearchControl {
     this._status.append(this._statusLine, this._progress, this._plan);
     this._results = this._el('ul', 'cng-is-results');
     this._results.setAttribute('aria-label', 'Scenes found');
+    // What the pointer can do on a card, said once rather than fifty times.
+    this._hint = this._el('div', 'cng-is-hint', 'Click a scene to add it or take it off; double-click to zoom to it.');
+    this._hint.hidden = true;
     this._credit = this._el('div', 'cng-is-credit');
 
     const body = this._el('div', 'cng-is-body');
-    body.append(form, this._status, this._results, this._credit);
+    body.append(form, this._status, this._hint, this._results, this._credit);
     root.append(header, body);
 
     // --- wiring -------------------------------------------------------------------
@@ -284,14 +360,69 @@ export class ImagerySearchControl {
     this._results.addEventListener('focusout', (event) => {
       if (leaves(event)) this.model.hover(null);
     });
+    // One click anywhere on a card adds the scene (or takes it off again);
+    // two zoom to it. They must not fight: the browser sends click, click,
+    // dblclick for a double click, so the FIRST click waits CLICK_DELAY_MS to
+    // see whether a second arrives, and the second (`detail > 1`) is left to
+    // the dblclick handler. A click on one of the two icons is unambiguous
+    // and acts at once.
+    this._results.addEventListener('click', (event) => {
+      const card = event.target?.closest?.('.cng-is-card');
+      const id = card?.dataset.sceneId;
+      if (!id) return;
+      const role = event.target?.closest?.('[data-role]')?.dataset.role;
+      if (role) {
+        this._cancelPendingClick();
+        if (role === 'zoom') this.model.focus(id);
+        // aria-disabled, not disabled (the button keeps focus), so the click
+        // still arrives while a scene is being added: ignore it.
+        else if (event.target.closest('[data-role]')?.getAttribute('aria-disabled') !== 'true') this.model.toggle(id);
+        return;
+      }
+      if (event.detail > 1) return;
+      this._cancelPendingClick();
+      const timer = this._doc.defaultView.setTimeout(() => {
+        this._pendingClick = null;
+        this.model.toggle(id);
+      }, CLICK_DELAY_MS);
+      this._pendingClick = { id, timer };
+    });
+    this._results.addEventListener('dblclick', (event) => {
+      const id = event.target?.closest?.('.cng-is-card')?.dataset.sceneId;
+      if (!id) return;
+      // The icons are exempt here as they are above: an impatient double
+      // click on Add is two adds (the second of which the model refuses), not
+      // a request to move the map. Only the CARD means "zoom to this".
+      if (event.target?.closest?.('[data-role]')) return;
+      this._cancelPendingClick();
+      this.model.focus(id);
+    });
+    this._cleanup.push(() => this._cancelPendingClick());
     this._cleanup.push(this.model.on('change', () => this._render()));
     this._onMove = (event) => {
-      const id = event.features?.[0]?.properties?.id ?? null;
+      // The SAME scene a click here would act on (`topOf`, the highest in the
+      // list of results), not merely the top-drawn footprint: what is
+      // highlighted has to be what would be added.
+      const ids = (event.features ?? []).map((f) => f?.properties?.id).filter((id) => typeof id === 'string' && id);
+      const id = this.model.topOf(ids);
       this._hoverFromMap = true;
       this.model.hover(id);
       this._hoverFromMap = false;
+      map.getCanvas().style.cursor = id ? 'pointer' : '';
     };
-    this._onLeave = () => this.model.hover(null);
+    this._onLeave = () => {
+      this.model.hover(null);
+      map.getCanvas().style.cursor = '';
+    };
+    // Clicking a footprint does what clicking its card does -- the same
+    // `toggle` primitive -- for whichever scene is highest in the list of
+    // results at that point. Several footprints overlap under one click; the
+    // model picks (`topOf`).
+    this._onClick = (event) => {
+      const ids = (event.features ?? []).map((f) => f?.properties?.id).filter((id) => typeof id === 'string' && id);
+      const id = this.model.topOf(ids);
+      if (id) this.model.toggle(id);
+    };
     this._onStyle = () => this._syncFootprints();
     // The panel is as tall as the MAP allows, not the window: a map in a
     // small box would otherwise have a panel hanging out of it.
@@ -301,6 +432,7 @@ export class ImagerySearchControl {
     };
     map.on('mousemove', this._ids.fill, this._onMove);
     map.on('mouseleave', this._ids.fill, this._onLeave);
+    map.on('click', this._ids.fill, this._onClick);
     // After `map.setStyle()` the source and layers are gone. `style.load` is
     // when they can go back; `idle` catches the case where they could not be
     // added at that moment. (`styledata` alone is not enough: every one of
@@ -312,9 +444,19 @@ export class ImagerySearchControl {
     this._cleanup.push(() => {
       map.off('mousemove', this._ids.fill, this._onMove);
       map.off('mouseleave', this._ids.fill, this._onLeave);
+      map.off('click', this._ids.fill, this._onClick);
       map.off('style.load', this._onStyle);
       map.off('idle', this._onStyle);
       map.off('resize', this._fit);
+      // The hover handler puts the pointer cursor on the canvas; `mouseleave`
+      // takes it off again, and a control removed while a footprint is under
+      // the pointer never gets one. Leaving the map stuck on `pointer` with
+      // nothing to click is the panel's mess to clear up.
+      try {
+        map.getCanvas().style.cursor = '';
+      } catch {
+        // The map is going away too (a test, an unmounting page): nothing to reset.
+      }
     });
     this._render();
     // Resolve the dataset and settle the profile while the person is still
@@ -378,6 +520,27 @@ export class ImagerySearchControl {
    * use"). Never thrown at: a stale/failed warm is the model's problem, not this caller's. */
   _warm() {
     this.model.warm({ time: this._timeFromFields() }).catch(() => {});
+  }
+
+  /** Drop a single click that was waiting to see whether a second one followed. */
+  _cancelPendingClick() {
+    if (!this._pendingClick) return;
+    this._doc?.defaultView?.clearTimeout(this._pendingClick.timer);
+    this._pendingClick = null;
+  }
+
+  /**
+   * Add the top of the list to the map, one scene after another. The same
+   * thing the "Add all" button does, for a host driving the control.
+   * @returns {Promise<{ added: number, requested: number, skipped: number, cancelled: boolean }>}
+   */
+  addAll() {
+    return this.model.addAll();
+  }
+
+  /** Move the map to one found scene. Returns false when there was nothing to move to. */
+  zoomTo(sceneId) {
+    return this.model.focus(sceneId);
   }
 
   // --- building blocks --------------------------------------------------------------
@@ -568,6 +731,43 @@ export class ImagerySearchControl {
     this._rendered.status = said;
     this._go.textContent = state.status === 'error' ? 'Try again' : 'Search';
     this._stop.hidden = state.status !== 'searching';
+    this._renderAddAll(state);
+    this._hint.hidden = state.scenes.length === 0;
+  }
+
+  /**
+   * The "Add all" button: how many it would add, or a way to stop the run it
+   * is making. Hidden when there is nothing found to add.
+   *
+   * The count is what it would really do -- the top `addAllMax` of the list,
+   * less the ones already on the map -- so the button never promises more
+   * than the model will deliver. When the list is longer than that, the label
+   * says "top N", because that is what it is.
+   */
+  _renderAddAll(state) {
+    const button = this._addAll;
+    if (!button) return;
+    const run = state.addingAll;
+    if (run) {
+      button.hidden = false;
+      button.textContent = `Stop (${run.done}/${run.total})`;
+      button.setAttribute('aria-label', `Stop adding scenes to the map; ${run.done} of ${run.total} done`);
+      return;
+    }
+    const max = this.model.addAllMax;
+    const top = state.scenes.slice(0, max);
+    const todo = top.filter((s) => !state.added.has(s.id)).length;
+    button.hidden = state.scenes.length === 0;
+    if (!todo) {
+      button.textContent = 'All added';
+      button.setAttribute('aria-disabled', 'true');
+      button.setAttribute('aria-label', `Every one of the top ${top.length} scenes is on the map`);
+      return;
+    }
+    button.removeAttribute('aria-disabled');
+    const label = state.scenes.length > max ? `Add top ${todo}` : `Add all ${todo}`;
+    button.textContent = label;
+    button.setAttribute('aria-label', `${label} scenes to the map`);
   }
 
   /** An add error for a scene that is not one of the cards on screen. */
@@ -599,22 +799,29 @@ export class ImagerySearchControl {
       if (value !== undefined && value !== null && value !== '') facts.push(`${filter.label}: ${formatValue(value)}`);
     }
     main.append(this._el('div', 'cng-is-meta', facts.filter(Boolean).join(' · ')));
-    const add = this._el('button', 'cng-is-btn');
+    main.append(this._el('div', 'cng-is-card-error'));
+
+    // Two icon buttons, not words: the add one INDICATES STATE (a plus, a
+    // tick) and is a toggle (`aria-pressed`), the other moves the map to the
+    // scene. They are also the keyboard path to both actions -- the card's
+    // own click handling (see `onAdd`) is for the pointer.
+    const actions = this._el('div', 'cng-is-card-actions');
+    const add = this._el('button', 'cng-is-icon');
     add.type = 'button';
     add.dataset.role = 'add';
     // Fifty buttons all called "Add to map" say nothing in a screen reader's
     // list of them; each is named after its scene. `_patchCards` keeps that
-    // name in step with the visible label.
+    // name in step with the state the icon shows.
     add.dataset.title = title;
-    add.addEventListener('click', () => {
-      // aria-disabled, not disabled (the button keeps focus), so the click
-      // still arrives: ignore it. The model refuses a second add too.
-      if (add.getAttribute('aria-disabled') === 'true') return;
-      this.model.add(scene.id);
-    });
-    main.append(add);
-    main.append(this._el('div', 'cng-is-card-error'));
-    card.append(thumb, main);
+    const zoom = this._el('button', 'cng-is-icon');
+    zoom.type = 'button';
+    zoom.dataset.role = 'zoom';
+    zoom.dataset.title = title;
+    zoom.innerHTML = ICONS.zoom; // static markup; see ICONS
+    zoom.setAttribute('aria-label', `Zoom to ${title}`);
+    zoom.title = 'Zoom to this scene';
+    actions.append(add, zoom);
+    card.append(thumb, main, actions);
     return card;
   }
 
@@ -667,13 +874,26 @@ export class ImagerySearchControl {
       const adding = state.adding.has(id);
       const title = button.dataset.title ?? id;
       // `adding` first: a layer the manager has only started loading is
-      // already in its list, and "Added" would be ahead of itself.
-      button.textContent = adding ? 'Adding…' : added ? 'Added' : 'Add to map';
-      // Named after its scene, in step with the label above.
+      // already in its list, and the tick would be ahead of itself.
+      const which = adding ? 'adding' : added ? 'added' : 'add';
+      // Only when it changes: `innerHTML` on every hover would rebuild fifty
+      // icons for nothing.
+      if (button.dataset.state !== which) {
+        button.dataset.state = which;
+        button.innerHTML = ICONS[which]; // static markup; see ICONS
+      }
+      card.classList.toggle('is-added', added);
+      // The icon carries the state; its NAME has to carry the same state, in
+      // words, for anyone who cannot see it.
       button.setAttribute('aria-label', adding ? `Adding ${title}…` : added ? `Added ${title}` : `Add ${title} to map`);
-      // Focusable throughout: `disabled` on the button under the person's
+      button.title = adding ? 'Adding…' : added ? 'On the map — click to remove' : 'Add to map';
+      // A toggle, and said so: the tick is "pressed", and pressing it again
+      // takes the layer off the map.
+      button.setAttribute('aria-pressed', String(added));
+      // `adding` is the one state that refuses a click, and it stays
+      // FOCUSABLE while it does: `disabled` on the button under the person's
       // hand throws focus to <body> the moment they click it.
-      if (added || adding) button.setAttribute('aria-disabled', 'true');
+      if (adding) button.setAttribute('aria-disabled', 'true');
       else button.removeAttribute('aria-disabled');
       const error = state.addError?.id === id ? state.addError.error : null;
       card.querySelector('.cng-is-card-error').textContent = error ? `Could not add: ${error.message ?? error}` : '';

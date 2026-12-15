@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createImagerySearchModel, footprintsGeoJson, areaFromBounds, whereFromFilters, statusOf, defaultTimeWindow } from '../src/imagery-search-model.js';
+import { createImagerySearchModel, footprintsGeoJson, areaFromBounds, whereFromFilters, statusOf, defaultTimeWindow, sceneBboxes } from '../src/imagery-search-model.js';
 
 /** A bound that also lets through a row with no value in that column. */
 const orUnknown = (predicate) => ({ op: 'or', args: [{ col: predicate.col, op: 'is_null' }, predicate] });
@@ -72,10 +72,18 @@ function stubManager() {
   const listeners = new Set();
   const manager = {
     added: [],
+    removed: [],
     async add(spec) {
       manager.added.push(spec);
       return { id: spec.id, status: 'ready' };
     },
+    /** Like the real one: removal is announced, which is how a model hears of it. */
+    remove(id) {
+      manager.removed.push(id);
+      manager.added = manager.added.filter((s) => s.id !== id);
+      manager.emit({ type: 'remove', id });
+    },
+    get: (id) => manager.added.find((s) => s.id === id) ?? null,
     on(type, fn) {
       if (type !== 'change') return () => {};
       listeners.add(fn);
@@ -523,4 +531,157 @@ test('areaFromBounds: a view across the antimeridian searches both sides', () =>
 
 test('areaFromBounds: latitudes are clamped to what data can have', () => {
   assert.deepEqual(areaFromBounds([0, -95, 10, 95]).bboxes, [[0, -90, 10, 90]]);
+});
+
+// --- the primitives every "add" and "zoom to" in the panel goes through -------
+//
+// One card's icons, a click on a footprint, "Add all" and a host driving the
+// model are all these four methods: `toggle`, `remove`, `focus`, `topOf`.
+// Nothing in the panel adds or zooms by another route, which is why these are
+// tested here and not in a browser.
+
+/** A model with three scenes found, the middle one across the antimeridian. */
+async function found(options = {}) {
+  const scenes = [scene('a'), scene('b', { bbox: [170, -10, -170, 10] }), scene('c', { bbox: null, geometry: { type: 'Polygon', coordinates: [[[4, 5], [6, 5], [6, 7], [4, 7], [4, 5]]] } })];
+  const search = stubSearch();
+  const manager = stubManager();
+  const fitted = [];
+  const model = createImagerySearchModel({ search, profile: PROFILE, manager, fit: (boxes, s) => fitted.push([s.id, boxes]), ...options });
+  const running = model.run();
+  search.calls[0].finish(scenes);
+  await running;
+  return { model, manager, search, fitted, scenes };
+}
+
+test('sceneBboxes: the scene\'s own box, split where it wraps, else its footprint\'s extent', () => {
+  assert.deepEqual(sceneBboxes({ bbox: [1, 2, 3, 4] }), [[1, 2, 3, 4]]);
+  assert.deepEqual(sceneBboxes({ bbox: [170, -10, -170, 10] }), [[170, -10, 180, 10], [-180, -10, -170, 10]]);
+  assert.deepEqual(sceneBboxes({ geometry: { type: 'Polygon', coordinates: [[[4, 5], [6, 5], [6, 7], [4, 7], [4, 5]]] } }), [[4, 5, 6, 7]]);
+  // A footprint at the antimeridian with no declared box: its longitudes'
+  // plain min and max are -180 and 180, which is the whole world and not
+  // where the scene is. The narrower reading wins, and comes back split.
+  assert.deepEqual(
+    sceneBboxes({ geometry: { type: 'MultiPolygon', coordinates: [[[[178, -1], [180, -1], [180, 1], [178, 1], [178, -1]]], [[[-180, -1], [-178, -1], [-178, 1], [-180, 1], [-180, -1]]]] } }),
+    [[178, -1, 180, 1], [-180, -1, -178, 1]],
+  );
+  // One that merely spans a lot of longitude is NOT treated as a wrap.
+  assert.deepEqual(sceneBboxes({ geometry: { type: 'Polygon', coordinates: [[[-40, 0], [40, 0], [40, 10], [-40, 10], [-40, 0]]] } }), [[-40, 0, 40, 10]]);
+  // Nothing to zoom to is an empty list, never the whole world.
+  assert.deepEqual(sceneBboxes({}), []);
+  assert.deepEqual(sceneBboxes(null), []);
+  assert.deepEqual(sceneBboxes({ bbox: [1, 2, 3] }), []);
+});
+
+test('focus() hands the scene\'s boxes to the fit it was given, and reports when there is nothing to move to', async () => {
+  const { model, fitted } = await found();
+  assert.equal(model.focus('a'), true);
+  assert.deepEqual(fitted, [['a', [[0, 0, 1, 1]]]]);
+  assert.equal(model.focus('b'), true);
+  assert.deepEqual(fitted[1], ['b', [[170, -10, 180, 10], [-180, -10, -170, 10]]]);
+  assert.equal(model.focus('c'), true); // from its footprint
+  assert.equal(model.focus('nope'), false);
+  assert.equal(fitted.length, 3);
+  // No `fit`: nothing to move, and it says so rather than throwing.
+  const { model: plain } = await found({ fit: undefined });
+  assert.equal(plain.focus('a'), false);
+});
+
+test('topOf() is the highest of several footprints in the order shown', async () => {
+  const { model } = await found();
+  assert.equal(model.topOf(['c', 'b']), 'b');
+  assert.equal(model.topOf(['c', 'a', 'b']), 'a');
+  assert.equal(model.topOf(['c']), 'c');
+  assert.equal(model.topOf(['gone']), null);
+  assert.equal(model.topOf([]), null);
+  assert.equal(model.topOf(undefined), null);
+});
+
+test('toggle() adds a scene, then takes it off the map again', async () => {
+  const { model, manager } = await found();
+  await model.toggle('a');
+  assert.deepEqual([...model.state.added], ['a']);
+  assert.deepEqual(manager.added.map((s) => s.id), ['s2:a']);
+  await model.toggle('a');
+  assert.deepEqual([...model.state.added], []);
+  assert.deepEqual(manager.removed, ['s2:a']);
+  // And again: a toggle is not a one-way trip.
+  await model.toggle('a');
+  assert.deepEqual([...model.state.added], ['a']);
+});
+
+test('remove() is quiet about a scene that is not on the map, and clears its add error', async () => {
+  const { model } = await found();
+  assert.equal(model.remove('a'), false);
+  assert.deepEqual([...model.state.added], []);
+  await model.add('a');
+  model.state.addError = { id: 'a', title: 'a', error: new Error('boom') };
+  assert.equal(model.remove('a'), true);
+  assert.equal(model.state.addError, undefined);
+});
+
+test('remove() renders the panel once, not once per listener that noticed', async () => {
+  // The manager announces the removal too, and the model listens to it. If
+  // both paths emitted, every click on an added card would rebuild the whole
+  // list twice.
+  const { model } = await found();
+  await model.add('a');
+  let changes = 0;
+  const off = model.on('change', () => {
+    changes += 1;
+  });
+  model.remove('a');
+  off();
+  assert.equal(changes, 1);
+  assert.deepEqual([...model.state.added], []);
+});
+
+test('addAll() adds the top of the list one at a time, up to addAllMax, and skips what is already there', async () => {
+  const { model, manager } = await found({ addAllMax: 2 });
+  await model.add('a');
+  const result = await model.addAll();
+  assert.deepEqual(result, { added: 1, requested: 1, skipped: 1, cancelled: false });
+  assert.deepEqual(manager.added.map((s) => s.id), ['s2:a', 's2:b']);
+  assert.deepEqual([...model.state.added].sort(), ['a', 'b']);
+  assert.equal(model.state.addingAll, null);
+  // Nothing left to add: a no-op that says so.
+  assert.deepEqual(await model.addAll(), { added: 0, requested: 0, skipped: 2, cancelled: false });
+});
+
+test('addAll() reports progress while it runs, and cancelAddAll() stops it where it is', async () => {
+  const { model } = await found();
+  const seen = [];
+  const off = model.on('change', (state) => {
+    if (state.addingAll) seen.push({ ...state.addingAll });
+    // Stop the run as soon as the first scene has landed.
+    if (state.addingAll?.done === 1) model.cancelAddAll();
+  });
+  const result = await model.addAll();
+  off();
+  assert.equal(result.cancelled, true);
+  assert.equal(result.added, 1);
+  assert.deepEqual([...model.state.added], ['a']); // what landed stays
+  assert.equal(model.state.addingAll, null);
+  assert.deepEqual(seen[0], { total: 3, done: 0 });
+});
+
+test('a new search stops an add-all: it was a run over the list being replaced', async () => {
+  const { model, search } = await found();
+  const adding = model.addAll();
+  const running = model.run();
+  search.calls[1].finish([scene('z')]);
+  await running;
+  const result = await adding;
+  assert.equal(result.cancelled, true);
+  assert.equal(model.state.addingAll, null);
+});
+
+test('statusOf: an add-all in flight is what the panel says, and it is not an error', () => {
+  const said = statusOf({ status: 'done', scenes: [scene('a')], addingAll: { total: 4, done: 1 } });
+  assert.equal(said.line, 'Adding 2 of 4 scenes to the map…');
+  assert.equal(said.tone, 'info');
+  // Even over a failed search: the run is the newer thing and the one the
+  // person started.
+  assert.equal(statusOf({ status: 'error', error: new Error('x'), scenes: [], addingAll: { total: 2, done: 0 } }).tone, 'info');
+  // A notice the view itself has to give still wins.
+  assert.equal(statusOf({ status: 'done', scenes: [], addingAll: { total: 2, done: 0 } }, 'No area is selected.').line, 'No area is selected.');
 });

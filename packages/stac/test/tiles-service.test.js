@@ -17,6 +17,9 @@ import {
   rasterTilejsonFields,
   rasterPreset,
   resolveMosaicTileset,
+  resolveCogTileset,
+  rasterTilesSource,
+  preferServerTiles,
 } from '../src/tiles-service.js';
 
 const BASE = 'https://tiles.example.org';
@@ -192,4 +195,106 @@ test('rasterPreset honours a choice the record offers, and only that', () => {
   assert.equal(rasterPreset({ presets: ['a'] }), 'a');
   assert.equal(rasterPreset({ presets: [] }), null);
   assert.equal(rasterPreset(null), null);
+});
+
+// --- a single COG the service holds, and the layer swap over it ---------------
+//
+// The second kind of raster record: not a mosaic over a collection's items,
+// but one published file -- a collection's `overview` asset, say -- keyed
+// under its OWN href. It is the only kind of record this demo's collections
+// actually have (measured against the live index, 2026-12-15: NAIP's
+// `overview_national`, and nothing else from the three).
+
+const COG_HREF = 'https://data.example.org/nthh/naip/overviews/national-latest.tif';
+const COG_RECORD = { id: 'nthh-data-publications/naip', kind: 'cog', asset_key: 'overview_national', presets: ['natural'] };
+const COG_TILEJSON = {
+  tilejson: '3.0.0',
+  tiles: [`${BASE}/raster/nthh-data-publications/naip/natural/{z}/{x}/{y}.png`],
+  minzoom: 0,
+  maxzoom: 9,
+  bounds: [-180, -85.05112878, 180, 85.05112878],
+  tileSize: 256,
+  attribution: '',
+  'portolan:source': COG_HREF,
+};
+
+const cogService = async (overrides = {}) => {
+  const prefix = await shardPrefix(COG_HREF);
+  return stubFetch({
+    [shardUrl(BASE, prefix)]: { by_raster_href: { [COG_HREF]: [COG_RECORD] } },
+    [rasterTilejsonUrl(BASE, COG_RECORD.id, 'natural')]: COG_TILEJSON,
+    ...overrides,
+  });
+};
+
+const cogLayer = (url = COG_HREF) => ({
+  spec: 'cng-layer/1.0',
+  id: 'naip:overview_national',
+  title: 'National overview',
+  kind: 'cog',
+  source: { url },
+  bbox: [-125, 24, -66, 50],
+  attribution: [{ text: 'USDA NAIP' }],
+});
+
+test('resolveCogTileset finds a single-COG record, its preset and its TileJSON', async () => {
+  const resolved = await resolveCogTileset(BASE, COG_HREF, { fetch: await cogService() });
+  assert.equal(resolved.record.id, COG_RECORD.id);
+  assert.equal(resolved.preset, 'natural');
+  assert.equal(resolved.fields.maxzoom, 9);
+  assert.equal(resolved.fields.tileSize, 256);
+  assert.equal(resolved.tilejson, `${BASE}/raster/nthh-data-publications/naip/natural/tilejson.json`);
+});
+
+test('resolveCogTileset refuses a document that renders another file, and ignores a mosaic record', async () => {
+  const wrong = await resolveCogTileset(BASE, COG_HREF, {
+    fetch: await cogService({ [rasterTilejsonUrl(BASE, COG_RECORD.id, 'natural')]: { ...COG_TILEJSON, 'portolan:source': 'https://data.example.org/else.tif' } }),
+  });
+  assert.equal(wrong, null);
+  const prefix = await shardPrefix(COG_HREF);
+  const mosaicOnly = stubFetch({ [shardUrl(BASE, prefix)]: { by_raster_href: { [COG_HREF]: [{ id: 'x', kind: 'cog-mosaic', presets: ['natural'] }] } } });
+  assert.equal(await resolveCogTileset(BASE, COG_HREF, { fetch: mosaicOnly }), null);
+});
+
+test('rasterTilesSource carries the fields a MapLibre raster source needs, and drops an empty credit', () => {
+  const source = rasterTilesSource({ tiles: ['https://t/{z}/{x}/{y}.png'], tileSize: 256, minzoom: 0, maxzoom: 9, bounds: [-1, -2, 3, 4], attribution: '' });
+  assert.deepEqual(source, { tiles: ['https://t/{z}/{x}/{y}.png'], tileSize: 256, minzoom: 0, maxzoom: 9, bounds: [-1, -2, 3, 4] });
+  assert.equal(rasterTilesSource({ tiles: ['https://t/{z}/{x}/{y}.png'], tileSize: 256, attribution: 'NAIP' }).attribution, 'NAIP');
+});
+
+test('preferServerTiles turns a held COG into a raster-tiles layer and keeps everything else', async () => {
+  const scenes = { spec: 'cng-layer/1.0', id: 'naip', kind: 'scenes', source: { collectionUrl: 'https://data.example.org/naip/collection.json', items: { kind: 'parquet', url: 'https://data.example.org/naip/items.parquet' } }, attribution: [] };
+  const other = cogLayer('https://data.example.org/naip/not-indexed.tif');
+  const { layers, moved, kept } = await preferServerTiles([scenes, cogLayer(), { ...other, id: 'naip:other' }], { tilesService: BASE, fetch: await cogService() });
+  assert.deepEqual(layers.map((l) => l.kind), ['scenes', 'raster-tiles', 'cog']);
+  // Everything but how it is drawn is kept: id, title, extent, credit.
+  assert.equal(layers[1].id, 'naip:overview_national');
+  assert.equal(layers[1].title, 'National overview');
+  assert.deepEqual(layers[1].bbox, [-125, 24, -66, 50]);
+  assert.equal(layers[1].attribution[0].text, 'USDA NAIP');
+  assert.deepEqual(layers[1].source.tiles, COG_TILEJSON.tiles);
+  assert.equal(layers[1].source.maxzoom, 9);
+  assert.deepEqual(moved.map((m) => [m.id, m.tilesetId, m.preset]), [['naip:overview_national', COG_RECORD.id, 'natural']]);
+  assert.deepEqual(kept.map((k) => k.id), ['naip:other']);
+});
+
+test('preferServerTiles never takes a layer away: no service, an empty index and a dead service all pass through', async () => {
+  const layers = [cogLayer()];
+  const none = await preferServerTiles(layers, {});
+  assert.deepEqual(none.layers, layers);
+  assert.deepEqual(none.moved, []);
+  assert.deepEqual(none.kept.map((k) => k.url), [COG_HREF]);
+
+  const empty = await preferServerTiles(layers, { tilesService: BASE, fetch: stubFetch({}) });
+  assert.equal(empty.layers[0].kind, 'cog');
+  assert.deepEqual(empty.moved, []);
+
+  const dead = await preferServerTiles(layers, {
+    tilesService: BASE,
+    fetch: async () => {
+      throw new Error('ECONNREFUSED');
+    },
+  });
+  assert.equal(dead.layers[0].kind, 'cog');
+  assert.deepEqual(dead.moved, []);
 });
