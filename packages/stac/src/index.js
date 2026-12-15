@@ -17,7 +17,7 @@ export const VERSION = '0.5.0';
 
 export { layersFromCollection } from './layers-from-collection.js';
 export { imageryProfile } from './imagery-profile.js';
-export { ImagerySearch, sortScenes } from './imagery-search.js';
+export { ImagerySearch, sortScenes, rescaleFromAsset } from './imagery-search.js';
 export { CatalogIndex } from './catalog-index.js';
 export { RENDER_FIELDS, renderFromLayers, layersFromRender } from './render-column.js';
 export { chunksFromStac } from './chunks-from-stac.js';
@@ -38,6 +38,9 @@ export {
   loadRasterTilejson,
   rasterPreset,
   resolveMosaicTileset,
+  resolveCogTileset,
+  rasterTilesSource,
+  preferServerTiles,
 } from './tiles-service.js';
 export { seamlessTiers, tiersAtZoom, showingAt, zoomFromGsd, DEFAULT_MAX_ITEMS, DEFAULT_MAX_ROW_GROUPS, DEFAULT_FOOTPRINT_LIMIT } from './seamless.js';
 export { MINISEARCH_URL, loadMinisearch, setMinisearchModules, clearMinisearchModules } from './minisearch-loader.js';

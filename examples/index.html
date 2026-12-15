@@ -348,14 +348,14 @@
   </div>
 
   <div class="card">
-    <img class="shot" src="imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail and an Add to map button." loading="lazy" />
+    <img class="shot" src="imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail, an add icon that is ticked for the scene on the map, and a zoom-to icon." loading="lazy" />
     <div class="body">
       <h3><a href="imagery-search/index.html">imagery-search</a></h3>
       <p>
         Find satellite and aerial scenes with no search server: the collection's published
         STAC-GeoParquet index is read straight from object storage, pruned by the map view, a date
-        range and properties such as cloud cover. Footprints appear on the map; one click adds a
-        scene as a layer. The same page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
+        range and properties such as cloud cover. Footprints appear on the map; one click &mdash; on a card or on a
+        footprint &mdash; adds a scene as a layer, and a double click zooms to it. The same page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
         almost nothing about how they are published.
       </p>
       <div class="links">
@@ -461,7 +461,7 @@
     <tr><td><code>node examples/s2-footprints/verify.mjs 8000</code></td><td>The ceiling refusal, <code>acceptCeiling()</code>, and the default column projection.</td></tr>
     <tr><td><code>node examples/raster-demo/verify.mjs 8000</code></td><td>A COG header read, band selection, the raster size estimate, and a real clipped GeoTIFF.</td></tr>
     <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, and the credits owed.</td></tr>
-    <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added and its pixels on the map.</td></tr>
+    <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added by a click on its card and by a click on its footprint, double-click to zoom, &ldquo;Add all&rdquo; started and stopped, and its pixels on the map.</td></tr>
     <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer.</td></tr>
     <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, every row shown satisfying them, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
     <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>

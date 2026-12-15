@@ -97,6 +97,16 @@ const SOURCE_CHECKS = {
   },
   cog(source) {
     requireUrl(source.url, 'source.url');
+    // The display range, in the file's own digital numbers, for a file that
+    // carries none of its own: anything with more than 8 bits a sample. A
+    // renderer that normalizes by the sample type's range instead draws such
+    // a file almost black. Optional, because an 8-bit RGB COG needs no such
+    // statement and almost no published imagery makes one.
+    if (source.rescale !== undefined) {
+      const r = source.rescale;
+      const fine = Array.isArray(r) && r.length === 2 && r.every((n) => typeof n === 'number' && Number.isFinite(n)) && r[1] > r[0];
+      if (!fine) throw invalid('A cog LayerSpec\'s source.rescale must be [min, max], finite numbers with max > min', 'source.rescale');
+    }
   },
   geojson(source) {
     if (source.url !== undefined) requireUrl(source.url, 'source.url');

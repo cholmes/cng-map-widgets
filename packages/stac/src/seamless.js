@@ -46,7 +46,7 @@
 import { CngError, LAYER_SPEC, validateLayerSpec } from '@cngeo/spec';
 import { layersFromCollection } from './layers-from-collection.js';
 import { mosaicProfile, resolveSelection } from './mosaic.js';
-import { resolveMosaicTileset } from './tiles-service.js';
+import { resolveMosaicTileset, rasterTilesSource } from './tiles-service.js';
 import { isTiffType } from './media-type.js';
 import { httpUrl } from './url.js';
 
@@ -290,14 +290,7 @@ export async function seamlessTiers(collection, options = {}) {
         id: `${collection.id}:mosaic`,
         title: `${layers[0]?.title ?? collection.id} — mosaic`,
         kind: 'raster-tiles',
-        source: {
-          tiles: fields.tiles,
-          tileSize: fields.tileSize,
-          ...(fields.minzoom === undefined ? {} : { minzoom: fields.minzoom }),
-          ...(fields.maxzoom === undefined ? {} : { maxzoom: fields.maxzoom }),
-          ...(fields.bounds ? { bounds: fields.bounds } : {}),
-          ...(fields.attribution ? { attribution: fields.attribution } : {}),
-        },
+        source: rasterTilesSource(fields),
         ...(layers[0]?.bbox ? { bbox: layers[0].bbox } : {}),
         ...(scenes?.temporal ? { temporal: scenes.temporal } : {}),
         attribution,

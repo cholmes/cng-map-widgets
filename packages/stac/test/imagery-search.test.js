@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildArea, validateLayerSpec } from '@cngeo/spec';
 import { readFileSync } from 'node:fs';
-import { ImagerySearch, sortScenes } from '../src/imagery-search.js';
+import { ImagerySearch, sortScenes, rescaleFromAsset } from '../src/imagery-search.js';
 import { imageryProfile } from '../src/imagery-profile.js';
 import { allHost, itemsHost, naipProfile, oamProfile, s2Profile, s2IndexedHost, s2IndexedProfile, pqidxFor, naipItems, oamItems, s2Items, iso, COG_TYPE, NAIP_URL, S2_ITEM_URL, S2_URLS } from './helpers/fake-items.js';
 
@@ -687,4 +687,56 @@ test('warm({ time }) then a search with the same window pays for rows only, over
   assert.equal(result.scenes.length, 3);
   assert.equal(host.indexRequests(), 0, 'the indexes warm() read are the ones the search plans from');
   assert.deepEqual(host.overhead(), [], 'and nothing but row reads remains');
+});
+
+// --- the display range a publisher declares ----------------------------------
+//
+// An 8-bit RGB COG carries its own display range; a uint16 one does not, and a
+// renderer that normalizes by the sample type draws it almost black. Where
+// the raster extension states the statistics, that is the answer and nothing
+// has to be read to find it -- so `layerSpecFor` carries it onto the layer.
+// Most published imagery states nothing (OpenAerialMap: no `raster:bands` on
+// any of its 19,336 items), which is why @cngeo/maplibre also measures.
+
+test('rescaleFromAsset reads raster:bands statistics, widened across the bands', () => {
+  assert.deepEqual(rescaleFromAsset({ 'raster:bands': [{ statistics: { minimum: 456, maximum: 1174 } }] }), [456, 1174]);
+  assert.deepEqual(
+    rescaleFromAsset({
+      'raster:bands': [
+        { statistics: { minimum: 100, maximum: 900 } },
+        { statistics: { minimum: 50, maximum: 1200 } },
+        { statistics: { mean: 3 } },
+      ],
+    }),
+    [50, 1200],
+  );
+  // STAC 1.1 moved the field to `bands`.
+  assert.deepEqual(rescaleFromAsset({ bands: [{ statistics: { minimum: 1, maximum: 2 } }] }), [1, 2]);
+});
+
+test('rescaleFromAsset declares nothing rather than guessing', () => {
+  for (const asset of [
+    null,
+    {},
+    { 'raster:bands': [] },
+    { 'raster:bands': [{ nodata: 0 }] },
+    { 'raster:bands': [{ statistics: { minimum: 5, maximum: 5 } }] },
+    { 'raster:bands': [{ statistics: { minimum: 'a', maximum: 'b' } }] },
+    { 'raster:bands': 'three' },
+  ]) {
+    assert.equal(rescaleFromAsset(asset), null, JSON.stringify(asset));
+  }
+});
+
+test('layerSpecFor carries a declared display range onto the cog layer, and nothing when none is declared', async () => {
+  const host = allHost();
+  const search = new ImagerySearch(naipProfile(), { fetch: host.fetch });
+  const { scenes } = await search.search();
+  const scene = byId(scenes, 'naip-2');
+  assert.equal((await search.layerSpecFor(scene)).source.rescale, undefined);
+  // The same scene, with the statistics its publisher could have declared.
+  const declared = { ...scene, assets: { ...scene.assets, image: { ...scene.assets.image, 'raster:bands': [{ statistics: { minimum: 456, maximum: 1174 } }] } } };
+  const spec = await search.layerSpecFor(declared);
+  assert.deepEqual(spec.source.rescale, [456, 1174]);
+  assert.deepEqual(validateLayerSpec(spec), spec);
 });

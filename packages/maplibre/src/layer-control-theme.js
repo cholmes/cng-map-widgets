@@ -141,6 +141,15 @@ ${SCOPE} {
 .cng-layer-add-url input { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 5px 6px; font: inherit; font-weight: 400;
   background: var(--cng-bg); color: var(--cng-ink); border: 1px solid var(--cng-border); border-radius: 4px; }
 .cng-layer-add-status { margin-top: 6px; color: var(--cng-meta); }
+/* "Zoom to" on a row. Pushed to the end of the row, and left of the drag
+   handle wherever the panel puts that; it stays visible rather than appearing
+   on hover, because a control nobody can see is one nobody uses. */
+.cng-layer-zoom-btn {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; margin-left: auto; cursor: pointer;
+  background: none; border: 0; border-radius: 3px; color: var(--cng-meta);
+}
+.cng-layer-zoom-btn:hover { color: var(--cng-focus); background: var(--cng-selected-bg); }
+.cng-layer-zoom-btn svg { width: 14px; height: 14px; display: block; }
 .cng-layer-note { font-size: 11px; color: var(--cng-meta); padding: 0 8px 6px 34px; }
 .cng-layer-note[data-status="error"] { color: var(--cng-error); }
 .cng-layer-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

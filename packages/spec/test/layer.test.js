@@ -149,3 +149,19 @@ test('raster-tiles is a renderable kind', () => {
   assert.equal(LAYER_KINDS.includes('raster-tiles'), true);
   assert.equal(RENDERABLE_KINDS.includes('raster-tiles'), true);
 });
+
+// A `cog` source may state the display range of a file that carries none of
+// its own -- anything with more than 8 bits a sample. See the cog renderer in
+// @cngeo/maplibre for what a consumer does with it.
+test('a cog source.rescale must be [min, max] with max > min, and is optional', () => {
+  const spec = validateLayerSpec({ ...ok, source: { url: 'https://x/y.tif', rescale: [456, 1174] } });
+  assert.deepEqual(spec.source.rescale, [456, 1174]);
+  assert.equal(validateLayerSpec(ok).source.rescale, undefined);
+  for (const bad of [[5, 5], [10, 5], [1], [1, 2, 3], ['1', '2'], [1, NaN], 'wide', {}]) {
+    assert.throws(
+      () => validateLayerSpec({ ...ok, source: { url: 'https://x/y.tif', rescale: bad } }),
+      (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.rescale',
+      JSON.stringify(bad),
+    );
+  }
+});

@@ -137,6 +137,42 @@ export function sortScenes(scenes, sort = {}) {
     .map((entry) => entry.scene);
 }
 
+/**
+ * The display range a STAC asset DECLARES, as `[min, max]` in the file's own
+ * digital numbers, or null where it declares none.
+ *
+ * Read from the raster extension's `raster:bands[].statistics`
+ * (`minimum`/`maximum`), widened across the bands the asset lists, because
+ * one stretch is applied to all of them. `bands[].statistics` -- where a
+ * publisher has moved to the 1.1 `bands` field -- is read the same way.
+ *
+ * Why a consumer needs this at all: an 8-bit RGB COG carries its own display
+ * range by construction, but a uint16 one does not, and a renderer that
+ * normalizes by the sample type's range draws it almost black. Where the
+ * publisher states the statistics, that is the answer and nothing has to be
+ * read to find it. **Most published imagery states nothing** -- OpenAerialMap
+ * declares no `raster:bands` on any of its 19,336 items -- so a renderer
+ * still needs a fallback of its own; see `@cngeo/maplibre`'s cog renderer.
+ *
+ * @param {object|null|undefined} asset One STAC asset object.
+ * @returns {[number, number]|null}
+ */
+export function rescaleFromAsset(asset) {
+  const bands = Array.isArray(asset?.['raster:bands']) ? asset['raster:bands'] : Array.isArray(asset?.bands) ? asset.bands : [];
+  let min = Infinity;
+  let max = -Infinity;
+  for (const band of bands) {
+    const stats = isObject(band) ? (band.statistics ?? band['raster:statistics']) : null;
+    if (!isObject(stats)) continue;
+    const lo = Number(stats.minimum);
+    const hi = Number(stats.maximum);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+    min = Math.min(min, lo);
+    max = Math.max(max, hi);
+  }
+  return Number.isFinite(min) && Number.isFinite(max) && max > min ? [min, max] : null;
+}
+
 const superseded = () => ({ scenes: [], truncated: false, matched: 0, partial: false, plan: null, superseded: true });
 
 /**
@@ -620,12 +656,16 @@ export class ImagerySearch {
     const from = scene.start ?? scene.datetime ?? null;
     const to = scene.end ?? scene.datetime ?? null;
     const thumbnail = httpUrl(scene.thumbnail);
+    // The display range, when the publisher declares one. A renderer needs it
+    // for anything that is not 8-bit, and this is the only place it can be
+    // had without reading pixels.
+    const rescale = rescaleFromAsset(asset);
     return validateLayerSpec({
       spec: 'cng-layer/1.0',
       id: `${profile.id}:${scene.id}${alternate ? `:${key}` : ''}`,
       title: alternate ? `${title} (${key})` : title,
       kind: 'cog',
-      source: { url },
+      source: { url, ...(rescale ? { rescale } : {}) },
       // A footprint across the antimeridian has no single [w, s, e, n] box.
       ...(boxOk ? { bbox: box } : {}),
       ...(from || to ? { temporal: [from, to] } : {}),

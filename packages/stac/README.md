@@ -300,6 +300,14 @@ collection's attribution, the scene's bbox, time span and thumbnail. The
 asset is `asset ?? profile.displayAsset` and must be an http(s) GeoTIFF;
 anything else is `LAYER_UNSUPPORTED` rather than a layer that draws nothing.
 
+**A declared display range is carried over.** When the asset declares
+`raster:bands[].statistics` (or STAC 1.1's `bands[]`), `rescaleFromAsset`
+widens them into one `[min, max]` and `layerSpecFor` puts it on the layer as
+`source.rescale`. That is what saves a 16-bit scene from being drawn as
+black: see the `cog` renderer in `@cngeo/maplibre`, which falls back to
+measuring the file's own overview when nothing is declared — which, for
+OpenAerialMap, is always.
+
 **The profile is checked against the file.** `search.profile` starts as the
 profile you passed. After `warm()` — for a single-file item table — it has
 been settled against the file's real schema: columns the file lacks are
@@ -550,6 +558,43 @@ found.fields;   // { tiles: ['https://…/{z}/{x}/{y}.png'], minzoom: 0, maxzoom
   `rasterTilejsonFields`, `loadRasterTilejson` and `rasterPreset` are
   exported for a host that already speaks this contract (portolan-browser
   does) and wants to use one half of it.
+
+## `resolveCogTileset(baseUrl, href, { preset?, fetch?, signal? })` and `preferServerTiles(layers, { tilesService, … })`
+
+The same lookup, for a **single COG** rather than a mosaic: a service that
+renders one file keys it under that file's own href. `resolveCogTileset`
+returns `{ record, tilejson, fields, preset }` or `null`, with the same
+`portolan:source` equality check and the same "a shard that holds nothing is
+the answer".
+
+`preferServerTiles` is the decision made over a whole list of layers: for
+each `cog` layer, ask the service, and if it holds that file, hand back a
+`raster-tiles` layer in its place, keeping the layer's `id`, `title`,
+`group`, `bbox` and attribution.
+
+```js
+const { layers, moved, kept } = await preferServerTiles(
+  layersFromCollection(collection, { baseUrl }),
+  { tilesService: 'https://tiles.portolan-sdi.org' },
+);
+moved; // [{ id, url, tilesetId, preset, tilejson }] -- drawn by the service
+kept;  // [{ id, url }] -- the service does not have these; read them in the browser
+```
+
+**It never takes a layer away.** A service that is down, that answers
+nonsense, or that simply does not hold a file leaves that layer exactly as it
+was, to be read from object storage by the client-side COG renderer. The
+split is reported rather than guessed at, so a page can say which of its
+layers came from where.
+
+**What a tiles service holds, and what it does not.** The index keys
+collection-level assets, collection item mirrors and zarr — not the per-item
+asset hrefs that an imagery search returns. So a collection's own overview
+COG moves over and its scenes do not, and there is nothing a client can do
+about that but ask. Checked against tiles.portolan-sdi.org (2026-12-15): of
+NAIP, Sentinel-2 C1 L2A and OpenAerialMap, exactly one href is served —
+NAIP's `overviews/national-latest.tif` — and none of nine sampled scene
+hrefs across the three.
 
 ## `seamlessTiers(collection, { baseUrl, tilesService?, … })`
 
