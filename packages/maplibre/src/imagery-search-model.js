@@ -216,15 +216,13 @@ export function sceneBboxes(scene) {
   if (fromBox.length) return fromBox;
   const geometry = footprintOf(scene);
   if (!geometry) return [];
-  let w = Infinity;
+  const lons = [];
   let s = Infinity;
-  let e = -Infinity;
   let n = -Infinity;
   const walk = (node) => {
     if (!Array.isArray(node)) return;
     if (typeof node[0] === 'number' && typeof node[1] === 'number') {
-      w = Math.min(w, node[0]);
-      e = Math.max(e, node[0]);
+      lons.push(node[0]);
       s = Math.min(s, node[1]);
       n = Math.max(n, node[1]);
       return;
@@ -232,7 +230,24 @@ export function sceneBboxes(scene) {
     for (const child of node) walk(child);
   };
   walk(geometry.coordinates);
-  return Number.isFinite(w) && Number.isFinite(s) ? [[w, s, e, n]] : [];
+  if (!lons.length || !Number.isFinite(s) || !Number.isFinite(n)) return [];
+  // A footprint at the antimeridian has longitudes near +180 AND near -180,
+  // whose plain min and max are -180 and 180: nearly the whole globe, which
+  // is not where the scene is. So measure the span both ways -- as the
+  // numbers read, and with the western half shifted past +180 -- and keep the
+  // narrower one. The shifted answer comes back with west > east, which is
+  // what `bboxesOf` splits into the two boxes `fitAreaBounds` wants.
+  let west = Math.min(...lons);
+  let east = Math.max(...lons);
+  const shifted = lons.map((lon) => (lon < 0 ? lon + 360 : lon));
+  const shiftedWest = Math.min(...shifted);
+  const shiftedEast = Math.max(...shifted);
+  if (shiftedEast - shiftedWest < east - west) {
+    const unwrap = (lon) => (lon > 180 ? lon - 360 : lon);
+    west = unwrap(shiftedWest);
+    east = unwrap(shiftedEast);
+  }
+  return bboxesOf([west, s, east, n]);
 }
 
 function footprintOf(scene) {
@@ -537,25 +552,30 @@ export function createImagerySearchModel(options) {
      * @param {string} id
      */
     remove(id) {
+      const mine = [...layerIds].filter(([, sceneId]) => sceneId === id).map(([layerId]) => layerId);
+      const wasAdded = state.added.has(id);
+      if (!mine.length && !wasAdded) return false;
+      // The bookkeeping is dropped FIRST, on purpose. `manager.remove()`
+      // emits `remove` synchronously, and the subscription above acts on an
+      // event whose layer is still one of ours -- which would render the
+      // panel once there and once here for one removal. Forgetting the layer
+      // first makes that event none of our business, so this method does the
+      // whole thing and emits exactly once. It also leaves the method correct
+      // against a manager that does not emit at all.
+      for (const layerId of mine) layerIds.delete(layerId);
+      state.added.delete(id);
+      if (state.addError?.id === id) state.addError = undefined;
       let removed = false;
-      for (const [layerId, sceneId] of [...layerIds]) {
-        if (sceneId !== id) continue;
+      for (const layerId of mine) {
         try {
           manager.remove?.(layerId);
           removed = true;
         } catch {
           // Already gone from the manager (removed in the panel while this
-          // ran): the bookkeeping below is still right.
+          // ran): the bookkeeping above is still right.
         }
-        layerIds.delete(layerId);
       }
-      // `manager.remove` emits `remove`, which clears this already. Clearing
-      // it here too is what makes the method correct against a manager that
-      // does not emit (and against a layer that was gone before we asked).
-      if (state.added.delete(id) || removed) {
-        if (state.addError?.id === id) state.addError = undefined;
-        emit();
-      }
+      emit();
       return removed;
     },
 

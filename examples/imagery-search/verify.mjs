@@ -576,6 +576,28 @@ async function runCase(key, expect, page) {
       await page.waitForTimeout(300);
     }
 
+    // A double click on an ICON is two presses of that icon, NOT a zoom: an
+    // impatient second press of Add toggles the scene again (a toggle pressed
+    // twice is where it started) and must leave the map exactly where it was
+    // (review, I1 -- it used to zoom).
+    if (target) {
+      const before = await page.evaluate(() => ({ center: window.DEMO.map.getCenter().toArray(), zoom: window.DEMO.map.getZoom() }));
+      await page.locator(`.cng-is-card[data-scene-id="${attr(target.id)}"] [data-role="add"]`).dblclick();
+      await page.waitForTimeout(1200);
+      const after = await page.evaluate((id) => ({
+        center: window.DEMO.map.getCenter().toArray(),
+        zoom: window.DEMO.map.getZoom(),
+        added: window.DEMO.model.state.added.has(id),
+        adding: window.DEMO.model.state.adding.has(id),
+      }), target.id);
+      const still = after.center[0] === before.center[0] && after.center[1] === before.center[1] && after.zoom === before.zoom;
+      check(key, 'a double click on the add icon presses it twice and does not move the map', still,
+        `centre ${before.center.map((n) => n.toFixed(3))} z${before.zoom.toFixed(1)} -> ${after.center.map((n) => n.toFixed(3))} z${after.zoom.toFixed(1)}; the scene ended ${after.added ? 'on the map' : after.adding ? 'still loading' : 'off the map'} (two presses of a toggle)`);
+      // Leave nothing of this check behind, whichever way the two presses fell.
+      await page.waitForFunction((id) => !window.DEMO.model.state.adding.has(id), target.id, { timeout: 120_000 }).catch(() => {});
+      await page.evaluate((id) => window.DEMO.model.remove(id), target.id);
+    }
+
     // The zoom icon does the same thing from the keyboard path.
     if (target) {
       const out = await page.evaluate(async (id) => {

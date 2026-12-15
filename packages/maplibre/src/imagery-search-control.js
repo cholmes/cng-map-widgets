@@ -390,6 +390,10 @@ export class ImagerySearchControl {
     this._results.addEventListener('dblclick', (event) => {
       const id = event.target?.closest?.('.cng-is-card')?.dataset.sceneId;
       if (!id) return;
+      // The icons are exempt here as they are above: an impatient double
+      // click on Add is two adds (the second of which the model refuses), not
+      // a request to move the map. Only the CARD means "zoom to this".
+      if (event.target?.closest?.('[data-role]')) return;
       this._cancelPendingClick();
       this.model.focus(id);
     });
@@ -444,6 +448,15 @@ export class ImagerySearchControl {
       map.off('style.load', this._onStyle);
       map.off('idle', this._onStyle);
       map.off('resize', this._fit);
+      // The hover handler puts the pointer cursor on the canvas; `mouseleave`
+      // takes it off again, and a control removed while a footprint is under
+      // the pointer never gets one. Leaving the map stuck on `pointer` with
+      // nothing to click is the panel's mess to clear up.
+      try {
+        map.getCanvas().style.cursor = '';
+      } catch {
+        // The map is going away too (a test, an unmounting page): nothing to reset.
+      }
     });
     this._render();
     // Resolve the dataset and settle the profile while the person is still

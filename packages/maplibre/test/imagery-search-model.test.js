@@ -557,6 +557,15 @@ test('sceneBboxes: the scene\'s own box, split where it wraps, else its footprin
   assert.deepEqual(sceneBboxes({ bbox: [1, 2, 3, 4] }), [[1, 2, 3, 4]]);
   assert.deepEqual(sceneBboxes({ bbox: [170, -10, -170, 10] }), [[170, -10, 180, 10], [-180, -10, -170, 10]]);
   assert.deepEqual(sceneBboxes({ geometry: { type: 'Polygon', coordinates: [[[4, 5], [6, 5], [6, 7], [4, 7], [4, 5]]] } }), [[4, 5, 6, 7]]);
+  // A footprint at the antimeridian with no declared box: its longitudes'
+  // plain min and max are -180 and 180, which is the whole world and not
+  // where the scene is. The narrower reading wins, and comes back split.
+  assert.deepEqual(
+    sceneBboxes({ geometry: { type: 'MultiPolygon', coordinates: [[[[178, -1], [180, -1], [180, 1], [178, 1], [178, -1]]], [[[-180, -1], [-178, -1], [-178, 1], [-180, 1], [-180, -1]]]] } }),
+    [[178, -1, 180, 1], [-180, -1, -178, 1]],
+  );
+  // One that merely spans a lot of longitude is NOT treated as a wrap.
+  assert.deepEqual(sceneBboxes({ geometry: { type: 'Polygon', coordinates: [[[-40, 0], [40, 0], [40, 10], [-40, 10], [-40, 0]]] } }), [[-40, 0, 40, 10]]);
   // Nothing to zoom to is an empty list, never the whole world.
   assert.deepEqual(sceneBboxes({}), []);
   assert.deepEqual(sceneBboxes(null), []);
@@ -608,6 +617,22 @@ test('remove() is quiet about a scene that is not on the map, and clears its add
   model.state.addError = { id: 'a', title: 'a', error: new Error('boom') };
   assert.equal(model.remove('a'), true);
   assert.equal(model.state.addError, undefined);
+});
+
+test('remove() renders the panel once, not once per listener that noticed', async () => {
+  // The manager announces the removal too, and the model listens to it. If
+  // both paths emitted, every click on an added card would rebuild the whole
+  // list twice.
+  const { model } = await found();
+  await model.add('a');
+  let changes = 0;
+  const off = model.on('change', () => {
+    changes += 1;
+  });
+  model.remove('a');
+  off();
+  assert.equal(changes, 1);
+  assert.deepEqual([...model.state.added], []);
 });
 
 test('addAll() adds the top of the list one at a time, up to addAllMax, and skips what is already there', async () => {

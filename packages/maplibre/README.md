@@ -607,7 +607,9 @@ that one. The host owns it: call `search.close()` when you are done with it.
     zooms to it**; a **magnifier icon** on the card does the same from the
     keyboard. The single click waits `CLICK_DELAY_MS` (250) to see whether a
     second one follows, and the second (`event.detail > 1`) is left to the
-    `dblclick` handler, so the two never both fire.
+    `dblclick` handler, so the two never both fire. A double click on one of
+    the two ICONS is two presses of that icon and never a zoom — pressing a
+    toggle twice leaves it where it started, and the map stays put.
   - **A click on a footprint** does what that scene's card would do, for
     whichever scene is highest in the list of results at that point
     (`model.topOf`). Hovering highlights the same one, so what is highlighted

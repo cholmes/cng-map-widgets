@@ -162,10 +162,24 @@ try {
   // per-item asset href is in it, so scene-level viewing stays on the
   // client-side COG path. `?tiles=` points at another service; `?tiles=off`
   // turns the lookup off entirely.
+  // Both steps are guarded, and separately. `layersFromCollection` is
+  // SYNCHRONOUS: a collection whose assets it refuses (LAYER_INVALID) throws
+  // before `preferServerTiles` is called at all, so a `.catch()` on the
+  // promise would never see it and one malformed asset would take the whole
+  // page down with it. This shortcut is a nicety; searching the collection is
+  // the demo. Neither failure may cost the search.
   const tilesArg = params.get('tiles');
   const tilesService = tilesArg === 'off' ? null : (tilesArg || 'https://tiles.portolan-sdi.org');
-  const served = await preferServerTiles(layersFromCollection(collection, { baseUrl: preset.url }), { tilesService })
+  let collectionLayers = [];
+  let layersError = null;
+  try {
+    collectionLayers = layersFromCollection(collection, { baseUrl: preset.url });
+  } catch (error) {
+    layersError = error;
+  }
+  const served = await preferServerTiles(collectionLayers, { tilesService })
     .catch((error) => ({ layers: [], moved: [], kept: [], error }));
+  if (layersError && !served.error) served.error = layersError;
   for (const layer of served.layers.filter((l) => l.kind === 'raster-tiles')) {
     // Under everything the search adds: it is the backdrop, not the subject.
     await manager.add(layer, { index: 0 }).catch(() => {});
