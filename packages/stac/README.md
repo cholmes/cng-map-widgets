@@ -472,7 +472,7 @@ in it.
 import { openIcebergTable } from '@cngeo/stac';
 
 const table = await openIcebergTable(
-  'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json',
+  'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v6.metadata.json',
 );
 
 table.formatVersion;       // 3

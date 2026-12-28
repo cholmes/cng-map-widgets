@@ -1314,10 +1314,20 @@ test('loadIcebird: injected modules are returned without any import', async () =
 // iceberg-go v3 fixtures. Skipped rather than failed when source.coop is
 // unreachable.
 
-const SNAPSHOTS_BASIC = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json';
+// The fixture belongs to someone else and is rewritten from time to time, so
+// the metadata file is the one its own version hint names rather than a
+// version frozen here: pinning `v4` read a commit that was current in
+// December 2026 and an intermediate one after the next rewrite.
+const SNAPSHOTS_BASIC_ROOT = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic';
+let SNAPSHOTS_BASIC = `${SNAPSHOTS_BASIC_ROOT}/metadata/v6.metadata.json`;
 
 let networkOk = true;
 try {
+  const hint = await fetch(`${SNAPSHOTS_BASIC_ROOT}/metadata/version-hint.text`);
+  if (hint.ok) {
+    const version = (await hint.text()).trim();
+    if (/^\d+$/.test(version)) SNAPSHOTS_BASIC = `${SNAPSHOTS_BASIC_ROOT}/metadata/v${version}.metadata.json`;
+  }
   const response = await fetch(SNAPSHOTS_BASIC);
   networkOk = response.ok;
 } catch {
@@ -1333,9 +1343,15 @@ test('live: the snapshots_basic fixture reads end to end, with real icebird', { 
   try {
     const table = await openIcebergTable(SNAPSHOTS_BASIC);
     assert.equal(table.formatVersion, 3);
-    assert.equal(table.snapshots.length, 3, 'three appends');
-    assert.equal(table.currentSnapshotId, '2423705212070091269');
-    assert.equal(table.rowCount(), 20000);
+    // The fixture is someone else's, and it is rewritten from time to time
+    // (it was three appends of 20,000 rows until December 2026, and two of
+    // 13,333 after), so what is asserted here is the SHAPE a snapshot list
+    // has to have, with the numbers taken from the table itself.
+    assert.ok(table.snapshots.length >= 2, `appends: ${table.snapshots.length}`);
+    assert.ok(table.snapshots.every((s) => /^\d+$/.test(s.id)), 'every id is a string of digits');
+    assert.equal(table.currentSnapshotId, table.snapshots.find((s) => s.current)?.id);
+    const liveRows = table.rowCount();
+    assert.ok(liveRows > 1000, `live rows: ${liveRows}`);
     assert.equal(table.stats.requests, 1, 'one request opens a table');
 
     const schema = table.schema();
@@ -1350,8 +1366,8 @@ test('live: the snapshots_basic fixture reads end to end, with real icebird', { 
 
     const out = await table.features({ limit: 50, fields: ['id', 'feature_name'] });
     assert.equal(out.features.length, 50);
-    assert.equal(out.complete, false, '50 of 20,000 is a sample, and it must say so');
-    assert.equal(out.counts.rowsAvailable, 20000);
+    assert.equal(out.complete, false, `50 of ${liveRows} is a sample, and it must say so`);
+    assert.equal(out.counts.rowsAvailable, liveRows);
     assert.equal(out.reprojectedFrom, null);
     for (const feature of out.features) {
       assert.equal(feature.geometry.type, 'Point');
@@ -1365,7 +1381,7 @@ test('live: the snapshots_basic fixture reads end to end, with real icebird', { 
     // Time travel: the first append holds a third of the rows.
     const oldest = table.snapshots.at(-1);
     const before = await table.features({ limit: 50, snapshotId: oldest.id });
-    assert.ok(oldest.rows < 20000, `the oldest snapshot holds ${oldest.rows}`);
+    assert.ok(oldest.rows < liveRows, `the oldest snapshot holds ${oldest.rows}`);
     assert.ok(before.counts.rowsAvailable < out.counts.rowsAvailable, `${before.counts.rowsAvailable} < ${out.counts.rowsAvailable}`);
     assert.equal(before.snapshotId, oldest.id);
     table.close();

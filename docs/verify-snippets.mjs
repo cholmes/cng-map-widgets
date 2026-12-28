@@ -1524,7 +1524,14 @@ async function groupWidgets() {
 
 const ICEBERG_CATALOG = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json';
 const ICEBERG_COLLECTION = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_basic/collection.json';
-const ICEBERG_TABLE = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json';
+// Resolved through the fixture's own version-hint.text, not pinned: its owner
+// rewrites the table, and a version frozen here becomes an intermediate commit
+// with fewer snapshots than the recipe describes.
+const SNAPSHOTS_BASIC_ROOT = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic';
+const ICEBERG_TABLE = await fetch(`${SNAPSHOTS_BASIC_ROOT}/metadata/version-hint.text`)
+  .then((r) => (r.ok ? r.text() : '6'))
+  .then((v) => `${SNAPSHOTS_BASIC_ROOT}/metadata/v${v.trim()}.metadata.json`)
+  .catch(() => `${SNAPSHOTS_BASIC_ROOT}/metadata/v6.metadata.json`);
 const ICEBERG_ROOT = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/hilbert_sorted';
 
 async function groupIceberg() {
@@ -1619,7 +1626,8 @@ async function groupIceberg() {
     // metadata/version-hint.text (an integer here; DuckDB writes a UUID).
     const root = await resolveIcebergInput(ICEBERG_ROOT);
     assert.equal(root.kind, 'table');
-    assert.match(root.tables[0].url, /v10\.metadata\.json$/);
+    const hint = (await fetch(`${ICEBERG_ROOT}/metadata/version-hint.text`).then((r) => r.text())).trim();
+    assert.equal(root.tables[0].url, `${ICEBERG_ROOT}/metadata/v${hint}.metadata.json`, 'the file the hint names');
 
     await assert.rejects(() => resolveIcebergInput(`${ICEBERG_CATALOG.replace('catalog.json', 'nope.json')}`), (err) => err.code === 'ICEBERG_METADATA_NOT_FOUND');
 

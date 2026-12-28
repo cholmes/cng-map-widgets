@@ -450,10 +450,15 @@ test('live: the fixtures catalog walks to its 7 Iceberg tables, and a table root
     assert.ok(table.snapshotId === null || /^\d+$/.test(table.snapshotId), 'a pinned snapshot is digits');
   }
 
-  // The same tables, reached from a table ROOT instead: version-hint.text says `10`.
+  // The same tables, reached from a table ROOT instead. The version the hint
+  // names moves whenever the fixture's owner rewrites it (v10 until December
+  // 2026, v11 after), so the hint is read here rather than frozen: what is
+  // under test is that resolution FOLLOWS it.
+  const hint = (await fetch(`${HILBERT_ROOT}/metadata/version-hint.text`).then((r) => r.text())).trim();
+  assert.match(hint, /^\d+$/, `version-hint.text: ${hint}`);
   const root = await resolveIcebergInput(HILBERT_ROOT, {});
   assert.equal(root.kind, 'table');
-  assert.equal(root.url, `${HILBERT_ROOT}/metadata/v10.metadata.json`);
+  assert.equal(root.url, `${HILBERT_ROOT}/metadata/v${hint}.metadata.json`);
   assert.equal(root.tables[0].source, 'root');
   assert.equal(root.tables[0].geometryColumn, 'geometry');
   assert.equal(root.tables[0].rowCount, 20000);

@@ -183,13 +183,18 @@ try {
       const s = window.DEMO.model();
       return s.status === 'resolved' || s.status === 'error' ? s : null;
     }, { what: 'the catalog walk', timeout: 120_000 });
-    // The root holds sub-catalogs, and one child is on ANOTHER HOST (the
-    // c-loftus fixtures), so a walk that assumed same-origin would find a
-    // fraction of this.
+    // The root holds nothing itself: every table is under a sub-catalog
+    // (`standalone`, `hydrography`), so a walk that stopped at the root's own
+    // collections would find none of this. Until December 2026 the testbed
+    // also linked the c-loftus fixtures as a `child` and this check counted
+    // two publishers; they are a `related` link now, which a STAC walk is
+    // right not to follow, so cross-host walking is covered by the unit tests
+    // and by steps 1-4 above, which read that host directly.
     const hosts = new Set(state.tables.map((t) => new URL(t.url).pathname.split('/')[1]));
-    check('a catalog of catalogs is walked, across hosts', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length >= 17 && hosts.size === 2,
-      `${state.tables.length} tables from ${hosts.size} publishers (${[...hosts].join(', ')})${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}`);
     const names = state.tables.map((t) => t.id);
+    const groups = new Set(state.tables.map((t) => new URL(t.url).pathname.split('/')[3]));
+    check('a catalog of catalogs is walked, through every sub-catalog', state.status === 'resolved' && state.kind === 'catalog' && state.tables.length >= 17 && groups.size >= 2,
+      `${state.tables.length} tables from ${groups.size} sub-catalogs (${[...groups].join(', ')}) and ${hosts.size} publisher(s) (${[...hosts].join(', ')})${state.skipped.length ? `, ${state.skipped.length} skipped` : ''}`);
     check('it finds the testbed\'s standalone tables', ['sandy-parcels', 'east-hampton-flood-zones', 'firms-detections-2025', 'census-blocks-ca', 'geoboundaries-adm0'].every((n) => names.includes(n)),
       names.filter((n) => !n.includes('_')).join(', '));
     // Whichever state it is in, the walk must not fail -- it either lists
@@ -208,7 +213,7 @@ try {
       // By URL, not by the row's text: the rows show collection TITLES,
       // which are prose and say nothing about the table's name.
       const urls = window.DEMO.model().tables.map((t) => t.url);
-      const wanted = urls.map((url, i) => ({ url, i })).filter(({ url }) => /ch-aerodromes|snapshots_basic/.test(url)).slice(0, 2);
+      const wanted = urls.map((url, i) => ({ url, i })).filter(({ url }) => /ch-aerodromes|east-hampton-flood-zones/.test(url)).slice(0, 2);
       for (const { i } of wanted) boxes[i].click();
       window.__picked = wanted.map(({ url }) => url);
       const add = [...document.querySelectorAll('.cng-iceberg button')].find((b) => /^Add/.test(b.textContent));
@@ -217,7 +222,7 @@ try {
     });
     await until(() => window.DEMO.layers().length === 2 && window.DEMO.layers().every((l) => l.status !== 'loading'), { what: 'both tables to draw', timeout: 120_000 });
     const drawn = await page.evaluate(() => window.DEMO.layers().map((l) => ({ id: l.id, status: l.status, note: l.note, features: window.DEMO.sourceData(l.id)?.features ?? 0 })));
-    check('two tables from two different publishers are added to one stack', drawn.length === 2 && drawn.every((l) => l.status === 'ready'),
+    check('two tables are ticked and added to one stack', drawn.length === 2 && drawn.every((l) => l.status === 'ready'),
       drawn.map((l) => `${l.id.split('/').pop()}: ${l.status}, ${l.features} features`).join('; '));
     // One of them is Swiss and the map is over the United States: it reads
     // correctly and has nothing to draw. A bare "0 features" would read as
@@ -326,6 +331,25 @@ try {
       counted.map((c, i) => `#${i + 1}: ${c.drawn} drawn of ${c.live}`).join('; '));
     check('the last snapshot is not the sum of its data files', counted.at(-1).live === 2290,
       `${counted.at(-1).live} live, where summing the five data files gives 3,006 — the difference is the deletion vectors`);
+
+    // This table's `osm_id` column is a long (INT64), which hyparquet decodes
+    // as a BigInt -- and it is drawn across SEVERAL data files per snapshot,
+    // so this is the exact progressive-draw shape that used to hand MapLibre
+    // a raw BigInt mid-read and crash its worker serializer ("can't serialize
+    // object of type bigint") before every batch was settled. The table has
+    // just redrawn from the last (current) snapshot above; its first feature
+    // is sampled from what MapLibre actually holds, not from the reader's
+    // own return value, so this fails if the fix regresses in the renderer
+    // rather than only in `IcebergTable.features()`.
+    const sample = await page.evaluate((layerId) => {
+      const data = window.DEMO.map.getSource(`cng-layer-${layerId.replace(/[^A-Za-z0-9_-]+/g, '-')}--data`)?._data;
+      const features = (data?.geojson ?? data)?.features ?? [];
+      const withId = features.find((f) => f.properties && 'osm_id' in f.properties);
+      return withId ? { type: typeof withId.properties.osm_id, value: String(withId.properties.osm_id) } : null;
+    }, id);
+    check('a long (INT64) column never reaches the map as a raw BigInt',
+      Boolean(sample) && sample.type !== 'bigint' && (sample.type === 'number' || sample.type === 'string'),
+      sample ? `osm_id: ${sample.type} = ${sample.value}` : 'no drawn feature carried osm_id');
 
     // Schema evolution across time travel: a rename that kept its field id,
     // and a column dropped.

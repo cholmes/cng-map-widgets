@@ -1092,7 +1092,7 @@ fetched lazily from pinned esm.sh URLs the first time a table is opened.
 import { openIcebergTable } from '@cngeo/stac';
 
 const table = await openIcebergTable(
-  'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v4.metadata.json',
+  'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/snapshots_basic/metadata/v6.metadata.json',
 );
 
 table.formatVersion;        // 3
@@ -1157,7 +1157,7 @@ import { resolveIcebergInput, layersFromCollection } from '@cngeo/stac';
 (await resolveIcebergInput(CATALOG_URL)).tables.length;   // 7
 // A bare table FOLDER -> its current metadata file, from metadata/version-hint.text
 // (an integer for a Hadoop-style writer, a UUID for DuckDB).
-(await resolveIcebergInput(TABLE_ROOT)).tables[0].url;    // '…/metadata/v10.metadata.json'
+(await resolveIcebergInput(TABLE_ROOT)).tables[0].url;    // '…/metadata/v11.metadata.json'
 // A metadata.json -> itself.
 (await resolveIcebergInput(METADATA_URL)).kind;      // 'table'
 ```
