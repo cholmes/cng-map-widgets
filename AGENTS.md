@@ -1495,7 +1495,7 @@ objects with no upload (measured: a 5-file table folder drew all 87 features
 with zero requests for the table's own files). It has a hidden
 `<input type="file">` and a hidden `<input type="file" webkitdirectory>`,
 which are the only drop paths browser automation can drive
-(`examples/iceberg-viewer/verify.mjs`, 50 checks).
+(`examples/iceberg-viewer/verify.mjs`, 51 checks).
 
 Hard rules:
 
@@ -2305,7 +2305,7 @@ node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned fr
                                       # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
-node examples/iceberg-viewer/verify.mjs 8000    # recipe 10 + the working copy: 50 checks, live Iceberg tables
+node examples/iceberg-viewer/verify.mjs 8000    # recipe 10 + the working copy: 51 checks, live Iceberg tables
 
 # Starts its own server; needs no running serve.py. The File System Access
 # path -- the one `npm test` cannot reach, because no Node runtime has a

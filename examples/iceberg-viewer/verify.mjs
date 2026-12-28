@@ -189,6 +189,22 @@ try {
     check('every one of those answers is exact, taken from the copy itself',
       local.panned < local.home && local.filtered > 0 && local.filtered < local.home && local.cleared === local.home,
       `${local.home} in view at home, ${local.panned} over Switzerland, ${local.filtered} matching id contains "107", ${local.cleared} again once cleared`);
+    // Two panels, one number. The layer panel re-renders its note on a
+    // manager `note` event, which a locally filtered copy is the only thing
+    // that emits on its own -- without that it showed the count from before
+    // the filter beside a panel showing the one after it.
+    const notes = await page.evaluate(async (layerId) => {
+      window.DEMO.setFilter({ column: 'id', op: 'contains', value: '107' });
+      await new Promise((r) => setTimeout(r, 200));
+      const view = window.DEMO.copy(layerId).view.count;
+      const panel = window.DEMO.panelNote();
+      window.DEMO.clearQuery();
+      return { view, panel };
+    }, id);
+    check('the layer panel\'s note follows a local filter, with the same number',
+      notes.panel.some((n) => n.includes(notes.view.toLocaleString())),
+      `${notes.view.toLocaleString()} in view; the panel says "${notes.panel.join(' | ')}"`);
+
     check('a sort really reorders what is drawn, locally',
       local.descending.length === 3 && local.ascending.length === 3 && String(local.descending[0]) > String(local.ascending[0]),
       `descending starts ${local.descending.join(', ')}; ascending starts ${local.ascending.join(', ')}`);

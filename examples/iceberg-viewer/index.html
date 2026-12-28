@@ -486,6 +486,8 @@ try {
       ops: [...filterOp.options].map((o) => o.value),
     }),
     updateCopy: () => updateButton.click(),
+    /** What the LAYER PANEL shows under a row -- the third-party panel's own DOM. */
+    panelNote: () => [...document.querySelectorAll('.cng-layer-note')].map((n) => n.textContent),
     /**
      * Re-read for the current view whatever the button is offering. The
      * button is deliberately not offered for a copy of a WHOLE table (it
