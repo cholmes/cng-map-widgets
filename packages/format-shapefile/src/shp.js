@@ -4,6 +4,8 @@
 // per-record header are BIG-endian int32; everything else (version, shape
 // type, bounding boxes, part indices, point coordinates) is LITTLE-endian.
 
+import { CngError } from '@cngeo/spec';
+
 export const SHAPE_TYPE = { Point: 1, PolyLine: 3, Polygon: 5, MultiPoint: 8 };
 
 /** Shapefile has exactly one shape type per file; these are the only
@@ -16,7 +18,14 @@ export function shapeFamilyOf(geojsonType) {
   if (geojsonType === 'LineString' || geojsonType === 'MultiLineString') return 'PolyLine';
   if (geojsonType === 'Point') return 'Point';
   if (geojsonType === 'MultiPoint') return 'MultiPoint';
-  throw new Error(`@cngeo/format-shapefile: unsupported geometry type "${geojsonType}"`);
+  // Coded, like the mixed-family refusal beside it: AGENTS.md's rule is
+  // that `code` is the API, and a bare Error out of `writeBatch` reaches
+  // a caller's `isCngError` check as nothing it can switch on.
+  throw new CngError(
+    `@cngeo/format-shapefile: a Shapefile has no shape type for "${geojsonType}" geometry (GeometryCollection and the Z/M variants among them). Use GeoPackage or GeoParquet for this result.`,
+    'FORMAT_CAPABILITY',
+    { context: { geometryType: geojsonType } },
+  );
 }
 
 /** Shoelace signed area; positive = counter-clockwise in standard (y-up) orientation. */
@@ -167,7 +176,43 @@ export function buildShapeRecordContent(shapeType, geometry) {
   if (shapeType === SHAPE_TYPE.MultiPoint) return buildMultiPointRecord(geometry.coordinates);
   if (shapeType === SHAPE_TYPE.Polygon) return buildPartsRecord(shapeType, polygonRingsForShapefile(geometry));
   if (shapeType === SHAPE_TYPE.PolyLine) return buildPartsRecord(shapeType, linePartsFor(geometry));
-  throw new Error(`@cngeo/format-shapefile: unsupported shape type ${shapeType}`);
+  throw new CngError(`@cngeo/format-shapefile: unsupported shape type ${shapeType}`, 'FORMAT_CAPABILITY', { context: { shapeType } });
+}
+
+/** The .shp/.shx file header, 100 bytes. `fileLengthBytes` and
+ *  `overallBbox` are known only once every record has been seen, which is
+ *  why the streaming writer spools the body and calls this at `close()`.
+ * @param {number} shapeType
+ * @param {number} fileLengthBytes
+ * @param {readonly [number, number, number, number]|null} overallBbox
+ * @returns {Uint8Array} */
+export function shpHeader(shapeType, fileLengthBytes, overallBbox) {
+  const buf = new Uint8Array(100);
+  writeHeader(buf, shapeType, fileLengthBytes, overallBbox ?? [0, 0, 0, 0]);
+  return buf;
+}
+
+/** The 8-byte record header that precedes a shape record's content in
+ *  .shp: a 1-based record number and the content length in 16-bit words,
+ *  both big-endian.
+ * @param {number} recordNumber @param {number} contentBytes */
+export function shpRecordHeader(recordNumber, contentBytes) {
+  const buf = new Uint8Array(8);
+  const view = new DataView(buf.buffer);
+  view.setInt32(0, recordNumber, false);
+  view.setInt32(4, contentBytes / 2, false);
+  return buf;
+}
+
+/** One .shx entry: the record's byte offset in .shp and its content
+ *  length, both in 16-bit words, both big-endian.
+ * @param {number} shpByteOffset @param {number} contentBytes */
+export function shxRecord(shpByteOffset, contentBytes) {
+  const buf = new Uint8Array(8);
+  const view = new DataView(buf.buffer);
+  view.setInt32(0, shpByteOffset / 2, false);
+  view.setInt32(4, contentBytes / 2, false);
+  return buf;
 }
 
 /**

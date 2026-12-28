@@ -12,29 +12,44 @@ const RASTER_ZARR_TYPES = /tiff|cog|cloud-optimized|zarr|hdf5|netcdf|pmtiles|mbt
 
 /**
  * @param {import('./types.js').DatasetDescriptor} descriptor
- * @param {{ fetch?: typeof fetch, signal?: AbortSignal }} [options]
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object }} [options]
+ *   `collectionDocument`, when given, is used in place of fetching
+ *   `descriptor.source.url` -- the documented seam for a caller (a page, a
+ *   widget) that already has the collection JSON in memory, e.g. because it
+ *   built this very `descriptor` from one with `descriptorFromCollection()`.
+ *   When it is NOT given and a fetch turns out to be necessary, the fetched
+ *   document is written back onto `options.collectionDocument` as a side
+ *   effect, so a caller that goes on to enumerate this same collection's
+ *   partitions (a `stac-items`/`enumeratePartitions` call right after this
+ *   one, as `planRequest`/`describeDataset` both do) can forward that same
+ *   object instead of fetching the collection a second time for that
+ *   purpose. Pass a fresh `options` object per call if that side effect is
+ *   unwanted.
  * @returns {Promise<import('./types.js').DatasetDescriptor>}
  */
 export async function resolveDataset(descriptor, options = {}) {
   if (descriptor.source.kind !== 'portolan-collection') return descriptor;
-  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
-  let res;
-  try {
-    res = await fetchImpl(descriptor.source.url, { signal: options.signal });
-  } catch (cause) {
-    throw new CngError(`Couldn't fetch collection JSON: ${descriptor.source.url}`, 'DATASET_UNRESOLVED', { cause });
-  }
-  if (!res.ok) {
-    throw new CngError(`Collection fetch failed: HTTP ${res.status}`, 'DATASET_UNRESOLVED', {
-      context: { status: res.status, url: descriptor.source.url },
-      retryable: res.status >= 500 || res.status === 429,
-    });
-  }
-  let collection;
-  try {
-    collection = await res.json();
-  } catch (cause) {
-    throw new CngError('Collection JSON did not parse.', 'DATASET_UNRESOLVED', { cause });
+  let collection = options.collectionDocument;
+  if (collection === undefined) {
+    const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    let res;
+    try {
+      res = await fetchImpl(descriptor.source.url, { signal: options.signal });
+    } catch (cause) {
+      throw new CngError(`Couldn't fetch collection JSON: ${descriptor.source.url}`, 'DATASET_UNRESOLVED', { cause });
+    }
+    if (!res.ok) {
+      throw new CngError(`Collection fetch failed: HTTP ${res.status}`, 'DATASET_UNRESOLVED', {
+        context: { status: res.status, url: descriptor.source.url },
+        retryable: res.status >= 500 || res.status === 429,
+      });
+    }
+    try {
+      collection = await res.json();
+    } catch (cause) {
+      throw new CngError('Collection JSON did not parse.', 'DATASET_UNRESOLVED', { cause });
+    }
+    if (options && typeof options === 'object') options.collectionDocument = collection;
   }
   return deriveFromCollection(collection, descriptor, descriptor.source.url);
 }
@@ -135,7 +150,32 @@ function absolutize(href, baseUrl) {
   }
 }
 
+/**
+ * The published-index fields a CALLER put on the source it handed in
+ * (`indexUrl`, `indexes`, `indexNaming` -- design doc §8's explicit and
+ * opt-in discovery mechanisms), carried onto the derived source.
+ *
+ * Without this they would be silently dropped: resolving a
+ * `portolan-collection` replaces the source wholesale, and that source is
+ * the only place a caller can say "use this index for that part" for a
+ * collection whose own item documents declare none. The collection document
+ * itself is deliberately not read for any of this: a collection cannot say
+ * that every part has an index (the live 2026 Sentinel-2 item proves parts
+ * differ), so there is nothing here to derive FROM it.
+ */
+function carriedIndexFields(source) {
+  return {
+    ...(source?.indexUrl !== undefined ? { indexUrl: source.indexUrl } : {}),
+    ...(source?.indexes !== undefined ? { indexes: source.indexes } : {}),
+    ...(source?.indexNaming !== undefined ? { indexNaming: source.indexNaming } : {}),
+  };
+}
+
 function deriveSource(collection, assets, originalSource, columns) {
+  return { ...deriveSourceKind(collection, assets, originalSource, columns), ...carriedIndexFields(originalSource) };
+}
+
+function deriveSourceKind(collection, assets, originalSource, columns) {
   const hasPartition = collection['partition:scheme'] === 'hive';
 
   if (hasPartition) {

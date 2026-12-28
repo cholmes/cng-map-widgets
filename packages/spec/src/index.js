@@ -9,7 +9,7 @@
 // dependencies and makes zero network requests, so the externalize-to-CDN
 // question (§4.2) does not apply to this package at all.
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 
 export { AREA_VERSION, generateAreaId, buildArea, validateArea, toAreaDocument, fromAreaDocument } from './area.js';
 export {
@@ -29,6 +29,49 @@ export { visvalingamRingAsync, simplifyToVertexCeilingAsync } from './simplify-a
 export { yieldToMain, forEachChunked } from './yield.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from './errors.js';
 export { LAYER_SPEC, LAYER_KINDS, RENDERABLE_KINDS, validateLayerSpec, layerSlug } from './layer.js';
+// The condition model (conditions.js): a reader's query as editable rows,
+// compiled into the `where`/`area`/`spatial` of a FilterSpec. Here, not in
+// `@cngeo/extract-core`, so that one predicate vocabulary serves a query
+// panel, a scene search and a layer's default-selection rule -- see that
+// file's header for the full argument.
+export {
+  OPERATORS,
+  OPERATORS_BY_KIND,
+  CONDITION_KINDS,
+  CONDITION_ERROR_NUMBER,
+  CONDITION_ERROR_DATE,
+  CONDITION_ERROR_BBOX,
+  columnKind,
+  sridGeometryColumns,
+  filterableColumns,
+  columnsFromTableColumns,
+  columnsFromParquetSchema,
+  needsValue,
+  newCondition,
+  addCondition,
+  removeCondition,
+  patchCondition,
+  retargetCondition,
+  columnsForCondition,
+  isCompleteCondition,
+  completeConditions,
+  parseBbox,
+  validateConditions,
+  conditionColumns,
+  conditionsKey,
+  conditionToPredicate,
+  whereFromConditions,
+  compileConditions,
+  filterFromConditions,
+  describeCondition,
+  describeConditions,
+} from './conditions.js';
+// The CQL2-Text subset (cql2.js): a PUBLISHED selection rule
+// (`mosaic:default.filter`) parsed into the same predicate vocabulary a typed
+// query compiles to -- here for the same three reasons, see that file's
+// header. `where` for the engine; `conditions` for the panel, when the rule
+// is a flat AND of comparisons.
+export { CQL2_REFUSALS, parseCql2Text, describePredicate, describeWhere } from './cql2.js';
 
 // §O11: a runtime singleton guard so two different `@cngeo/spec` versions
 // loaded on one zero-build page don't silently diverge on `instanceof`

@@ -59,12 +59,17 @@ From npm: `npm i @cngeo/maplibre`.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/maplibre` src | 38 | 351.5 KiB | 106.2 KiB | **60.3 KiB** | was ≤ 8 KB min+gz |
+| `@cngeo/maplibre` src | 42 | 445.3 KiB | 135.9 KiB | **72.9 KiB** | was ≤ 8 KB min+gz |
 | `vendor/deck-stack.js` (deck.gl + deck.gl-raster) | 1 | 1.43 MiB | **0.43 MiB** | — | — |
 
-Measured 2026-11-25. The budget was set when this package was one control;
-it is now five controls, a layer manager and four renderers, and a page that
-uses only `GeocoderControl` still downloads all 60 KiB (the design doc's §4.5
+Measured 2026-12-14, after the seamless raster layer. The stripped column
+went *down* while the package gained three files: re-measuring the unchanged
+code by the stated method gives 67.8 KiB, so the 79.2 KiB recorded here
+earlier the same day was arrived at some other way, and this row is one fresh
+measurement of all three columns. The budget was set when this package was
+one control; it is now six controls and a headless selection store, a layer
+manager and five renderers, and a page that uses only `GeocoderControl`
+still downloads all 73 KiB (the design doc's §4.5
 amendment says why that was accepted). The deck.gl bundle is fetched the
 first time a COG or a timeline layer is added, and never otherwise.
 
@@ -333,9 +338,10 @@ measured weight that comparison was based on.
 
 ## Layers
 
-A layer stack for a map: styled vector tiles, COGs, GeoJSON, Apache Iceberg
-tables and timelines in one ordered list, with a panel to drive it. Working
-example: [`examples/layers-demo`](../../examples/layers-demo/index.html).
+A layer stack for a map: styled vector tiles, server-rendered XYZ raster
+tiles, COGs, GeoJSON, Apache Iceberg tables and timelines in one ordered
+list, with a panel to drive it. Working example:
+[`examples/layers-demo`](../../examples/layers-demo/index.html).
 
 ```js
 import { LayerManager, LayerControl, urlAddProvider } from '@cngeo/maplibre';
@@ -416,8 +422,11 @@ shows nothing in a browser without `EXT_texture_norm16` and nothing reports
 it (`deckSupport()` tells you whether the browser has either). Stretches and band composites are imagery work
 for a later phase.
 
-**What draws what.** `pmtiles-vector` and `geojson` are MapLibre style
-layers. A `geojson` layer given a `source.url` is **fetched by the renderer**
+**What draws what.** `pmtiles-vector`, `raster-tiles` and `geojson` are
+MapLibre style layers. `raster-tiles` is a server-rendered XYZ tileset as a
+plain MapLibre raster source — the cheapest renderer here, and the one a
+tile service's mosaic needs: no deck.gl, no reprojection, the service's own
+`tileSize` (256 unless it says otherwise) and its own attribution. A `geojson` layer given a `source.url` is **fetched by the renderer**
 and the parsed document becomes the source's `data`: handed to MapLibre as a
 URL, a 404 or an HTML error page is reported only as a map `error` event, and
 the layer sat in the list as `ready` with nothing drawn. A bad response or a
@@ -451,6 +460,32 @@ gives the proj4 string, or `null`. A CRS outside those families still goes to
 epsg.io; to avoid that, define it yourself before adding the layer —
 `deck.proj4.defs('EPSG:2154', '…')`, or `deck.registerProjection(2154, wktOrProjjson)`.
 
+**A COG with more than 8 bits a sample is given a display range.**
+deck.gl-raster infers how to draw a file from its own TIFF tags, and a uint16
+band becomes an `r16unorm` texture — the shader reads DN / 65535. A 2016
+DigitalGlobe panchromatic scene in OpenAerialMap holds digital numbers around
+450–1200, under 2% of that: black, on a layer that reports `ready` and whose
+tiles all load. So the `cog` renderer finds a range, in this order, and
+appends a `linearRescale` stage after everything deck.gl inferred (the nodata
+test and the colour expansion still run first):
+
+1. `spec.source.rescale`, `[min, max]` in the file's own digital numbers —
+   what `@cngeo/stac`'s `layerSpecFor` puts there when the publisher declares
+   `raster:bands[].statistics`. Nothing is read to learn it.
+2. Otherwise the image's own pixels: the 2nd–98th percentile of **one tile of
+   its smallest overview** (`stretchFromArray`), which for a 19,584-px scene
+   is a single 306-px tile. Per-scene, measured, and said on the layer
+   (`entry.note`, shown under its row in the panel): *"Shown at 508–1010
+   (2nd–98th percentile of 93,636 pixels of its smallest overview)"*.
+
+An 8-bit file is left exactly as deck.gl drew it — nothing read, nothing
+stretched, nothing said — and so is one with no overviews, one whose sample
+is wider than 16 bits, or one whose overview is all nodata: each says so on
+the layer instead of being guessed at. The stretch rides on a private hook of
+deck.gl-raster 0.10 (`_renderTileCallback`); a version that renames it draws
+the file as it would have anyway, and `cogSupportsStretch(deck)` is the probe
+that notices.
+
 **Decoding survives a strict CSP.** Tiles are decompressed in web workers,
 which the prebuilt bundle starts from a Blob URL. A page whose
 Content-Security-Policy does not allow `blob:` in `worker-src` cannot start
@@ -476,6 +511,15 @@ A keyboard move rebuilds the panel's rows, so focus is put back on the row it
 was on. That request is dropped the moment it is honoured, or the moment the
 person clicks or focuses something else — a click into another control's text
 box keeps the caret it was given.
+
+**Every row that knows where it is also carries a "zoom to"**
+(`.cng-layer-zoom-btn`, named `Zoom to <layer>`), from the layer's declared
+`bbox` through `fitAreaBounds` — the menu's zoom is behind a right-click and
+most people never find it, and for a stack of imagery scenes "show me that
+one" is the commonest thing to want. A layer with no extent (a `geojson`
+fetched by URL, a timeline) gets no button rather than a dead one. The
+buttons are put back after every rebuild of the rows, which the panel does
+whenever anything changes.
 
 `addProviders` are what the Add button offers.
 `urlAddProvider({ layersFromCollection })` accepts a `collection.json`,
@@ -508,7 +552,7 @@ rule (`.cng-timeline.is-dark`), so it also beats the one-class host rule
 above. To re-colour a timeline that asks for a theme, say so as precisely:
 `.cng-timeline.is-dark { --cng-bg: … }`.
 
-### `new ImagerySearchControl({ search, manager, area?, time?, limit?, collapsed? })`
+### `new ImagerySearchControl({ search, manager, area?, time?, limit?, addAllMax?, collapsed?, fitPadding?, fitMaxZoom? })`
 
 Find imagery scenes and add them to the map. A panel with where to search,
 a date range, the property filters the collection offers, an order and
@@ -554,6 +598,28 @@ that one. The host owns it: call `search.close()` when you are done with it.
   panel's status line, named. Removing a still-loading layer from the layer
   panel is not a failure, and leaves the card addable again rather than
   "Added" over an empty map.
+- **Every "add" and "zoom to" is one of two model primitives**, so the card,
+  the map and "Add all" cannot drift apart:
+  - **The add icon shows the state and is a toggle.** A plus for "not on the
+    map", a tick (`aria-pressed="true"`) for "on it"; clicking a scene that
+    is already added takes it off. Only *adding* is `aria-disabled` — still
+    focusable, so clicking it does not throw focus to `<body>`.
+  - **One click anywhere on a card** adds or removes it; **a double click
+    zooms to it**; a **magnifier icon** on the card does the same from the
+    keyboard. The single click waits `CLICK_DELAY_MS` (250) to see whether a
+    second one follows, and the second (`event.detail > 1`) is left to the
+    `dblclick` handler, so the two never both fire. A double click on one of
+    the two ICONS is two presses of that icon and never a zoom — pressing a
+    toggle twice leaves it where it started, and the map stays put.
+  - **A click on a footprint** does what that scene's card would do, for
+    whichever scene is highest in the list of results at that point
+    (`model.topOf`). Hovering highlights the same one, so what is highlighted
+    is always what a click would act on.
+  - **Add all** runs down the top of the list, one scene at a time, up to
+    `addAllMax` (default 10 — each `cog` layer opens a file of its own and
+    keeps reading tiles, and "all" of a 200-scene answer is not a thing to
+    hand a browser). The button becomes its own Stop while it runs, and
+    stopping keeps what already landed.
 - **Footprints** are one GeoJSON source and two style layers
   (`cng-layer-imagery-footprints--fill` / `--line`), kept just above the
   layer stack and below the labels — so they stay visible over an image you
@@ -585,11 +651,15 @@ and the panel itself is checked in a real browser by
 Everything from a remote document reaches the panel as text; a thumbnail is
 shown only from an `http(s)` URL, lazily.
 
-**Without the panel.** `createImagerySearchModel({ search, manager })` is the
-same state with no DOM — `setArea`, `setTime`, `setFilter`, `setSort`, `run`,
-`cancel`, `hover`, `add`, `on('change')`, `destroy` — for a host with its own
-UI. `footprintsGeoJson(scenes, hoveredId)` and `areaFromBounds([w, s, e, n])`
-are exported too.
+**Without the panel.** `createImagerySearchModel({ search, manager, fit?, addAllMax? })`
+is the same state with no DOM — `setArea`, `setTime`, `setFilter`, `setSort`,
+`run`, `cancel`, `hover`, `add`, `remove`, `toggle`, `focus`, `topOf`,
+`addAll`, `cancelAddAll`, `on('change')`, `destroy` — for a host with its own
+UI. The model holds no map: `focus(sceneId)` resolves the scene's boxes and
+hands them to the `fit` you pass in (the panel passes `fitAreaBounds`), and
+reports `false` when there was nothing to move to.
+`footprintsGeoJson(scenes, hoveredId)`, `sceneBboxes(scene)` and
+`areaFromBounds([w, s, e, n])` are exported too.
 
 **Drawing something of your own just above the stack.** Add your style
 layers before `manager.anchor()` (the layer the stack sits below), then
@@ -601,6 +671,62 @@ the stack is slotted under your layers instead. Declare again after
 `map.setStyle()`; `setTopLayers([])` lets go — and an owner that lets go
 keeps its place in the order, so declaring again does not put it above
 someone who declared later.
+
+### `new QueryBuilderControl({ columns?, conditions?, title?, help?, collapsed?, onRun?, onClear? })`
+
+Rows of a column, an operator and a value, which all must hold. Every
+decision about the query — which columns are offered, which operators each
+kind takes, which rows are finished, what is wrong with a value, what the
+conditions compile to — belongs to [`@cngeo/spec`'s condition
+model](../spec/README.md#the-condition-model); this control is the DOM.
+
+It deliberately does **not** run the query. A query needs a dataset, an
+engine, a cache and somewhere to put the rows; the host owns all four. The
+panel emits `run`, the host answers with `setStatus` / `setBusy`.
+
+```js
+import { queryRows, filterFromConditions, columnsFromParquetSchema, filterableColumns } from '@cngeo/extract-core';
+import { QueryBuilderControl } from '@cngeo/maplibre';
+
+const control = new QueryBuilderControl({ title: 'Query' });
+map.addControl(control, 'top-left');
+control.setColumns(filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn })));
+
+control.on('run', async (conditions) => {
+  control.setBusy(true);
+  // One compile: `filterFromConditions` returns the `warnings` and
+  // `unsupported` that `setCompileNotice` reads.
+  const compiled = filterFromConditions(conditions, { bbox: covering, geometryColumn, limit: 200 });
+  control.setCompileNotice(compiled);
+  const { filter, area } = compiled;
+  const { rows } = await queryRows(dataset, area, filter, { geometry: 'geojson' });
+  control.setStatus(`Matched ${rows.length} rows.`);
+  control.setBusy(false);
+});
+control.on('clear', () => { /* the reader emptied it */ });
+```
+
+| member | notes |
+|---|---|
+| `setColumns(columns)` | Offer another file's columns. Passed through `filterableColumns`, so a geometry in another CRS or a struct is never offered. A row naming a column this file lacks is kept and still shown. |
+| `setConditions(list)` / `conditions` / `completeConditions` | The rows. `completeConditions` is what a run reads. |
+| `on('run' \| 'clear' \| 'change', fn)` | Returns an unsubscribe. `run` carries the complete conditions. |
+| `run()` | What the Run button does: validate, then emit. Returns whether it emitted. An invalid row is named instead, and focus moves to the box that is wrong. |
+| `setStatus(text \| { tone, line })` / `setBusy(busy)` | What the panel says under the buttons; `busy` disables Run and says "Running…". |
+| `setCompileNotice(compiled)` | Say, in words, whatever `compileConditions` could not do — an unsupported operator, a LIKE wildcard, a rounded integer. `null` clears it. |
+| `compileNotice(compiled)` / `validationNotice(problem)` / `OPERATOR_LABELS` | The same wordings, exported, for a host that says them somewhere else. |
+
+The column picker is a plain `<select>`, not the combobox `GeocoderControl`
+builds: a combobox earns its ARIA when the list is a ranked search over
+thousands of rows, and a file's columns are a short fixed list that a screen
+reader and a phone keyboard already handle best. A value keystroke never
+rebuilds its row, so the caret and an IME survive; a column or operator
+change does rebuild (both the operator list and the kind of value box follow
+from the column) and focus is put back where it was. Buttons carry
+`data-cng-action="add" | "run" | "clear"`, so automation finds them by what
+they do rather than by their label.
+
+Live in [`examples/parquet-query`](../../examples/parquet-query/).
 
 ### `new CatalogSearchControl({ index, manager, limit?, collapsed?, useView?, title? })`
 
@@ -804,7 +930,7 @@ layers). `pmtilesChunkFormat()` is exported as the example.
 An Apache Iceberg table on the map, and a panel to open one and travel
 through its snapshots. Working example:
 [`examples/iceberg-viewer`](../../examples/iceberg-viewer/index.html), checked
-against the live iceberg-go fixtures by its `verify.mjs` (25 checks).
+against the live iceberg-go fixtures by its `verify.mjs` (45 checks).
 
 ```js
 import { LayerManager, LayerControl, IcebergControl, icebergAddProvider } from '@cngeo/maplibre';
@@ -893,6 +1019,84 @@ input.
 `icebergAddProvider(control)` opens the panel, the shape
 `catalogAddProvider` already has. `icebergAddProvider()` with no control
 builds a small form of its own, for a page with no Iceberg panel.
+
+### `createSelectionStore(options?)`
+
+One model of *which rows of this collection are we talking about*, for every
+view that shows them. A query panel, a scene search, a slice switcher and a
+layer that draws the result all read and write this one object, so they
+cannot disagree — the "one query core, many linked views" half of the
+seamless-raster design.
+
+```js
+import { createSelectionStore, QueryBuilderControl } from '@cngeo/maplibre';
+import { seamlessTiers } from '@cngeo/stac';
+
+const plan = await seamlessTiers(collection, { baseUrl });
+const store = createSelectionStore({
+  conditions: plan.selection.conditions,      // the publisher's own default selection
+  sliceProperty: plan.mosaic.sliceProperty,
+  covering: { kind: 'struct', column: 'bbox' },
+});
+
+store.bindQueryBuilder(queryControl);    // the panel edits the conditions, both ways
+store.bindImagerySearch(searchModel);    // the window and the hover, both ways
+store.where();                           // the compiled Predicate rows, base rule included
+store.filter().filter;                   // the whole FilterSpec: where + area + time + columns
+```
+
+- **The reader's conditions AND onto the publisher's rule, they do not
+  replace it.** That is `filterFromConditions({ base })` from
+  [`@cngeo/spec`](../spec/README.md#the-condition-model), and this store is
+  what uses it; the base is the collection's `mosaic:default.filter` and the
+  slice test.
+- One compile. `where()`, `filter()` and `describe()` all come from the same
+  call, so what a panel says a reader is looking at is what was run.
+- `setSlice()` clears the picked scene: a scene belongs to the slice it was
+  found in.
+- `on('change', (state, what) => …)` says *what* changed — `conditions`,
+  `slice`, `area`, `time`, `scene`, `hovered`, `columns` — so a view that
+  only cares about the hover does not re-read a file. `key()` changes only
+  when the answer would.
+- `setTable({ covering, geometryColumn })` when a file's footer has been
+  read: `is within box` compiles to comparisons on the covering, and without
+  one it is honestly `unsupported` rather than quietly approximated.
+
+### `createSeamlessRasterLayer({ map, manager, plan, store, search, … })`
+
+The ladder from [`seamlessTiers`](../stac/README.md#seamlesstiers), on a map.
+Working example:
+[`examples/seamless-raster`](../../examples/seamless-raster/index.html).
+
+```js
+const layer = createSeamlessRasterLayer({ map, manager, plan, store, search });
+layer.on('change', () => {
+  indicator.textContent = layer.state.showing.line;        // 'Showing source data: 3 images…'
+  indicator.classList.toggle('is-source', layer.state.showing.source);
+  links.replaceChildren(...layer.state.items.map(sceneLink));   // one link per scene drawn
+});
+await layer.start();
+```
+
+- It owns the tier swap: at every view it works out which rungs are in play
+  and adds or removes them through the `LayerManager`. Layers a reader added
+  themselves are never touched — the ones it owns are prefixed
+  `cng-seamless:<plan id>:`.
+- **One read serves both the footprint and the item tier**, keyed on the
+  selection, the rounded viewport and the zoom floor. Panning inside a view
+  that has been answered reads nothing.
+- The budget is enforced on the read's **plan**, which arrives before any
+  row: over the cap, the read is cancelled, `state.refused` says in words
+  what was asked for, and nothing is drawn. The cost of a refusal is the
+  file's footer.
+- `state.showing` is the indicator's text and whether it is the source data
+  — the latter only when the items' own pixels are on the map.
+  `state.items` carries, per scene, the id, the title, the layer it was
+  drawn as, and a link to the scene itself.
+- `slices()` is a switcher's model, and says whether choosing another slice
+  needs the host to fetch another collection (for a series it does: the
+  slice IS the collection). `setPlan(next)` swaps one for another and takes
+  the old tiers off.
 
 ### Loaders
 

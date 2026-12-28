@@ -6,7 +6,7 @@
 // directly; dependencies on hyparquet/hyparquet-writer are loaded lazily
 // from pinned CDN URLs (see src/cdn.js), never bundled in.
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 
 export { resolveDataset, descriptorFromCollection, collectionDownloadSupport, attributionFromCollection } from './dataset-resolve.js';
 export { CDN, loadHyparquet, loadHyparquetWriter, setHyparquetModules, clearHyparquetModules } from './cdn.js';
@@ -16,16 +16,71 @@ export { memorySink, blobSink, streamSink, fileSystemSink, autoSink } from './si
 export { createHyparquetEngine, HYPARQUET_ENGINE_ID, DEFAULT_MAX_CONCURRENT_REQUESTS } from './engine-hyparquet.js';
 export { createGeoJsonFormat } from './formats/geojson.js';
 export { createGeoParquetFormat } from './formats/geoparquet.js';
-export { defaultCeiling, effectiveCeiling, memoryFactorOf, requirementsOf, UNBOUNDED_BYTES, MEMORY_BUDGET_DEFAULT } from './ceiling.js';
+export { defaultCeiling, effectiveCeiling, memoryFactorOf, maxOutputBytesOf, requirementsOf, UNBOUNDED_BYTES, MEMORY_BUDGET_DEFAULT } from './ceiling.js';
 export { evaluatePredicate, evaluateWhere, getPath } from './predicate.js';
+// The condition model. It lives in `@cngeo/spec` (see that file's header for
+// why) and is re-exported here, the way `CngError` is, so a consumer that
+// knows only this package imports it from one place.
+export {
+  OPERATORS,
+  OPERATORS_BY_KIND,
+  CONDITION_KINDS,
+  CONDITION_ERROR_NUMBER,
+  CONDITION_ERROR_DATE,
+  CONDITION_ERROR_BBOX,
+  columnKind,
+  sridGeometryColumns,
+  filterableColumns,
+  columnsFromTableColumns,
+  columnsFromParquetSchema,
+  needsValue,
+  newCondition,
+  addCondition,
+  removeCondition,
+  patchCondition,
+  retargetCondition,
+  columnsForCondition,
+  isCompleteCondition,
+  completeConditions,
+  parseBbox,
+  validateConditions,
+  conditionColumns,
+  conditionsKey,
+  conditionToPredicate,
+  whereFromConditions,
+  compileConditions,
+  filterFromConditions,
+  describeCondition,
+  describeConditions,
+  // And the published half of the same model: a `mosaic:default.filter` in
+  // CQL2-Text, parsed into this package's own `Predicate` vocabulary
+  // (`@cngeo/spec`'s cql2.js).
+  CQL2_REFUSALS,
+  parseCql2Text,
+  describePredicate,
+  describeWhere,
+} from '@cngeo/spec';
 export { rowMatchesArea, bboxIntersectsAny, pointInGeometry, geometriesIntersect, geometryIntersectsArea } from './spatial.js';
 export { decodeWkbGeometry, bboxOfAnyGeometry } from './wkb-geometry.js';
 export { boundedExact, boundedRange, addBounded, sumBounded, scaleBounded, capBounded, isEstimateWide } from './bounded.js';
 export { enumeratePartitions, partitionPruneCascade, resolveMirrorPartUrl } from './partitions.js';
 export { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, predicateExcludesRowGroup, avgColumnBytesPerRow, STATS_PRUNABLE_OPS } from './prune.js';
 export { createPlanCache, partListingKey, PLAN_CACHE_MAX_ENTRIES } from './plan-cache.js';
+// `cng-pqidx/1.0` (spec-draft/parquet-sidecar.md). Exported because the
+// format is meant to have other implementations: a publisher generating one
+// (`indexFromMetadata`), a CI job validating one (`parseParquetIndex`,
+// `ParquetIndexError.reason`), a client deciding whether one can answer a
+// query (`indexCovers`), and anyone wanting the metadata object the document
+// stands for (`metadataFromIndex`). `INDEX_SPEC` is the one `spec` value a
+// 1.0 reader accepts, and what a STAC asset's `cng:index_spec` is compared
+// against. The helpers the client seam uses internally (`coverageMisses`,
+// `indexUrlForPart`, `projectionFor`) stay internal: they are how THIS
+// package wires the format in, not part of it.
+export { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, indexCovers, ParquetIndexError } from './parquet-index.js';
 export { queryRows, describeDataset } from './query.js';
+export { warmParts } from './estimate.js';
 export { remoteByteLength } from './parquet-io.js';
+export { COALESCE_DEFAULTS, resolveCoalescePolicy, coalesceRanges, plannedRequestCount, plannedWasteBytes } from './coalesce.js';
 export { CngError, CancelledError, CeilingExceededError, isCngError } from '@cngeo/spec';
 export { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate } from './raw.js';
 

@@ -1,6 +1,6 @@
 // @cngeo/maplibre -- public entry point.
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 
 export { GeocoderControl } from './geocoder-control.js';
 export { addAreaLayer } from './area-layer.js';
@@ -33,10 +33,14 @@ import { registerLayerRenderer } from './layer-manager.js';
 import { pmtilesVectorRenderer } from './renderers/pmtiles-vector.js';
 import { geojsonRenderer } from './renderers/geojson.js';
 import { cogRenderer } from './renderers/cog.js';
+import { rasterTilesRenderer } from './renderers/raster-tiles.js';
 import { timelineRenderer } from './timeline/timeline-renderer.js';
 import { icebergRenderer } from './renderers/iceberg.js';
 
 registerLayerRenderer('pmtiles-vector', pmtilesVectorRenderer);
+// A plain MapLibre raster source: no deck.gl, so a page whose collection
+// resolves to a server-rendered mosaic never fetches the deck.gl bundle.
+registerLayerRenderer('raster-tiles', rasterTilesRenderer);
 registerLayerRenderer('geojson', geojsonRenderer);
 registerLayerRenderer('cog', cogRenderer);
 // `@cngeo/stac` (and icebird, which it fetches) are loaded only when an
@@ -65,8 +69,15 @@ export { utmDefinition, registerKnownProjections, KNOWN_UTM_CODES } from './proj
 export { decodePoolFor, canStartBlobWorker } from './decode-pool.js';
 export { ImagerySearchControl, FOOTPRINTS_SOURCE, FOOTPRINTS_FILL, FOOTPRINTS_LINE } from './imagery-search-control.js';
 export { CatalogSearchControl, catalogAddProvider, KIND_LABELS, EXTENT_SOURCE, EXTENT_FILL, EXTENT_LINE } from './catalog-search-control.js';
+export { QueryBuilderControl, compileNotice, validationNotice, OPERATOR_LABELS } from './query-builder-control.js';
 export { createCatalogSearchModel, catalogStatusOf, extentsGeoJson } from './catalog-search-model.js';
 export { createImagerySearchModel, footprintsGeoJson, areaFromBounds, whereFromFilters, statusOf, defaultTimeWindow } from './imagery-search-model.js';
+// The seamless raster layer (issue #19) and the selection store every view of
+// one collection's item mirror shares (plan D4). The ladder itself is
+// `@cngeo/stac`'s `seamlessTiers`; these two put it on a map and keep the
+// query panel, the scene search and the layer in step.
+export { createSelectionStore, SELECTION_EVENTS } from './selection-store.js';
+export { createSeamlessRasterLayer } from './seamless-raster-layer.js';
 export {
   createDrawTool,
   rectangleRingFromCorners,

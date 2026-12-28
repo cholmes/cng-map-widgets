@@ -1,0 +1,633 @@
+{
+  "assets": {
+    "mirror": {
+      "file:checksum": "122022df32f3501738488d8192f88bea63ba1b01864cc9799bb6749603899b3d352d",
+      "file:size": 19978036,
+      "href": "./items.parquet",
+      "roles": [
+        "collection-mirror",
+        "metadata"
+      ],
+      "title": "STAC GeoParquet mirror of the items",
+      "description": "Every item's metadata in one stac-geoparquet file, for bulk and spatial queries without fetching thousands of item JSONs. Derived from the items; the item JSON stays normative.",
+      "type": "application/vnd.apache.parquet"
+    },
+    "overview": {
+      "file:checksum": "12200df714464b104b625ceee8a5e11e2ee7f768ad95ad60ad70916b58502c55db19",
+      "file:size": 2957937175,
+      "href": "./overview.tif",
+      "roles": [
+        "overview"
+      ],
+      "start_datetime": "2024-01-01T00:00:00Z",
+      "end_datetime": "2024-12-31T23:59:59Z",
+      "title": "Global field-probability overview 2024 (COG)",
+      "description": "The whole year mosaicked and colormapped at overview resolution, so the collection renders at global scale. 8-bit RGB, JPEG-compressed, in Web Mercator (EPSG:3857), with nodata 0 and an internal transparency mask; the colormap is documented in this collection's README.",
+      "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+    },
+    "thumbnail": {
+      "file:checksum": "1220268b409ba5dffe799cd1a27a8ee288909203212271019daa369f3e84ba3c73b7",
+      "file:size": 70762,
+      "href": "./thumbnail.webp",
+      "roles": [
+        "thumbnail"
+      ],
+      "title": "Global field-probability overview 2024",
+      "description": "Small WebP render of the 2024 overview COG, the card image for this collection.",
+      "type": "image/webp"
+    }
+  },
+  "description": "Field and boundary probability rasters for 2024: 14,593 COGs at 2.5 m, totaling 5,829,412,694,984 bytes. Each raster has two uint8 bands, field and boundary; probability equals pixel value / 255. Follow the 60 UTM-zone catalogs and their grid-zone catalogs to every item. Each item records its actual model checksum, four source mosaic IDs, projection, bounds and data destination. Field and boundary fractions are descriptive coarsest-overview measurements using uint8 >128 and >64; these are not vector extraction thresholds. Crop coverage uses the fixed 2017/2020/2024 observations; 16 unknown fractions remain null. The STAC GeoParquet mirror contains the same item metadata for bulk queries.",
+  "extent": {
+    "spatial": {
+      "bbox": [
+        [
+          -179.9342017717571,
+          -55.94573440106268,
+          179.82032488735825,
+          81.06088097321714
+        ]
+      ]
+    },
+    "temporal": {
+      "interval": [
+        [
+          "2024-01-01T00:00:00Z",
+          "2024-12-31T23:59:59Z"
+        ]
+      ]
+    }
+  },
+  "id": "ftw-raster-2024",
+  "item_assets": {
+    "data": {
+      "bands": [
+        {
+          "data_type": "uint8",
+          "description": "Field-interior probability: the model's probability that the pixel lies inside an agricultural field. probability = value \u00d7 1/255.",
+          "name": "field",
+          "raster:offset": 0,
+          "raster:sampling": "area",
+          "raster:scale": 0.00392156862745098,
+          "raster:spatial_resolution": 2.5
+        },
+        {
+          "data_type": "uint8",
+          "description": "Field-boundary probability: the model's probability that the pixel lies on a field boundary. probability = value \u00d7 1/255.",
+          "name": "boundary",
+          "raster:offset": 0,
+          "raster:sampling": "area",
+          "raster:scale": 0.00392156862745098,
+          "raster:spatial_resolution": 2.5
+        }
+      ],
+      "roles": [
+        "data"
+      ],
+      "title": "Field & boundary probabilities (COG)",
+      "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+    }
+  },
+  "keywords": [
+    "agriculture",
+    "field boundaries",
+    "Fields of the World",
+    "FTW",
+    "global",
+    "Sentinel-2",
+    "COG",
+    "probability",
+    "2024"
+  ],
+  "license": "CC-BY-4.0",
+  "links": [
+    {
+      "href": "../../catalog.json",
+      "rel": "root",
+      "title": "Fields of the World \u2014 Global Data",
+      "type": "application/json"
+    },
+    {
+      "href": "../catalog.json",
+      "rel": "parent",
+      "type": "application/json"
+    },
+    {
+      "href": "https://creativecommons.org/licenses/by/4.0/",
+      "rel": "license",
+      "title": "CC-BY-4.0",
+      "type": "text/html"
+    },
+    {
+      "href": "https://source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/",
+      "rel": "derived_from",
+      "title": "TGE Labs Sentinel-2 quarterly cloudless mosaics",
+      "type": "text/html"
+    },
+    {
+      "href": "./README.md",
+      "rel": "describedby",
+      "title": "Collection README",
+      "type": "text/markdown"
+    },
+    {
+      "href": "./AGENTS.md",
+      "rel": "agents",
+      "title": "Collection agent guide",
+      "type": "text/markdown"
+    },
+    {
+      "href": "./zone=01/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 1",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=02/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 2",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=03/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 3",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=04/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 4",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=05/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 5",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=06/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 6",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=07/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 7",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=08/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 8",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=09/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 9",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=10/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 10",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=11/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 11",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=12/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 12",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=13/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 13",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=14/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 14",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=15/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 15",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=16/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 16",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=17/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 17",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=18/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 18",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=19/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 19",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=20/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 20",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=21/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 21",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=22/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 22",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=23/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 23",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=24/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 24",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=25/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 25",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=26/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 26",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=27/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 27",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=28/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 28",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=29/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 29",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=30/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 30",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=31/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 31",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=32/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 32",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=33/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 33",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=34/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 34",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=35/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 35",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=36/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 36",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=37/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 37",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=38/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 38",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=39/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 39",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=40/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 40",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=41/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 41",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=42/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 42",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=43/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 43",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=44/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 44",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=45/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 45",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=46/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 46",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=47/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 47",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=48/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 48",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=49/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 49",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=50/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 50",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=51/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 51",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=52/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 52",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=53/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 53",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=54/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 54",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=55/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 55",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=56/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 56",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=57/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 57",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=58/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 58",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=59/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 59",
+      "type": "application/json"
+    },
+    {
+      "href": "./zone=60/catalog.json",
+      "rel": "child",
+      "title": "UTM zone 60",
+      "type": "application/json"
+    }
+  ],
+  "providers": [
+    {
+      "name": "Taylor Geospatial",
+      "roles": [
+        "producer",
+        "licensor",
+        "processor",
+        "host"
+      ],
+      "url": "https://taylorgeospatial.org/"
+    }
+  ],
+  "stac_extensions": [
+    "https://schemas.portolan-sdi.org/portolan/v0.3.0/schema.json",
+    "https://stac-extensions.github.io/projection/v2.0.0/schema.json",
+    "https://stac-extensions.github.io/raster/v2.0.0/schema.json",
+    "https://stac-extensions.github.io/file/v2.1.0/schema.json"
+  ],
+  "stac_version": "1.1.0",
+  "summaries": {
+    "gsd": [
+      2.5
+    ],
+    "proj:code": [
+      "EPSG:32601",
+      "EPSG:32602",
+      "EPSG:32603",
+      "EPSG:32604",
+      "EPSG:32605",
+      "EPSG:32606",
+      "EPSG:32607",
+      "EPSG:32608",
+      "EPSG:32609",
+      "EPSG:32610",
+      "EPSG:32611",
+      "EPSG:32612",
+      "EPSG:32613",
+      "EPSG:32614",
+      "EPSG:32615",
+      "EPSG:32616",
+      "EPSG:32617",
+      "EPSG:32618",
+      "EPSG:32619",
+      "EPSG:32620",
+      "EPSG:32621",
+      "EPSG:32622",
+      "EPSG:32625",
+      "EPSG:32626",
+      "EPSG:32627",
+      "EPSG:32628",
+      "EPSG:32629",
+      "EPSG:32630",
+      "EPSG:32631",
+      "EPSG:32632",
+      "EPSG:32633",
+      "EPSG:32634",
+      "EPSG:32635",
+      "EPSG:32636",
+      "EPSG:32637",
+      "EPSG:32638",
+      "EPSG:32639",
+      "EPSG:32640",
+      "EPSG:32641",
+      "EPSG:32642",
+      "EPSG:32643",
+      "EPSG:32644",
+      "EPSG:32645",
+      "EPSG:32646",
+      "EPSG:32647",
+      "EPSG:32648",
+      "EPSG:32649",
+      "EPSG:32650",
+      "EPSG:32651",
+      "EPSG:32652",
+      "EPSG:32653",
+      "EPSG:32654",
+      "EPSG:32655",
+      "EPSG:32656",
+      "EPSG:32657",
+      "EPSG:32658",
+      "EPSG:32659",
+      "EPSG:32660",
+      "EPSG:32701",
+      "EPSG:32702",
+      "EPSG:32704",
+      "EPSG:32705",
+      "EPSG:32706",
+      "EPSG:32707",
+      "EPSG:32708",
+      "EPSG:32712",
+      "EPSG:32715",
+      "EPSG:32716",
+      "EPSG:32717",
+      "EPSG:32718",
+      "EPSG:32719",
+      "EPSG:32720",
+      "EPSG:32721",
+      "EPSG:32722",
+      "EPSG:32723",
+      "EPSG:32724",
+      "EPSG:32725",
+      "EPSG:32728",
+      "EPSG:32730",
+      "EPSG:32732",
+      "EPSG:32733",
+      "EPSG:32734",
+      "EPSG:32735",
+      "EPSG:32736",
+      "EPSG:32737",
+      "EPSG:32738",
+      "EPSG:32739",
+      "EPSG:32740",
+      "EPSG:32741",
+      "EPSG:32742",
+      "EPSG:32743",
+      "EPSG:32747",
+      "EPSG:32748",
+      "EPSG:32749",
+      "EPSG:32750",
+      "EPSG:32751",
+      "EPSG:32752",
+      "EPSG:32753",
+      "EPSG:32754",
+      "EPSG:32755",
+      "EPSG:32756",
+      "EPSG:32757",
+      "EPSG:32758",
+      "EPSG:32759",
+      "EPSG:32760"
+    ]
+  },
+  "title": "FTW Global \u2014 Field & Boundary Probabilities 2024 (COG)",
+  "type": "Collection"
+}

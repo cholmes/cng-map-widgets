@@ -38,9 +38,14 @@ And, since 0.4.0, for **showing** published data rather than extracting it:
 Those are what exists today, not the boundary of the idea: anything that
 can consume an `Area` is a widget this library can grow.
 
-> **This is place-name and boundary lookup, not address geocoding.** You ask
-> it for "Contra Costa County" and get a polygon; you do not ask it for
-> "1600 Pennsylvania Ave" and get a point. Different problem, different data.
+> **This looks up whatever the gazetteer publishes.** Ask the geoBoundaries
+> catalog for "Contra Costa County" and you get a polygon. Ask a gazetteer
+> that publishes street addresses — the
+> [St. Louis](https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json)
+> and [Bexar County](https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json)
+> instances both do — for "2108 Blair Ave" and you get a point. **Addresses
+> came into scope in 0.5.1**, and only on that condition: the data has to be
+> in the index. Nothing here calls an API or invents a location.
 
 **Pure static. No API, no server, no build step.** Everything runs in the
 browser against object storage over HTTP range requests. The packages are plain
@@ -87,7 +92,7 @@ renders the attribution line, with zero console errors.
 
 <!-- Plain ESM, no bundler. These point at this repo's own packages/. From
      npm instead, this block is the only thing that changes: swap each line
-     for https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.4.0/src/index.js -->
+     for https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.5.0/src/index.js -->
 <script type="importmap">
 {
   "imports": {
@@ -202,13 +207,13 @@ Those URLs track whatever is on `main`. For anything you care about, pin a
 tag — same files, reproducible:
 
 ```
-https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.4.0/packages/geocoder-core/src/index.js
+https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/geocoder-core/src/index.js
 ```
 
 or the npm release, by the same CDN:
 
 ```
-https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.4.0/src/index.js
+https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js
 ```
 
 ### 3. In Node, or inside a bundler
@@ -308,13 +313,13 @@ Three ideas carry the design:
 
 | package | what it does | size (gz, comments stripped) |
 |---|---|---|
-| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 7.7 KiB |
-| [`@cngeo/geocoder-core`](packages/geocoder-core/README.md) | Manifest + index load (full or HTTP-range), prefix search, ranking with result diversity, geometry resolution → `Area`. No DOM. | 16.1 KiB |
+| [`@cngeo/spec`](packages/spec/README.md) | The `Area` contract, the `CngError` taxonomy, the condition model that compiles a reader's query into one `FilterSpec` predicate vocabulary, and pure helpers: bbox + antimeridian split, Visvalingam simplify (sync + chunked async), WKB → GeoJSON, name normalization. **No I/O, no dependencies.** | 15.0 KiB |
+| [`@cngeo/geocoder-core`](packages/geocoder-core/README.md) | Manifest or STAC-Collection + index load (full or HTTP-range), prefix search, ranking with result diversity, address matching against a gazetteer that publishes addresses, geometry resolution → `Area`. No DOM. | 16.1 KiB |
 | [`@cngeo/upload-core`](packages/upload-core/README.md) | GeoJSON file/drop/paste → the same `Area`, with every repair reported. | 4.3 KiB |
 | [`@cngeo/extract-core`](packages/extract-core/README.md) | Collection resolution, the metadata-only pruning cascade, estimates with a ceiling, streaming sinks, `geojson` + `geoparquet` writers. | 41.1 KiB |
-| [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 60.3 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
+| [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 72.9 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
 | [`@cngeo/openlayers`](packages/openlayers/README.md) | The geocoder control, outline layer and fit in OpenLayers, plus the EPSG:4326 ⇄ view-projection bridge. (The 0.4.0 widgets are MapLibre only.) | 10.6 KiB |
-| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items; and an Apache Iceberg table read over [icebird](https://github.com/hyparam/icebird). | 15.5 KiB, + icebird (310 KB as fetched) the first time a table is opened |
+| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items; the stac-mosaic reader and the seamless raster ladder; and an Apache Iceberg table read over [icebird](https://github.com/hyparam/icebird). | 22.2 KiB, + icebird (310 KB as fetched) the first time a table is opened |
 | [`@cngeo/timeline`](packages/timeline/README.md) | A timeline over chunked data, with no map library: bucket keys and axis arithmetic, the rules for which chunks a view needs, the orchestrator, a playback clock and the canvas track. Any chunk format plugs in. | 16.3 KiB |
 
 Output-format plugins. Each registers itself with its **weight declared up
@@ -337,10 +342,16 @@ And one package that is not about vectors at all:
 
 Sizes are every `.js` file under `src/`, concatenated, comments stripped,
 `gzip -9` — the honest stand-in for the minified build that does not exist
-yet — measured 2026-11-25. Only `spec` and `upload-core` are still inside the
+yet — measured 2026-11-25, except `spec`, `stac` and `maplibre`, re-measured
+2026-12-14 when the condition model, its control and the seamless raster
+ladder landed in them (the other rows have not been re-measured since, and
+some have grown). The `maplibre` row went *down* while gaining three files:
+re-measuring the unchanged code by the method above gives 67.8 KiB, so the
+79.2 KiB recorded against it earlier the same day was arrived at some other
+way. All three rows here are one fresh measurement. Only `upload-core` is still inside the
 [design-doc §4.5 budgets](docs/design/widgets-architecture.md#45-bundle-weight-budget),
 which were set before most of this was written; the amendment there has the
-comparison. Add `hyparquet` (46.9 KiB gz) and `hyparquet-compressors` (69.1 KiB as
+comparison, `spec` included. Add `hyparquet` (46.9 KiB gz) and `hyparquet-compressors` (69.1 KiB as
 fetched) for anything that reads parquet.
 
 Each package's own README is the API reference for it. Any further directory
@@ -348,7 +359,7 @@ under `packages/` is work in flight and gets a row here once it has one.
 
 ## Examples
 
-Twelve working demos, every one driven by a Playwright script against live
+Fifteen working demos, every one driven by a Playwright script against live
 data. Open [`examples/index.html`](examples/index.html) for the gallery with
 screenshots and readable source.
 
@@ -365,6 +376,9 @@ screenshots and readable source.
 | [`imagery-search`](examples/imagery-search/) | One search panel over three collections that agree on almost nothing — Sentinel-2, NAIP, OpenAerialMap — with footprints, thumbnails and "Add to map". |
 | [`catalog-search`](examples/catalog-search/) | The Portolan registry's 6,941 collections, searched as you type by text, map area and licence; a result becomes a layer. |
 | [`timeline-firms`](examples/timeline-firms/) | Twenty-six years of fire detections as 29 chunks (yearly, a rolling week, a monthly overview): a histogram, a selection, play / pause. |
+| [`parquet-query`](examples/parquet-query/) | Build a query over a published GeoParquet or stac-geoparquet file and run it with no query server: conditions compile to the one structured predicate model, prune row groups from the file's own statistics, and land in a table and on the map. |
+| [`seamless-raster`](examples/seamless-raster/) | A whole raster collection as one map: an overview COG at low zoom, footprints read from the item mirror's bbox covering, the items' own GeoTIFFs at full resolution with a link to each scene — or, where the tile service publishes a mosaic for the collection, one XYZ source that is already seamless. |
+| [`address-search`](examples/address-search/) | Street addresses from a 786,159-row gazetteer, including house numbers that exist only inside a parcel range — with the retry rung and the interpolation arithmetic shown for every result. |
 | [`iceberg-viewer`](examples/iceberg-viewer/) | Apache Iceberg v3 tables on a map: paste a `metadata.json`, a table folder, a STAC collection or a whole catalog, then move through the snapshots — each one redraws. Drop a table folder to read it with no upload. |
 
 The quickstart and geocoder-demo carry a ⚙ **gazetteer picker** (top
@@ -378,7 +392,7 @@ an `indexUrl`, so `mountGazetteerPicker()` is the entire integration.
 
 ## The gazetteers
 
-Two live catalogs, both published as Portolan catalogs on
+Two live place-name catalogs, both published as Portolan catalogs on
 [Source Cooperative](https://source.coop/):
 
 | | geoBoundaries | Overture |
@@ -396,9 +410,30 @@ surfaces: every manifest carries an `attribution` array, it lands on
 `Area.provenance.attribution`, and the adapters render it. `estimate()` raises
 a `share-alike` warning when downloaded output inherits one.
 
+### And two that publish street addresses
+
+Both are STAC Collections declaring the
+[`gazetteer` extension](https://github.com/cholmes/stac-gazetteer) rather than
+an `index.json` manifest — `indexUrl` takes either — and both declare **no
+boundary assets at all**, which that extension exists to allow.
+
+| | St. Louis | Bexar County |
+|---|---|---|
+| collection | [`stlouis-gazetteer`](https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json) | [`bexar-gazetteer`](https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json) |
+| rows | 786,159 | 997,118 |
+| levels | 0–3 (municipality → address) | 1–3 |
+| what is in it | addresses, parcel ranges, streets, neighborhoods, wards, ZIPs, precincts, landmarks, parks, schools, POIs | addresses, streets, subdivisions, ZIPs |
+| index size | 35.7 MB (range path) | 26.5 MB (range path) |
+| addresses | one row per parcel **run** (`"2106-2110 Blair Ave"`) | one row per address |
+
+Address lookup is the same operation over the same file, and it is new in
+0.5.1 — including client-side interpolation into a parcel range, which took
+that case from **3% to 99.6%** on a 1,554-case harness. See
+[`@cngeo/geocoder-core`'s Addresses section](packages/geocoder-core/README.md#addresses).
+
 Adding a gazetteer is a data task, not a code task: satisfy
-[design doc §6](docs/design/widgets-architecture.md#6-index-file-interface) and
-pass its URL as `indexUrl`.
+[design doc §6](docs/design/widgets-architecture.md#6-index-file-interface) (or
+the `gazetteer` extension) and pass its URL as `indexUrl`.
 
 ---
 
@@ -437,6 +472,7 @@ Then, with the server running:
 ```bash
 node examples/quickstart/verify.mjs 8000       # the README quickstart, live
 node examples/geocoder-demo/verify-live.mjs 8000
+node examples/address-search/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
 node examples/firms-explorer/verify.mjs 8000
 node examples/s2-footprints/verify.mjs 8000
@@ -475,7 +511,12 @@ Verified working, against live published data, as of 2026-11-12:
   dedupe and viewport boost, `select()` at ADM0/1/2 including the
   `geometry_ref` fast path and the ADM0 join-on-country special case,
   progressive display→full upgrade, two-wave search against a
-  `prominent_index`.
+  `prominent_index`. **Since 0.5.1 (2026-12-13):** address matching against a
+  gazetteer that publishes addresses — parcel-range interpolation, alias
+  folding, directional and suffix retries, relaxation-with-`suggestion` — and
+  a bbox-only `Area` from `select()` for a catalog with no boundary assets.
+  Measured 79.4% → 99.7% blended on a 1,554-case harness against the live
+  St. Louis gazetteer.
 - **`@cngeo/upload-core`** — GeoJSON read, the full repair pipeline,
   multi-feature collect, every refusal path.
 - **`@cngeo/extract-core`** — single-file, hive-partitioned and

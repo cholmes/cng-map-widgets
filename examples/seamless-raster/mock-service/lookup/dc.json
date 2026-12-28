@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "generated": "2026-12-14T00:00:00Z",
+  "by_href": {},
+  "by_raster_href": {
+    "https://data.source.coop/ftw/global-data-2e/raster/2024/items.parquet": [
+      {
+        "id": "ftw-global-data-2e/ftw-raster-2024/mosaic/data/2024",
+        "kind": "cog-mosaic",
+        "asset_key": "data",
+        "presets": [
+          "natural"
+        ]
+      }
+    ]
+  }
+}

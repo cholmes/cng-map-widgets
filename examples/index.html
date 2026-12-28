@@ -161,6 +161,30 @@
   </div>
 
   <div class="card">
+    <img class="shot" src="address-search/screenshot.png" alt="A St. Louis street map with one parcel outlined, beside a result labelled INTERPOLATED that shows which parcel range it came from." loading="lazy" />
+    <div class="body">
+      <h3><a href="address-search/index.html">address-search</a></h3>
+      <p>
+        Street addresses, from a static file. The St. Louis gazetteer is 786,159 rows in one
+        35.7&nbsp;MB sorted Parquet, read entirely by HTTP range request — and it stores one row per
+        <em>run</em> of parcels, so <code>2108 Blair Ave</code> is not a row at all and does not even
+        sort near the <code>2106-2110 Blair Ave</code> row that answers it. The client probes the
+        plausible range starts and interpolates, showing its arithmetic. Also the other retries:
+        <code>4608 Saint Louis Ave</code> (alias), <code>Skinker Blvd</code> (directional),
+        <code>Olive Blvd</code> (suffix — and <em>not</em> Olivette).
+      </p>
+      <div class="links">
+        <a href="address-search/index.html">Open demo →</a>
+        <button class="srcbtn" data-src="address-search/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/geocoder-core</span>
+        <span class="pkg">@cngeo/maplibre</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <img class="shot" src="upload-demo/screenshot.png" alt="OpenLayers map showing Fiji's two antimeridian halves plus an uploaded orange polygon." loading="lazy" />
     <div class="body">
       <h3><a href="upload-demo/index.html">upload-demo</a></h3>
@@ -349,14 +373,14 @@
   </div>
 
   <div class="card">
-    <img class="shot" src="imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail and an Add to map button." loading="lazy" />
+    <img class="shot" src="imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail, an add icon that is ticked for the scene on the map, and a zoom-to icon." loading="lazy" />
     <div class="body">
       <h3><a href="imagery-search/index.html">imagery-search</a></h3>
       <p>
         Find satellite and aerial scenes with no search server: the collection's published
         STAC-GeoParquet index is read straight from object storage, pruned by the map view, a date
-        range and properties such as cloud cover. Footprints appear on the map; one click adds a
-        scene as a layer. The same page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
+        range and properties such as cloud cover. Footprints appear on the map; one click &mdash; on a card or on a
+        footprint &mdash; adds a scene as a layer, and a double click zooms to it. The same page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
         almost nothing about how they are published.
       </p>
       <div class="links">
@@ -366,6 +390,53 @@
       <div class="pkgs">
         <span class="pkg">@cngeo/maplibre</span>
         <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/extract-core</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <img class="shot" src="seamless-raster/screenshot.png" alt="A map around Zurich where the left half shows detailed field-probability imagery from one item&#39;s own GeoTIFF and the right half the collection&#39;s flat overview, with a panel listing the three tiers and a line reading &quot;Showing source data&quot;." loading="lazy" />
+    <div class="body">
+      <h3><a href="seamless-raster/index.html">seamless-raster</a></h3>
+      <p>
+        A whole raster collection as one map. Zoom in and the ladder switches itself: the
+        collection's overview COG at low zoom, then footprints read from its item mirror &mdash;
+        the bbox covering, not the geometry column &mdash; then the items' own GeoTIFFs at full
+        resolution, with a link to each scene. Where the tile service publishes a mosaic for the
+        collection, all of that collapses to <em>one</em> XYZ source that is already seamless.
+      </p>
+      <div class="links">
+        <a href="seamless-raster/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="seamless-raster/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/extract-core</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <img class="shot" src="parquet-query/screenshot.png" alt="A map of Liechtenstein with sixteen field boundaries highlighted, a query panel reading &quot;confidence at least 98&quot;, and a table of the matching rows below the map." loading="lazy" />
+    <div class="body">
+      <h3><a href="parquet-query/index.html">parquet-query</a></h3>
+      <p>
+        Build a query over a published GeoParquet or stac-geoparquet file &mdash; a column, an
+        operator, a value &mdash; and run it with no query server and no database. The conditions
+        compile to the same structured predicate the download and scene-search paths use, so they
+        prune row groups from the file's own statistics before a row is read. The matching rows
+        land in a table and on the map.
+      </p>
+      <div class="links">
+        <a href="parquet-query/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="parquet-query/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
         <span class="pkg">@cngeo/extract-core</span>
         <span class="pkg">@cngeo/spec</span>
       </div>
@@ -408,15 +479,18 @@
     <tr><td><code>node examples/geocoder-demo/verify-live.mjs 8000</code></td><td>ADM0, ADM1 and ADM2 all resolve against the published catalog, with real network timings.</td></tr>
     <tr><td><code>node examples/geocoder-demo/verify-progressive.mjs 8000</code></td><td><code>resolution: 'both'</code> returns early and upgrades <code>filterGeometry</code> in the background.</td></tr>
     <tr><td><code>node examples/geocoder-demo/verify-upgrade-display.mjs 8000</code></td><td><code>upgradeDisplay: true</code>: the "loading full detail…" notice, <code>cancelUpgrade()</code> keeping the simplified outline, and the un-cancelled outline swap (by vertex count) with no long task over budget.</td></tr>
+    <tr><td><code>node examples/address-search/verify.mjs 8000</code></td><td>A house number that exists only inside a published parcel range resolves and interpolates, the alias/directional/suffix retries each name themselves, a plain place query needs none of them, and <code>select()</code> yields a bbox-only <code>Area</code> from a catalog with no boundary assets.</td></tr>
     <tr><td><code>node examples/upload-demo/verify.mjs 8000</code></td><td>Antimeridian search + a repaired GeoJSON upload, both drawn through the OpenLayers adapter.</td></tr>
     <tr><td><code>node examples/download-demo/verify.mjs 8000</code></td><td>estimate() then a real GeoJSON <em>and</em> GeoParquet download of FTW Liechtenstein.</td></tr>
     <tr><td><code>node examples/firms-explorer/verify.mjs 8000</code></td><td>Collection-JSON resolution, partition pruning, and a real download from a 632M-row table.</td></tr>
     <tr><td><code>node examples/s2-footprints/verify.mjs 8000</code></td><td>The ceiling refusal, <code>acceptCeiling()</code>, and the default column projection.</td></tr>
     <tr><td><code>node examples/raster-demo/verify.mjs 8000</code></td><td>A COG header read, band selection, the raster size estimate, and a real clipped GeoTIFF.</td></tr>
     <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, and the credits owed.</td></tr>
-    <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added and its pixels on the map.</td></tr>
+    <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added by a click on its card and by a click on its footprint, double-click to zoom, &ldquo;Add all&rdquo; started and stopped, and its pixels on the map.</td></tr>
     <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer.</td></tr>
+    <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, every row shown satisfying them, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
     <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>
+    <tr><td><code>node examples/seamless-raster/verify.mjs 8000</code></td><td>One raster collection as one map: the overview COG, footprints read from the item mirror's bbox covering, the items' own GeoTIFFs, and a mocked tile service whose mosaic collapses the ladder to one XYZ source &mdash; each checked as pixels and as bytes over the wire.</td></tr>
     <tr><td><code>node examples/iceberg-viewer/verify.mjs 8000</code></td><td>icebird loaded from its pinned CDN, a live Iceberg v3 table drawn from its own manifests, a snapshot picked and the map redrawn, a sample declared as one, a bare table root resolved through <code>version-hint.text</code>, a catalog walked to seven tables, and a dropped table folder read with no request for the table at all.</td></tr>
   </tbody>
 </table>

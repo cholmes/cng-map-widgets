@@ -200,6 +200,42 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
     manifest.dropped_unnamed = collection['gazetteer:dropped_unnamed'];
   }
 
+  // The address half of the extension (proposed for `gazetteer` v1.1.0,
+  // all five fields optional and additive -- a v1.0.0 Collection, which
+  // every published one is today, simply leaves all of these `undefined`
+  // and `address.js` falls back to its documented heuristics). Carried
+  // through verbatim rather than interpreted here: `loadManifest` is the
+  // shape-shifting seam, and deciding what a declaration *means* belongs
+  // in `address.js`, where it is a pure function anyone can unit test.
+  //
+  // `gazetteer:aliases` may instead be an asset reference
+  // (`{ "href": … }`, or an asset with role `gazetteer-aliases`), because
+  // a full folding table for a locale is kilobytes of JSON that has no
+  // business inflating a Collection document every client fetches. Only
+  // the resolved URL is recorded here; the fetch is the Geocoder's, and
+  // it is lazy.
+  const aliasesAsset = assetList.find((a) => hasRole(a, 'gazetteer-aliases'));
+  const declaredAliases = collection['gazetteer:aliases'];
+  if (declaredAliases && typeof declaredAliases === 'object' && typeof declaredAliases.href === 'string') {
+    manifest.aliases = { href: resolveHref(declaredAliases.href) };
+  } else if (declaredAliases !== undefined) {
+    manifest.aliases = declaredAliases;
+  } else if (aliasesAsset?.href) {
+    manifest.aliases = { href: resolveHref(aliasesAsset.href) };
+  }
+  if (collection['gazetteer:range_encoding'] !== undefined) {
+    manifest.range_encoding = collection['gazetteer:range_encoding'];
+  }
+  if (collection['gazetteer:postal_pattern'] !== undefined) {
+    manifest.postal_pattern = collection['gazetteer:postal_pattern'];
+  }
+  if (collection['gazetteer:classes'] !== undefined) {
+    manifest.classes = collection['gazetteer:classes'];
+  }
+  if (collection['gazetteer:labels'] !== undefined) {
+    manifest.labels = collection['gazetteer:labels'];
+  }
+
   if (prominentAsset) {
     manifest.prominent_index = {
       url: resolveHref(prominentAsset.href),
@@ -490,6 +526,40 @@ export function findCandidateGroups(groups, prefix) {
     candidates.push(i);
   }
   return candidates;
+}
+
+/**
+ * Read one row group whole, projected onto the canonical schema.
+ *
+ * `searchRangeIndex` above answers "which rows start with this prefix",
+ * which is the wrong question for address range matching: the row that
+ * answers "2108 Blair Ave" is `"2106-2110 blair ave …"`, whose `name_norm`
+ * starts with neither the query nor any prefix of it (see
+ * `address-search.js`). That search needs the group's rows *unfiltered*,
+ * so it can test each one against the range it encodes.
+ *
+ * Deliberately not cached here. A cache's lifetime is a session's, not a
+ * function call's, and this package already has exactly one place that
+ * owns per-session index state -- the `Geocoder` instance. See its
+ * `_readAddressRangeGroup`.
+ * @param {ReturnType<typeof openRangeIndex> extends Promise<infer T> ? T : never} handle
+ * @param {number} groupIndex
+ * @returns {Promise<object[]>}
+ */
+export async function readRangeGroup(handle, groupIndex) {
+  const { hyparquet, compressors } = await loadHyparquet();
+  const g = handle.groups[groupIndex];
+  if (!g) return [];
+  const rows = await hyparquet.parquetReadObjects({
+    file: handle.file,
+    metadata: handle.metadata,
+    rowStart: g.rowStart,
+    rowEnd: g.rowEnd,
+    compressors,
+  });
+  const { featureIdColumn, defaultSource } = handle;
+  if (featureIdColumn === 'feature_id' && defaultSource === undefined) return rows;
+  return rows.map((r) => projectRow(r, { featureIdColumn, defaultSource }));
 }
 
 /** Bounded concurrency for `searchRangeIndex`'s row-group fetches

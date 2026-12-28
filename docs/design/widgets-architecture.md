@@ -3926,7 +3926,8 @@ is what crosses the wire.** Our packages are budgets to hold, not measurements
 
 > **Amendment (2026-11-25, the map widgets).** The budgets above were set
 > before most of the code was written, and by 0.4.0 only `spec` (7.7 KiB of
-> ≤ 10) and `upload-core` (4.3 of ≤ 10) are inside theirs. Measured the same
+> ≤ 10) and `upload-core` (4.3 of ≤ 10) are inside theirs. (`spec` left its
+> budget on 2026-12-14: see the row below.) Measured the same
 > way for all (`src/**/*.js` concatenated, comments stripped, `gzip -9`,
 > 2026-11-25): `geocoder-core` 16.1 KiB (budget 15), `extract-core` 41.1
 > (30), `openlayers` 10.6 (9) — those three had drifted before the widgets —
@@ -3936,12 +3937,27 @@ is what crosses the wire.** Our packages are budgets to hold, not measurements
 > |---|---|---|---|
 > | `@cngeo/stac` | **15.5 KiB** | "≤ 6 KB, pure JSON traversal" | It is four things, two of which read parquet (through `extract-core`). The 6 KB charter was for one function. |
 > | `@cngeo/timeline` | **16.3 KiB** | — (new) | Includes the canvas track, about a third of it. |
-> | `@cngeo/maplibre` | **60.3 KiB** | "≤ 8 KB" | Five controls, a layer manager and four renderers, where there was one control. A page that uses only `GeocoderControl` still downloads all of it: the price of fewer packages, accepted (§3.1 amendment). |
+> | `@cngeo/spec` | **12.5 KiB** (2026-12-14, was 7.7) | "≤ 10 KB, bbox math, antimeridian, Visvalingam, validators. Types erase to nothing" | The condition model (`conditions.js`, #20) — a reader's query compiled into the one `FilterSpec` predicate vocabulary. It is here rather than in `extract-core` because `@cngeo/maplibre` has to reach it and does not depend on that package; the file's own header has the argument. The budget was written for "bbox math, antimeridian, Visvalingam, validators"; a shared predicate vocabulary is a fifth thing, and one every other package would otherwise copy. |
+> | `@cngeo/maplibre` | **79.2 KiB** (2026-12-14, was 60.3) | "≤ 8 KB" | Six controls, a layer manager and four renderers, where there was one control. A page that uses only `GeocoderControl` still downloads all of it: the price of fewer packages, accepted (§3.1 amendment). |
 > | deck.gl bundle (`packages/maplibre/vendor/deck-stack.js`) | **0.43 MiB** (1.43 MiB raw) | — | deck.gl core, layers, `MVTLayer`, `DataFilterExtension`, the MapLibre overlay, deck.gl-raster and its decode worker, as ONE module. Fetched the first time a COG or a timeline is drawn; never by a page that draws neither. |
 >
 > A page that shows a timeline or imagery therefore costs about two map
 > libraries more than one that does not. It is paid on first use of such a
 > layer, and stated here so nobody finds it by measuring.
+>
+> **Amendment (2026-12-14, the seamless raster ladder, issue #19).** Three
+> rows move again, and one caveat is recorded:
+>
+> | artifact | gz | was | why |
+> |---|---|---|---|
+> | `@cngeo/spec` | **15.0 KiB** | 12.5 | `cql2.js` (+2.6): a CQL2-Text parser for the subset the stac-mosaic extension requires, producing the same `Predicate` rows `conditions.js` does. It is here for the reason `conditions.js` is here — `@cngeo/maplibre` must reach it and does not depend on `extract-core`, which re-exports it — and the alternative is a second parser with a second idea of what a filter means. |
+> | `@cngeo/stac` | **22.2 KiB** | 15.5 | Six things now, not four: the stac-mosaic reader (`mosaic.js`), the tiles-service raster lookup client (`tiles-service.js`), and the tier assembly itself (`seamless.js`). All three are headless STAC-for-the-map and belong beside `imageryProfile`, which they use; none of them touches a map library. |
+> | `@cngeo/maplibre` | **72.9 KiB** | 79.2 | +3 files (a `raster-tiles` renderer, the selection store, the seamless raster layer) and the number went **down**, because the 79.2 KiB recorded here on 2026-12-14 is not reproducible by the method this section states. Re-measuring the same unchanged code gives 67.8 KiB. The row above is one fresh measurement of the current tree; the earlier figure should be read as "measured some other way", not as a 6 KiB saving. |
+>
+> No new package and no new dependency: the ladder is three files in `stac`,
+> one parser in `spec` and three in `maplibre`. The §3.1 package-grain rule
+> (a package is a dependency boundary, not a subject heading) is what decides
+> that, and it is the same argument #21 made for the condition model.
 
 **Realistic page totals** (min+gz, excluding the map library):
 
@@ -3964,6 +3980,7 @@ sentinel-2 explorer do).
 | `@cngeo/format-shapefile` | — | ~5 KB | **~5 KB — measured** (E10) | zero dependencies: hand-written `.shp`/`.shx`/`.dbf` + a STORED-only ZIP, no wasm |
 | `@cngeo/format-extras` (CSV + Esri JSON) | — | ~2 KB | **~2 KB — measured** (E10) | zero dependencies |
 | `@cngeo/format-gpkg` — sql.js path (**shipped, E10**) | 321,893 B | 17,352 B | **~339 KB — measured** (E10) | `sql.js@1.13.0`'s published `sql-wasm.wasm` + `sql-wasm.js`, `gzip -9`, plus this plugin's own ~3KB. Lighter than estimated (sql.js got smaller between the versions compared). Validated: `ogrinfo -al -so` + DuckDB's `ST_Read` read every table this plugin writes cleanly; a live FTW-Liechtenstein download round-trips end to end (`packages/format-gpkg/test/gpkg-integration.test.js`). R-tree: measured absent from sql.js's published wasm build (`CREATE VIRTUAL TABLE ... USING rtree` throws `no such module: rtree`); documented as a known gap, not required for the base GeoPackage profile. |
+| `@cngeo/format-gpkg` — OPFS/sqlite-wasm path (**shipped**, GitHub issue #3) | 406,595 B | 178,587 B | **~586 KB — measured** (2026-11-30) | `@sqlite.org/sqlite-wasm@3.54.1-build1`'s published `dist/sqlite3.wasm` + `dist/index.mjs`, `gzip -9`, plus this plugin's own ~7KB. 1.7x the sql.js path's weight, for a writer whose peak memory does not grow with the output: SQLite on the `opfs-sahpool` VFS in a dedicated worker (no COOP/COEP needed), created from the blob shim §4.4 rule 6 describes. Chosen per page by a capability probe, falling back to the sql.js row above where OPFS is unavailable. Measured (2026-12-02, medians of 3 runs in a throwaway persistent browser profile): a 1.2 GB GeoPackage writes in headless Chromium at ~228 MB/s with a working set of ~337 MB, i.e. 0.28x of the output, where the sql.js path holds ~3.1x of the output and its own ceiling refuses anything over ≈341 MiB. Peak memory per extra output byte: 0.30 for this path against 2.99 for sql.js. Throughput is ~1.3x slower than sql.js (163-228 MB/s against 229-251), not the ~4x an earlier figure here reported -- that number was measured in a Playwright ephemeral context, whose OPFS is ~3.3x slower per write than a real profile's. |
 | `@cngeo/format-gpkg` — gdal3.js path | 9,074,360 B | — | **9.07 MB — measured** (E10) | `gdal3.js@2.8.1`'s `gdal3WebAssembly.wasm`, `gzip -9`. Heavier than the original estimate's upper bound; confirms the sql.js path above as the right default. Not implemented — stays `@cngeo/format-gdal` future work for drivers neither sql.js nor Shapefile's flat-file format can reach (File Geodatabase via `OpenFileGDB`, chiefly). |
 | `terrio-js` (full) | 10,623,358 B | — | **10.6 MB — measured** (E10) | `terrio-js@0.8.0`'s published `terrio_bg.wasm`, `gzip -9`. **Works** — writes correct GeoPackage and Shapefile, validated with `ogrinfo`/DuckDB — but the heaviest candidate measured, disqualifying it from the "light path" mandate. See `experiments/e10-heavy-formats/RESULTS.md` §1. |
 | `terrio-js/core` (GeoTIFF/COG, GeoJSON, FlatGeobuf, GeoPackage, Shapefile, PMTiles/MBTiles, CRS) | 6,059,247 B | — | **6.1 MB — measured** (E10) | same source, the smallest module terrio-js offers; still 18x the sql.js path above |

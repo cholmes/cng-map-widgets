@@ -198,7 +198,11 @@ console.log('Format picker rows (before any selection):', pickerRows);
 // terms: a real byte-for-byte proof instead).
 check(pickerRows.length === FORMATS.length + 1, `format picker lists all ${FORMATS.length} decode formats plus parquet-raw (got ${pickerRows.length})`);
 const gpkgRow = pickerRows.find((r) => r.id === 'gpkg');
-check(!!gpkgRow && /loads ~339 KB on first use/.test(gpkgRow.text), `GeoPackage shows its weight before selection ("${gpkgRow?.text}")`);
+// Either payload's weight is correct here, because which one loads
+// depends on a capability probe this page has not necessarily run yet:
+// ~339 KB for the sql.js writer, ~586 KB for the OPFS one (GitHub issue
+// #3). What matters is that A weight is shown before the fetch.
+check(!!gpkgRow && /loads ~(339|586) KB on first use/.test(gpkgRow.text), `GeoPackage shows its weight before selection ("${gpkgRow?.text}")`);
 const fgbRow = pickerRows.find((r) => r.id === 'flatgeobuf');
 check(!!fgbRow && /loads ~10 KB on first use/.test(fgbRow.text), `FlatGeobuf shows its weight before selection ("${fgbRow?.text}")`);
 const shpRow = pickerRows.find((r) => r.id === 'shapefile');
@@ -265,9 +269,30 @@ for (const fmt of FORMATS) {
     // selected+downloaded -- never merely from registering the descriptor
     // or rendering the picker (already checked above against
     // beforeAnyFormatMarker; this re-checks against the per-click marker).
+    // ...for whichever SQLite build the page's capability probe chose:
+    // `sql.js` for the in-memory writer, `@sqlite.org/sqlite-wasm` for the
+    // OPFS one (GitHub issue #3). The OPFS writer `import()`s its module
+    // from inside a dedicated worker, so a request may not show in the
+    // page's network log at all -- hence the second branch asserts the
+    // picker's own "loaded" state instead of a request, and PART 2 below
+    // is what pins the sql.js URL down (it hides `navigator.storage` to
+    // force that path).
     const sqlJsRequests = networkLog.filter((r) => CDN_HOST.test(r.url) && /sql-wasm|sql\.js/i.test(r.url));
-    check(sqlJsRequests.length > 0, `sql.js was actually fetched over the real network (${sqlJsRequests.length} request(s): ${sqlJsRequests.map((r) => r.url).join(', ')})`);
-    check(sqlJsRequests.every((r) => r.time >= markerBeforeThisDownload), 'every sql.js CDN request happened AFTER GeoPackage was selected+downloaded, not before');
+    const sqliteWasmRequests = networkLog.filter((r) => CDN_HOST.test(r.url) && /@sqlite\.org/i.test(r.url));
+    const lazyRequests = sqlJsRequests.length ? sqlJsRequests : sqliteWasmRequests;
+    if (lazyRequests.length) {
+      check(true, `a SQLite wasm build was fetched over the real network (${lazyRequests.length} request(s): ${lazyRequests.map((r) => r.url).join(', ')})`);
+      check(lazyRequests.every((r) => r.time >= markerBeforeThisDownload), 'every SQLite CDN request happened AFTER GeoPackage was selected+downloaded, not before');
+    } else {
+      // The OPFS path, whose import happens in a worker: the proof that it
+      // loaded lazily is the picker, which only says "loaded" once
+      // resolveFormat() has run -- and that is asserted right after this
+      // loop for every lazy format.
+      const gpkgLoaded = await page.evaluate(
+        () => document.querySelector('#formatPicker .format-option[data-format-id="gpkg"]')?.textContent ?? '',
+      );
+      check(/loaded/.test(gpkgLoaded), `the GeoPackage plugin loaded on demand (worker-side import, picker says "${gpkgLoaded.trim()}")`);
+    }
   }
   if (fmt.id === 'flatgeobuf') {
     // Only the jsdelivr CDN fetch counts here -- the local
@@ -372,9 +397,23 @@ await loadingPage.close();
 // A fresh page (fresh module registry): intercept sql.js's CDN request so
 // resolveFormat()'s load() rejects, and verify the UI shows a distinct
 // FORMAT_LOAD_FAILED box rather than a generic/garbled error.
+//
+// Two steps, since @cngeo/format-gpkg gained its OPFS path (GitHub issue
+// #3): hide `navigator.storage` so the capability probe refuses OPFS and
+// the sql.js writer -- whose CDN URL this blocks -- is the one that loads.
+// Without that the page takes the OPFS path, fetches
+// @sqlite.org/sqlite-wasm from inside a worker instead, and succeeds.
+// (The URL for that one is blocked too, belt and braces: whether
+// Playwright's routes reach a dedicated worker's module imports is not
+// something this script should depend on.) This part therefore also
+// covers the fallback being taken at all, which no other browser check
+// in this repo does.
 console.log('\n=== FORMAT_LOAD_FAILED: clean failure display ===');
 const failPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-await failPage.route(/cdn\.jsdelivr\.net\/npm\/sql\.js/i, (route) => route.abort('failed'));
+await failPage.addInitScript(() => {
+  Object.defineProperty(navigator, 'storage', { configurable: true, value: undefined });
+});
+await failPage.route(/cdn\.jsdelivr\.net\/npm\/(sql\.js|@sqlite\.org)/i, (route) => route.abort('failed'));
 
 await failPage.goto(url, { waitUntil: 'load' });
 await failPage.waitForSelector('input[role="combobox"]', { timeout: 20_000 });

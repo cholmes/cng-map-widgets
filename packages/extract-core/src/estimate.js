@@ -4,8 +4,9 @@
 
 import { CngError } from '@cngeo/spec';
 import { resolveDataset } from './dataset-resolve.js';
-import { enumeratePartitions, partitionPruneCascade } from './partitions.js';
+import { enumeratePartitions, partitionPruneCascade, indexUrlForPart } from './partitions.js';
 import { openParquetFile } from './parquet-io.js';
+import { plannedRequestCount, plannedWasteBytes, resolveCoalescePolicy } from './coalesce.js';
 import { raceAbort, partListingKey } from './plan-cache.js';
 import { pruneRowGroupsByBBox, pruneRowGroupsByTime, pruneRowGroupsByWhere, readBytesForRowGroups, coveringPaths, avgColumnBytesPerRow } from './prune.js';
 import { resolveOutputColumns, resolveReadColumns, geometryNeededForFilter } from './columns.js';
@@ -169,7 +170,8 @@ export function inferTableFromSchema(metadata) {
  * loaded without the caller's signal, so a superseded search still leaves it
  * for the next one, and `requests` counts it only for the call that paid.
  * @param {any} src A resolved `DatasetDescriptor.source` (never `portolan-collection`).
- * @param {{ fetch: typeof fetch, signal?: AbortSignal, cache?: import('./plan-cache.js').PlanCache }} options
+ * @param {{ fetch: typeof fetch, signal?: AbortSignal, cache?: import('./plan-cache.js').PlanCache, collectionDocument?: object }} options
+ *   `collectionDocument`: forwarded to `enumeratePartitions` for a `stac-items` enumeration -- see its doc comment.
  * `key` is the cache key the listing was shared under, when it was shared at
  * all -- what a caller hands `cache.evictParts()` to throw it away.
  * @returns {Promise<{ parts: import('./types.js').DatasetPart[], requests: number, key?: string }>}
@@ -182,24 +184,168 @@ export async function listParts(src, options) {
   // source: neither is cached.
   const key = partListingKey(src);
   if (!options.cache || key === null || (Array.isArray(src.parts) && src.parts.length > 0)) {
-    return enumeratePartitions(src, { fetch: options.fetch, signal: options.signal });
+    return enumeratePartitions(src, { fetch: options.fetch, signal: options.signal, collectionDocument: options.collectionDocument });
   }
   let listedHere = false;
   const shared = options.cache.parts(key, (loadSignal) => {
     listedHere = true;
-    return enumeratePartitions(src, { fetch: options.fetch, signal: loadSignal });
+    return enumeratePartitions(src, { fetch: options.fetch, signal: loadSignal, collectionDocument: options.collectionDocument });
   });
   const en = await raceAbort(shared, options.signal, "listing the dataset's parts");
   return { parts: en.parts, requests: listedHere ? en.requests : 0, key };
 }
 
 /**
- * A file's real top-level columns, from its footer. `struct` columns carry
- * the names of their direct fields.
- * @param {{ schema: readonly { name: string, num_children?: number }[] }} metadata
- * @returns {{ name: string, struct: boolean, fields?: string[] }[]}
+ * The top-level columns a plan will need from a part's METADATA: everything
+ * it will read, plus everything the pruning cascade reads statistics from.
+ *
+ * This is design doc §9.2's coverage check: synchronous, footer-free, and
+ * computed before any request, so an index whose coverage falls short is
+ * never used (and, where the coverage is already known from the plan cache,
+ * never even fetched).
+ *
+ * `null` means "cannot be computed without reading a footer", which every
+ * caller reads as "do not use an index for this part". That happens when
+ * the descriptor does not declare its columns: `planRequest` then takes
+ * `allColumns` from the file's own schema and `inferTableFromSchema` guesses
+ * the table from it -- and guessing a table from an index's PRUNED schema
+ * could change the answer (a different geometry column, a `bbox` covering
+ * that is not there), which hard rule 4 of the format forbids outright. An
+ * index is for making a known plan cheaper, never for deciding what the
+ * plan is.
+ *
+ * The geometry column is always included even when the output does not want
+ * it: its native `GeospatialStatistics` are what prune 825 row groups to 21
+ * on the collection this feature was built for.
+ *
+ * @param {import('./types.js').DatasetTable|undefined} table a RESOLVED descriptor's table
+ * @param {import('./types.js').FilterSpec} filter
+ * @param {import('@cngeo/spec').Area|null} area
+ * @returns {string[]|null}
  */
-export function schemaColumns(metadata) {
+export function projectionFor(table, filter, area) {
+  if (!table || !Array.isArray(table.columns) || table.columns.length === 0) return null;
+  const geometryColumn = table.geometryColumn ?? 'geometry';
+  const covering = table.bbox;
+  const bboxCols = bboxColumnNames(covering);
+  const allColumns = table.columns.map((c) => (typeof c === 'string' ? c : c?.name)).filter(Boolean);
+  if (allColumns.length === 0) return null;
+  const outputColumns = resolveOutputColumns(filter.columns, allColumns, geometryColumn, bboxCols);
+  const needsGeometryForFilter = geometryNeededForFilter(area, covering, filter.spatial ?? { mode: 'intersects' });
+  const readColumns = resolveReadColumns(outputColumns, filter, table.timeColumn ?? null, bboxCols, geometryColumn, needsGeometryForFilter, table.timeInterval ?? null);
+  return [
+    ...new Set([
+      ...readColumns,
+      geometryColumn,
+      ...bboxCols,
+      ...(table.timeColumn ? [table.timeColumn] : []),
+      ...(table.timeInterval ? [table.timeInterval.start, table.timeInterval.end] : []),
+      // A `where` on a struct field (`bbox.xmin`) prunes from the struct's
+      // own leaf statistics, so it is the TOP-LEVEL column that must be covered.
+      ...(filter.where ?? []).map((w) => String(w.col).split('.')[0]),
+    ]),
+  ].filter(Boolean);
+}
+
+/**
+ * Pre-fetch, for a dataset `describeDataset`/`queryRows` has already (or is
+ * about to) list, what a later call with this exact `window` will need
+ * beyond the listing itself: for a partitioned dataset, the FOOTERS of the
+ * parts that window selects.
+ *
+ * Resolves the dataset and lists its parts exactly as `describeDataset`
+ * does (sharing `options.cache` with it costs nothing extra when both have
+ * already run); the only new work is opening footers, and only when there
+ * is a `window` to narrow by. **With no `window` (or one with neither
+ * `area` nor `time`), nothing is opened** -- blindly reading every part's
+ * footer of a 12-file listing (Sentinel-2's year partitioning) is exactly
+ * what this function exists to avoid; call it again once the window is
+ * known. A dataset of one part needs no warming either: its one footer is
+ * read by the first real query the same way regardless.
+ *
+ * A part whose footer fails to open (a timeout, a transient 5xx) is not
+ * fatal here and is not retried by this function -- it is simply not in
+ * `options.cache` afterwards, so the query that actually needs it reads
+ * the footer itself, the same as if this had never run. Nothing here
+ * rejects.
+ *
+ * @param {import('./types.js').DatasetDescriptor} dataset
+ * @param {{ area?: import('@cngeo/spec').Area|null, time?: import('./types.js').TimeFilter }} [window]
+ * @param {{ cache?: import('./plan-cache.js').PlanCache, fetch?: typeof fetch, signal?: AbortSignal, collectionDocument?: object, requestTimeoutMs?: number, columns?: string[] }} [options]
+ *   Warming without `options.cache` is wasted work: nothing opened here is kept for anything to reuse.
+ *   `columns`: the columns the search this is warming for will ask for (`filter.columns.include`).
+ *   It is what lets warming open the same thing the search will -- a part's published INDEX when
+ *   that covers the projection, its footer when it does not. Warming the wrong one of the two
+ *   throws the whole benefit away: the search then pays for the other anyway. Omit it and warming
+ *   opens footers, exactly as it did before indexes existed.
+ * @returns {Promise<{ parts: number, warmed: number }>} `warmed`: how many parts' footers this call opened
+ *   (already-cached ones included -- it is an attempt count, not a "newly fetched" count).
+ */
+export async function warmParts(dataset, window = {}, options = {}) {
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const signal = options.signal;
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
+  const { parts } = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
+  const area = window.area ?? null;
+  const time = window.time;
+  if (parts.length <= 1 || (!area && !time)) return { parts: parts.length, warmed: 0 };
+  const areaBBoxes = area ? area.bboxes : null;
+  const { selected } = partitionPruneCascade(parts, areaBBoxes, time, undefined);
+  // The same filter shape the search will build, so `projectionFor` here and
+  // in `planRequest` cannot disagree about what the search needs.
+  const filterLike = {
+    spec: 'cng-filter/1.0',
+    spatial: { mode: 'intersects' },
+    ...(time ? { time } : {}),
+    ...(options.columns ? { columns: { include: options.columns, includeBbox: true } } : {}),
+  };
+  const indexColumns = options.columns ? projectionFor(resolved.table, filterLike, area) : null;
+  await Promise.all(
+    selected.map((part) =>
+      openParquetFile(part.url, fetchImpl, {
+        signal,
+        cache: options.cache,
+        requestTimeoutMs: options.requestTimeoutMs,
+        ...(indexColumns ? { index: indexUrlForPart(part, resolved.source), indexColumns } : {}),
+      }).catch(() => {}),
+    ),
+  );
+  return { parts: parts.length, warmed: selected.length };
+}
+
+/**
+ * A file's real top-level columns. `struct` columns carry the names of their
+ * direct fields.
+ *
+ * Takes an `openParquetFile` HANDLE, because what the file really holds and
+ * what the plan was built from are not the same question once a plan can
+ * come from a published index. An index's schema is PRUNED to the columns it
+ * covers, and reporting that as the file's columns is the hazard design doc
+ * §6.3 was written to close: `@cngeo/stac`'s `settleProfile()` reads this to
+ * delete profile fields whose columns the file does not have, and would
+ * silently narrow a search to the sidecar's nine columns.
+ *
+ * So for an index-built handle this returns `coverage.file_columns` -- the
+ * file's own column list, which the format requires an index to carry
+ * whenever its coverage is partial -- and NEVER the pruned list. Those
+ * entries carry a `name` and nothing else: an index says which columns
+ * exist, not which of them are structs, and a consumer must treat a missing
+ * `struct` as "not known" rather than as `false`. `null` means "not known at
+ * all" (an index without `file_columns`, which only a `complete` one may
+ * omit -- and a complete one's schema is the file's, so that case does not
+ * arise today).
+ *
+ * @param {{ metadata: { schema: readonly { name: string, num_children?: number }[] }, coverage?: object|null }} handle
+ * @returns {{ name: string, struct?: boolean, fields?: string[] }[]|null}
+ */
+export function schemaColumns(handle) {
+  const coverage = /** @type {any} */ (handle)?.coverage;
+  if (coverage) {
+    if (!Array.isArray(coverage.file_columns)) return null;
+    return coverage.file_columns.map((name) => ({ name }));
+  }
+  const metadata = /** @type {any} */ (handle)?.metadata ?? handle;
   return topLevelSchemaColumns(metadata.schema).map((c) => ({ name: c.name, struct: c.isPlainStruct, ...(c.isPlainStruct ? { fields: c.fields } : {}) }));
 }
 
@@ -226,16 +372,28 @@ export function schemaColumns(metadata) {
  * still fails its read -- loudly, naming the column (`isSchemaError`) --
  * rather than silently losing the time filter for the parts that did have it.
  *
+ * A handle built from a PUBLISHED INDEX is only authoritative about the
+ * columns that index covers: its schema is pruned to them (§6.4), so a column
+ * missing from it may simply be one the index left out. Such a column is left
+ * alone rather than dropped -- `coverage.file_columns` says the file has it,
+ * and this plan's projection does not read it, so neither hazard above can
+ * bite. Only a column the file genuinely lacks is dropped on that path.
+ *
  * @param {any} table
- * @param {{ schema: readonly any[] }} metadata
+ * @param {{ metadata: { schema: readonly any[] }, coverage?: object|null }} handle
  * @returns {{ table: any, dropped: string[] }}
  */
-function reconcileTimeColumns(table, metadata) {
+function reconcileTimeColumns(table, handle) {
   if (!table?.timeColumn && !table?.timeInterval) return { table, dropped: [] };
-  const topLevel = topLevelSchemaColumns(metadata.schema);
+  const topLevel = topLevelSchemaColumns(handle.metadata.schema);
+  const fileColumns = /** @type {any} */ (handle).coverage?.file_columns;
   const readableAsTime = (name) => {
     const column = topLevel.find((c) => c.name === name);
-    return Boolean(column) && isTimeLike(column.el);
+    if (column) return isTimeLike(column.el);
+    // Not in this handle's schema. On an index-built handle that is only
+    // "not covered" when the file itself has the column: unknown, not absent.
+    if (Array.isArray(fileColumns) && fileColumns.includes(name)) return true;
+    return false;
   };
   /** @type {string[]} */
   const dropped = [];
@@ -261,8 +419,22 @@ export async function planRequest(dataset, area, filter, options = {}) {
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
   let requests = 0;
+  // How this plan's row-group reads will be coalesced (coalesce.js). It is
+  // what the handles get, and what `requests` below is counted against, so
+  // the estimate and the read cannot disagree about the number.
+  const coalescePolicy = resolveCoalescePolicy(options.coalesce);
 
-  const resolved = await resolveDataset(dataset, { fetch: fetchImpl, signal });
+  // `resolveOptions` is a fresh object (not `options` itself): `resolveDataset`
+  // writes the collection document it fetched (if any) back onto it, so the
+  // `listParts` call just below can forward that SAME document to a
+  // `stac-items` enumeration instead of fetching the collection a second
+  // time -- the "within extract-core alone" half of the fix (recipe 7's cold
+  // search used to fetch the collection three times: this page, this
+  // function, and `enumeratePartitions`). `options.collectionDocument` is
+  // the documented seam for a caller that already has the document (e.g.
+  // `ImagerySearch`, which built its profile from one).
+  const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
+  const resolved = await resolveDataset(dataset, resolveOptions);
 
   const requires = requirementsOf(filter, area);
   const engineCapabilities = options.engine?.capabilities ?? ['bbox', 'intersects'];
@@ -281,7 +453,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
   }
 
   // --- partition / part enumeration -------------------------------------
-  const listing = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache });
+  const listing = await listParts(resolved.source, { fetch: fetchImpl, signal, cache: options.cache, collectionDocument: resolveOptions.collectionDocument });
   const parts = listing.parts;
   requests += listing.requests;
 
@@ -302,8 +474,38 @@ export async function planRequest(dataset, area, filter, options = {}) {
   let droppedTimeColumns = [];
   let timeChecked = false;
   const perPart = [];
+  // Design doc §9.2: the coverage check is synchronous, from the declared
+  // table alone, before any request. `null` means this plan's projection is
+  // not knowable without a footer, and no index is used -- see
+  // `projectionFor`.
+  const indexColumns = projectionFor(table, filter, area);
+  /** @type {object[]} */
+  const indexNotes = [];
   for (const part of selectedParts) {
-    const handle = await openParquetFile(part.url, fetchImpl, { signal, cache: options.cache, requestTimeoutMs: options.requestTimeoutMs });
+    // `options.noIndex` (finding 4): set by `queryRows`'s retry after a
+    // read proved a published index stale, with no plan cache to remember
+    // that across the two calls -- without it, the retry's fresh plan
+    // would simply re-fetch the SAME index document and re-derive the
+    // SAME wrong offsets, failing the identical way. With a cache, the
+    // cache's own `distrustIndex`/`indexTrusted` already covers this; this
+    // flag is the no-cache complement, scoped to one retry attempt.
+    const index = indexColumns && !options.noIndex ? indexUrlForPart(part, resolved.source) : null;
+    const handle = await openParquetFile(part.url, fetchImpl, {
+      signal,
+      cache: options.cache,
+      requestTimeoutMs: options.requestTimeoutMs,
+      coalesce: options.coalesce,
+      ...(index ? { index, indexColumns } : {}),
+    });
+    if (handle.indexNote) indexNotes.push(handle.indexNote);
+    // Enumeration-time notes (finding 2a: a `data`-role parquet asset
+    // silently passed over because another asset of the same item/row
+    // already qualified as a slice). Travels the same channel as an
+    // index note -- collected per selected part, turned into a flat
+    // `est.warnings` entry by `finalizeEstimate` below -- because it is
+    // the same shape of problem: something true about this part that an
+    // estimate should disclose, not fail over.
+    if (part.notes) for (const note of part.notes) indexNotes.push(note);
     if (!handle.fromCache) requests += 1;
     if (!table) {
       table = inferTableFromSchema(handle.metadata);
@@ -312,7 +514,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
     }
     if (!timeChecked) {
       timeChecked = true;
-      const reconciled = reconcileTimeColumns(table, handle.metadata);
+      const reconciled = reconcileTimeColumns(table, handle);
       table = reconciled.table;
       droppedTimeColumns = reconciled.dropped;
     }
@@ -444,7 +646,38 @@ export async function planRequest(dataset, area, filter, options = {}) {
     readColumns,
     readBytes,
     rows,
-    requests: requests + selectedRowGroups.length, // + one coalesced range read per surviving row group
+    indexNotes,
+    // Which kind of metadata this plan was built from, per design doc §9.5.
+    // Additive: a consumer that ignores it is correct, and it is the only
+    // way an `estimate()` -- which reads no rows, so never reaches the
+    // staleness check on the first read -- can say that its plan is as
+    // trustworthy as the index it came from.
+    metadataSource:
+      perPart.length === 0 || perPart.every((p) => !p.handle.fromIndex)
+        ? 'footer'
+        : perPart.every((p) => p.handle.fromIndex)
+          ? 'index'
+          : 'mixed',
+    // The REAL range-request count: planning requests this call paid for,
+    // plus what each surviving row group's own read will issue. That is one
+    // request per run of nearby column chunks, not one per row group -- the
+    // number this field used to report, and which was measured as about 4x
+    // too low on Sentinel-2's item table (E14). `coalesce.js`'s
+    // `plannedRequestCount` reproduces hyparquet's planner and then applies
+    // this plan's coalescing policy, and a unit test holds it to what a real
+    // read issues.
+    requests: requests + selectedRowGroups.reduce((n, rg) => n + plannedRequestCount(rg, readColumns, coalescePolicy), 0),
+    // Additive disclosure (`readBytes` keeps its meaning -- the column-chunk
+    // bytes, exact, which is what the ceiling gates on). `wasteBytes` is the
+    // unwanted bytes coalescing reads to save those requests, and
+    // `requestsWithout` what the same plan would cost with `coalesce: false`.
+    coalesce: coalescePolicy
+      ? {
+          ...coalescePolicy,
+          wasteBytes: selectedRowGroups.reduce((n, rg) => n + plannedWasteBytes(rg, readColumns, coalescePolicy), 0),
+          requestsWithout: requests + selectedRowGroups.reduce((n, rg) => n + plannedRequestCount(rg, readColumns, null), 0),
+        }
+      : null,
   };
 }
 
@@ -672,6 +905,58 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   if (estimatedSeconds > SLOW_DOWNLOAD_SECONDS) {
     warnings.push({ code: 'slow-download', estimatedSeconds });
   }
+  // A published index that was found and not used (design doc §9.4). Both
+  // are informational -- a UI should not show them to an end user -- and
+  // both are FLAT, like every other warning code, so a consumer can switch
+  // on `w.code` without special-casing them.
+  //
+  // Deduplicated PER INDEX (keyed on `code` + the index's own URL), not
+  // collapsed across the whole plan: a dataset of twelve parts, each with
+  // its OWN index, still raises twelve distinct warnings here, one per
+  // part's index URL -- which is useful, since each names a different
+  // file a UI (or a publisher fixing their catalog) would want to find.
+  // What this guards against is the SAME index URL raising the SAME code
+  // more than once within one plan (e.g. two parts that happen to share
+  // one index document), not "many parts, so summarize".
+  const notesSeen = new Set();
+  for (const note of plan.indexNotes ?? []) {
+    // Deduplicated per URL -- `note.indexUrl` for an index note, `note.url`
+    // (the item/mirror-row URL) for a `data-asset-skipped` note. Keyed on
+    // whichever the note carries, NOT just `note.indexUrl`: that field is
+    // undefined on every `data-asset-skipped` note, and keying on it alone
+    // would collapse every such note from every item into one.
+    const key = `${note.code} ${note.indexUrl ?? note.url}`;
+    if (notesSeen.has(key)) continue;
+    notesSeen.add(key);
+    if (note.code === 'index-partial') {
+      warnings.push({
+        code: 'index-partial',
+        message: `The published index does not cover ${note.missing.join(', ')}, so the file's own footer was read instead.`,
+        indexUrl: note.indexUrl,
+        missing: note.missing,
+      });
+    } else if (note.code === 'data-asset-skipped') {
+      // Informational (finding 2a): a `data`-role, plainly-parquet asset
+      // was passed over because another asset of the same item/row already
+      // qualified as the slice. FIRMS' `aggregate-r5`/`aggregate-r8`
+      // (beside `data`) raise this -- correctly: they are a different
+      // table, not a bigger answer -- so this is disclosure, not a defect
+      // to fix by reading them too.
+      warnings.push({
+        code: 'data-asset-skipped',
+        message: `Asset(s) ${note.assets.join(', ')} were not read as part of this dataset: another asset already qualified as its slice.`,
+        url: note.url,
+        assets: note.assets,
+      });
+    } else {
+      warnings.push({
+        code: 'index-unusable',
+        message: `A published index was found and not used (${note.reason}); the file's own footer was read instead.`,
+        indexUrl: note.indexUrl,
+        reason: note.reason,
+      });
+    }
+  }
 
   const breaches = [];
   if (plan.rows.max > ceiling.rows) breaches.push('rows');
@@ -691,6 +976,8 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
     files: { total: plan.parts.length, selected: plan.selectedParts.length },
     rowGroups: { total: plan.allRowGroupsTotal, selected: plan.selectedRowGroupsTotal },
     requests: plan.requests,
+    coalesce: plan.coalesce ?? null,
+    metadataSource: plan.metadataSource ?? 'footer',
     prune: [...plan.partStages, plan.rowGroupBboxStage, plan.rowGroupStatsStage, plan.rowGroupWhereStage],
     columns: plan.outputColumns,
     warnings,

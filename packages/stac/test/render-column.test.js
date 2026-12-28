@@ -42,7 +42,7 @@ function entryFor(collection, baseUrl) {
 // --- the shape ---------------------------------------------------------------------------------
 
 test('renderFromLayers then layersFromRender gives the same kind, id, title and source, for each real collection', () => {
-  assert.equal(FIXTURES.length, 6);
+  assert.equal(FIXTURES.length, 7);
   for (const name of FIXTURES) {
     const collection = fixture(name);
     const baseUrl = `https://example.org/${collection.id}/collection.json`;

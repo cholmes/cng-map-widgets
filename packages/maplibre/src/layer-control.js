@@ -22,8 +22,17 @@ import { loadLayerControl, ensureLayerControlCss } from './layer-control-loader.
 import { injectLayerControlTheme } from './layer-control-theme.js';
 import { attachPanelA11y } from './layer-control-a11y.js';
 import { createControlAdapter, applyPanelOrder } from './layer-control-adapter.js';
+import { fitAreaBounds, bboxesOf } from './fit-bounds.js';
 
 const ROW = '.layer-control-item[data-layer-id]';
+
+/**
+ * The per-row "zoom to" icon. Static author-written markup -- nothing from a
+ * layer or a remote document is interpolated into it, and the accessible name
+ * is set separately, from the row's own name, with `aria-label`.
+ */
+const ZOOM_ICON =
+  '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4"/><path d="M10 10l4 4"/></svg>';
 
 export class LayerControl {
   /**
@@ -124,7 +133,10 @@ export class LayerControl {
     this._cleanup.push(
       manager.on('change', (event) => {
         if (event.type === 'move' && !this._fromPanel) this._syncPanelOrder();
-        if (event.type === 'ready' || event.type === 'error' || event.type === 'add') this._renderNotes(root);
+        if (event.type === 'ready' || event.type === 'error' || event.type === 'add') {
+          this._renderNotes(root);
+          this._ensureZoomButtons(root, doc);
+        }
       }),
     );
     // Rows are rebuilt by the panel at will; keep our additions in place.
@@ -136,6 +148,7 @@ export class LayerControl {
       this._ensureAddButton(root, doc);
       if (!root.querySelector('.layer-control-item-dragging, .layer-control-drop-placeholder')) this._syncPanelOrder();
       this._renderNotes(root);
+      this._ensureZoomButtons(root, doc);
     });
     // The PANEL, not the whole map container: everything this watches for --
     // the header the Add button goes in, the rows the notes and the order
@@ -150,6 +163,7 @@ export class LayerControl {
     this._ensureAddButton(root, doc);
     this._syncPanelOrder();
     this._renderNotes(root);
+    this._ensureZoomButtons(root, doc);
   }
 
   /**
@@ -254,6 +268,55 @@ export class LayerControl {
       }
       popover.querySelector('button')?.focus();
     });
+  }
+
+  /**
+   * A "zoom to" button on every row, for the layer that knows where it is.
+   *
+   * The panel's own context menu has a zoom item, but it is behind a
+   * right-click (or Shift+F10) and most people never find it; for a stack of
+   * imagery scenes, "show me that one" is the commonest thing to want. So it
+   * is also here, in the row, one click away.
+   *
+   * Idempotent, and called again after every rebuild of the rows -- the panel
+   * rebuilds them whenever anything changes, and a rebuilt row is a new
+   * element with none of our additions on it. It reads `manager.get(id).bbox`
+   * each time, so a layer whose extent is unknown keeps no dead button.
+   */
+  _ensureZoomButtons(root, doc) {
+    for (const row of root.querySelectorAll(ROW)) {
+      const id = row.dataset.layerId;
+      const boxes = bboxesOf(this._manager.get(id)?.bbox);
+      let button = row.querySelector(':scope .cng-layer-zoom-btn');
+      if (!boxes.length) {
+        // A layer with no declared extent (a geojson fetched by URL, a
+        // timeline) has nowhere to zoom to. No button rather than a dead one.
+        button?.remove();
+        continue;
+      }
+      if (!button) {
+        button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'cng-layer-zoom-btn';
+        button.innerHTML = ZOOM_ICON; // static markup; see ZOOM_ICON
+        button.addEventListener('click', (event) => {
+          // The row itself toggles the layer in some versions; this click is
+          // ours alone.
+          event.stopPropagation();
+          event.preventDefault();
+          const map = this._map;
+          const current = bboxesOf(this._manager.get(row.dataset.layerId)?.bbox);
+          if (map && current.length) fitAreaBounds(map, current, { padding: 40 });
+        });
+        (row.querySelector(':scope > .layer-control-row') ?? row).appendChild(button);
+      }
+      const name = row.querySelector('.layer-control-name')?.textContent?.trim() || id;
+      const label = `Zoom to ${name}`;
+      if (button.getAttribute('aria-label') !== label) {
+        button.setAttribute('aria-label', label);
+        button.title = label;
+      }
+    }
   }
 
   /** A line under a row whose layer has a note or an error. */

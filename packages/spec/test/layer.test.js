@@ -6,8 +6,8 @@ const ok = { spec: 'cng-layer/1.0', id: 'a', title: 'A', kind: 'cog', source: { 
 
 test('the contract version and kinds are what the design names', () => {
   assert.equal(LAYER_SPEC, 'cng-layer/1.0');
-  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
-  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
+  assert.deepEqual([...LAYER_KINDS], ['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
+  assert.deepEqual([...RENDERABLE_KINDS], ['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
   assert.throws(() => LAYER_KINDS.push('wms'));
 });
 
@@ -179,3 +179,44 @@ for (const [name, source, field] of [
     );
   });
 }
+// `raster-tiles` (issue #19): a server-rendered XYZ tileset, read off a
+// tiles-service TileJSON. The one tier of the seamless raster ladder that
+// needs no client renderer beyond a MapLibre raster source.
+test('raster-tiles needs tile templates, each an absolute http(s) URL', () => {
+  const tiles = { ...ok, kind: 'raster-tiles', source: { tiles: ['https://t/raster/x/p/{z}/{x}/{y}.png'] } };
+  assert.equal(validateLayerSpec(tiles).source.tiles.length, 1);
+  assert.throws(() => validateLayerSpec({ ...tiles, source: { tiles: [] } }), (e) => e.context.field === 'source.tiles');
+  assert.throws(() => validateLayerSpec({ ...tiles, source: {} }), (e) => e.context.field === 'source.tiles');
+  assert.throws(() => validateLayerSpec({ ...tiles, source: { tiles: ['/r/{z}/{x}/{y}.png'] } }), (e) => e.context.field === 'source.tiles[0]');
+});
+
+test('raster-tiles checks the numbers a MapLibre raster source reads', () => {
+  const base = { ...ok, kind: 'raster-tiles', source: { tiles: ['https://t/{z}/{x}/{y}.png'] } };
+  const full = validateLayerSpec({ ...base, source: { ...base.source, minzoom: 0, maxzoom: 16, tileSize: 256, bounds: [-180, -85, 180, 85] } });
+  assert.equal(full.source.maxzoom, 16);
+  for (const field of ['minzoom', 'maxzoom', 'tileSize']) {
+    assert.throws(() => validateLayerSpec({ ...base, source: { ...base.source, [field]: '16' } }), (e) => e.context.field === `source.${field}`);
+  }
+  assert.throws(() => validateLayerSpec({ ...base, source: { ...base.source, bounds: [-180, -85, 180] } }), (e) => e.context.field === 'source.bounds');
+});
+
+test('raster-tiles is a renderable kind', () => {
+  assert.equal(LAYER_KINDS.includes('raster-tiles'), true);
+  assert.equal(RENDERABLE_KINDS.includes('raster-tiles'), true);
+});
+
+// A `cog` source may state the display range of a file that carries none of
+// its own -- anything with more than 8 bits a sample. See the cog renderer in
+// @cngeo/maplibre for what a consumer does with it.
+test('a cog source.rescale must be [min, max] with max > min, and is optional', () => {
+  const spec = validateLayerSpec({ ...ok, source: { url: 'https://x/y.tif', rescale: [456, 1174] } });
+  assert.deepEqual(spec.source.rescale, [456, 1174]);
+  assert.equal(validateLayerSpec(ok).source.rescale, undefined);
+  for (const bad of [[5, 5], [10, 5], [1], [1, 2, 3], ['1', '2'], [1, NaN], 'wide', {}]) {
+    assert.throws(
+      () => validateLayerSpec({ ...ok, source: { url: 'https://x/y.tif', rescale: bad } }),
+      (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.rescale',
+      JSON.stringify(bad),
+    );
+  }
+});

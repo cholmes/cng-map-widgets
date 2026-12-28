@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cng-map-widgets — seamless raster</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
+  #map { position: absolute; inset: 0; }
+  #info {
+    position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5;
+    width: min(460px, calc(100vw - 760px)); min-width: 280px; padding: 9px 12px; border-radius: 8px; box-sizing: border-box;
+    background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  #info h1 { font-size: 14px; margin: 0 0 2px; }
+  #info p { font-size: 12px; color: #555; margin: 0 0 7px; }
+  .field { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
+  .field label { font-size: 11px; font-weight: 600; text-transform: uppercase; color: #555; width: 74px; flex: none; }
+  .field select { flex: 1; min-width: 0; padding: 4px; font: inherit; font-size: 12px; }
+  #showing {
+    margin: 8px 0 0; padding: 7px 9px; border-radius: 6px; font-size: 12.5px;
+    background: #eef3f8; border-left: 3px solid #4a7fb5;
+  }
+  #showing.is-source { background: #e9f7ef; border-left-color: #2f9e5f; font-weight: 600; }
+  #showing.is-problem { background: #fdecea; border-left-color: #c0392b; }
+  #tiers { margin: 6px 0 0; padding: 0; list-style: none; font-size: 11.5px; color: #555; }
+  #tiers li { padding: 1px 0; }
+  #tiers li.is-active { color: #1a1a1a; font-weight: 600; }
+  #tiers code { font-size: 11px; color: #777; font-weight: 400; }
+  #scenes { margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; max-height: 136px; overflow-y: auto; }
+  #scenes li { padding: 1px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #scenes a { color: #1565c0; }
+  #status { font-size: 11.5px; color: #666; margin-top: 7px; overflow-wrap: anywhere; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #e8e8e6; }
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info p, .field label, #status, #tiers { color: #a3a3a0; }
+    .field select { background: #1e1f22; color: #e8e8e6; border: 1px solid #46484d; }
+    #showing { background: #1f2a35; }
+    #showing.is-source { background: #1c2f23; }
+    #showing.is-problem { background: #33211f; }
+    #tiers li.is-active { color: #e8e8e6; }
+    #scenes a { color: #7bb3f0; }
+  }
+</style>
+<!--
+  Zero-build ESM. hyparquet is NOT in this map: @cngeo/extract-core loads it
+  itself, from the pinned CDN URL in its own src/cdn.js, and the deck.gl
+  bundle is fetched only when the overview or an item COG is drawn.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "../../packages/spec/src/index.js",
+    "@cngeo/extract-core": "../../packages/extract-core/src/index.js",
+    "@cngeo/stac": "../../packages/stac/src/index.js",
+    "@cngeo/maplibre": "../../packages/maplibre/src/index.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="info">
+  <h1>A raster collection as one map</h1>
+  <p>
+    Zoom in. The ladder switches itself: an overview COG at low zoom, footprints read from the
+    collection's own item mirror, then the items' own GeoTIFFs at full resolution — or, where the tile
+    service publishes a mosaic, <em>one</em> XYZ source that already spans the lot.
+  </p>
+  <div class="field"><label for="slice">Year</label><select id="slice"></select></div>
+  <div class="field"><label for="service">Tiles</label><select id="service"></select></div>
+  <div id="showing">Loading…</div>
+  <ul id="tiers"></ul>
+  <ul id="scenes"></ul>
+  <div id="status" role="status"></div>
+</div>
+
+<script type="module">
+import { LayerManager, createSelectionStore, createSeamlessRasterLayer, QueryBuilderControl } from '@cngeo/maplibre';
+import { seamlessTiers, imageryProfile, ImagerySearch, tiersAtZoom } from '@cngeo/stac';
+import { createPlanCache, columnsFromParquetSchema, filterableColumns, loadHyparquet } from '@cngeo/extract-core';
+
+// --- the collections -----------------------------------------------------
+//
+// FTW's 2nd-edition raster catalog is a real series of slice collections: one
+// collection per year, each with an exact `collection-mirror` and an
+// `overview`-role COG. That is decision D1's "collections-as-slices" model,
+// and switching the year switches the COLLECTION -- which is why the page
+// fetches a new document and hands the layer a new plan, rather than changing
+// a predicate.
+const YEARS = [2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025];
+const collectionUrl = (year) => `https://data.source.coop/ftw/global-data-2e/raster/${year}/collection.json`;
+
+// The mock tile service. Its documents are real ones -- a sharded
+// `lookup/{prefix}.json` keyed by the SHA-256 of the item-mirror URL, and a
+// `/raster/{id}/{preset}/tilejson.json` -- served as static files beside this
+// page, so the page exercises the REAL resolver (the shard digest, the typed
+// records, the strict `portolan:source` check) and not a stub of it. Only the
+// tiles themselves are a stand-in: one flat PNG, because no mosaic of this
+// collection is published yet (plan W2.3).
+const MOCK_SERVICE = new URL('./mock-service', location.href).href;
+// The mock's TileJSON names port 8000, which is `serve.py`'s default; the page
+// may be served from another. Rewriting the origin keeps every other part of
+// the document, and of the code path, exactly as published.
+const mockFetch = async (url, init) => {
+  const response = await fetch(url, init);
+  if (!String(url).startsWith(MOCK_SERVICE)) return response;
+  const text = (await response.text()).replaceAll('http://localhost:8000', location.origin);
+  return new Response(text, { status: response.status, headers: { 'content-type': 'application/json' } });
+};
+
+const params = new URLSearchParams(location.search);
+const el = (id) => document.getElementById(id);
+const status = (text) => (el('status').textContent = text);
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+  center: [Number(params.get('lng') ?? 8.5), Number(params.get('lat') ?? 47.4)],
+  zoom: Number(params.get('zoom') ?? 4),
+  attributionControl: { compact: false },
+  // Under `?verify` the canvas keeps its drawing buffer, so verify.mjs can
+  // read the pixels a tier actually drew, and tiles do not fade in.
+  ...(params.has('verify') ? { canvasContextAttributes: { preserveDrawingBuffer: true }, fadeDuration: 0 } : {}),
+});
+map.addControl(new maplibregl.NavigationControl(), 'top-right');
+await new Promise((resolve) => map.on('load', resolve));
+
+const manager = new LayerManager(map);
+// One plan cache for the page: the mirror's footer is read once however many
+// times the view moves (`ImagerySearch`'s own reason for taking one).
+const cache = createPlanCache();
+
+const query = new QueryBuilderControl({
+  title: 'Narrow the items',
+  help: 'Conditions are ANDed onto the collection’s own default selection, not instead of it.',
+});
+map.addControl(query, 'top-left');
+
+let store = null;
+let layer = null;
+let search = null;
+let plan = null;
+let unbind = null;
+
+/** Build the ladder for one year, and put it on the map. */
+async function show(year, serviceMode) {
+  window.__cngSeamlessReady = false;
+  status(`Reading ${collectionUrl(year)}…`);
+  const url = collectionUrl(year);
+  const collection = await (await fetch(url)).json();
+
+  // FTW's collections carry no stac-mosaic fields yet (plan W4 adds them), so
+  // `?wall=1` adds the two that decide the shape of the ladder, to show what
+  // the published metadata will do: `mosaic:overlap: false` says the items
+  // tile the world without overlapping, which is what makes ONE server mosaic
+  // the whole answer; `mosaic:assets` names the item asset that holds the
+  // pixels. Nothing else about the page changes.
+  const declared = params.get('wall') ? { ...collection, 'mosaic:overlap': false, 'mosaic:assets': ['data'] } : collection;
+
+  // The one call that decides the ladder. With no tiles service it is as
+  // cheap as `layersFromCollection`; with one it costs a shard fetch and a
+  // TileJSON.
+  plan = await seamlessTiers(declared, {
+    baseUrl: url,
+    ...(serviceMode === 'mock' ? { tilesService: MOCK_SERVICE, fetch: mockFetch } : {}),
+    // The year IS the slice, and this collection does not say so itself: no
+    // `mosaic:slice`, no `mosaic:series`. A host that knows its own catalog
+    // can tell the planner, and the slice switcher then has something to
+    // offer.
+    slice: year,
+    slices: YEARS,
+  });
+
+  // The scene search over the item mirror, configured for footprints: the
+  // geometry column of this mirror is 18.64 MB of its 19.98 MB, in ONE row
+  // group, and the four `bbox` struct fields are 0.28 MB. Reading the
+  // covering instead is what makes a national footprint read affordable.
+  const profile = imageryProfile(collection, { baseUrl: url });
+  search?.close?.();
+  search = new ImagerySearch(profile, { cache, footprints: 'bbox', scanLimit: 4000 });
+
+  // The one selection every view shares (plan D4): the publisher's own rule
+  // as the base, the reader's conditions ANDed onto it.
+  unbind?.();
+  store?.destroy();
+  store = createSelectionStore({
+    conditions: plan.selection.conditions ?? [],
+    baseWhere: plan.selection.conditions ? [] : plan.selection.where,
+    sliceProperty: plan.mosaic.sliceProperty,
+    slice: plan.selection.slice,
+    slices: YEARS,
+  });
+  const unbindQuery = store.bindQueryBuilder(query);
+  // The panel's own feedback. Listening to the STORE, not to the panel, is
+  // what keeps the two in step: by the time this runs the conditions have
+  // already been compiled once, and this reports that compile rather than
+  // doing a second one.
+  const offConditions = store.on('change', (_, what) => {
+    if (what !== 'conditions') return;
+    query.setCompileNotice(store.filter());
+    query.setStatus({ tone: 'info', line: store.describe() || 'Every item in view.' });
+  });
+
+  layer?.destroy();
+  layer = createSeamlessRasterLayer({ map, manager, plan, store, search, footprintColor: '#e8590c' });
+  const offLayer = layer.on('change', render);
+  unbind = () => {
+    unbindQuery();
+    offConditions();
+    offLayer();
+  };
+  await layer.start();
+
+  // The mirror's real columns and its bbox covering, from the file's own
+  // footer: the query panel offers what the file actually holds (this
+  // collection publishes no `table:columns`), and `is within box` compiles
+  // because the store now knows the covering. hyparquet comes from
+  // `loadHyparquet()` -- @cngeo/extract-core's pinned CDN seam -- so there is
+  // no import-map line for it and one copy of the parser on the page.
+  const mirrorUrl = plan.tiers.find((tier) => tier.items?.url)?.items.url;
+  if (mirrorUrl) {
+    (async () => {
+      const { hyparquet } = await loadHyparquet();
+      const metadata = await hyparquet.parquetMetadataAsync(await hyparquet.asyncBufferFromUrl({ url: mirrorUrl }));
+      const geometryColumn = profile.table?.geometryColumn ?? 'geometry';
+      store?.setColumns(filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn })));
+      await search.warm();
+      store?.setTable({ covering: search.profile.covering, geometryColumn: search.profile.table.geometryColumn });
+      status(`${plan.title}: ${plan.tiers.length} tiers over ${metadata.num_rows} items. ${plan.selection.description || 'No published default selection.'}`);
+    })().catch((error) => status(`The item mirror could not be opened: ${error.message}`));
+  } else {
+    status(`${plan.title}: ${plan.tiers.length} tiers, none of which reads the item mirror.`);
+  }
+
+  render();
+  window.__cngSeamlessReady = true;
+}
+
+function render() {
+  if (!layer) return;
+  const state = layer.state;
+  const showing = el('showing');
+  showing.textContent = state.refused ? `Not showing source data: ${state.refused}.` : state.showing.line;
+  showing.className = state.refused || state.status === 'error' ? 'is-problem' : state.showing.source ? 'is-source' : '';
+
+  const active = new Set(tiersAtZoom(plan, state.zoom).map((t) => t.tier));
+  el('tiers').innerHTML = '';
+  for (const tier of plan.tiers) {
+    const li = document.createElement('li');
+    li.className = active.has(tier.tier) ? 'is-active' : '';
+    li.dataset.tier = tier.tier;
+    li.textContent = `${active.has(tier.tier) ? '▸ ' : '  '}${tier.tier} — ${tier.why} `;
+    const z = document.createElement('code');
+    z.textContent = `z${tier.minzoom}–${tier.maxzoom}`;
+    li.appendChild(z);
+    el('tiers').appendChild(li);
+  }
+
+  // The per-scene link: the FTW ask, and the reason the layer reports the
+  // items it drew rather than just how many.
+  el('scenes').innerHTML = '';
+  for (const item of state.items) {
+    const li = document.createElement('li');
+    const a = document.createElement('a');
+    a.href = item.href;
+    a.textContent = item.title;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    li.appendChild(a);
+    el('scenes').appendChild(li);
+  }
+  if (state.error) status(`A tier reported: ${state.error.message ?? state.error}`);
+}
+
+for (const year of YEARS) {
+  const option = document.createElement('option');
+  option.value = String(year);
+  option.textContent = String(year);
+  el('slice').appendChild(option);
+}
+for (const [value, label] of [['none', 'none (client-side ladder)'], ['mock', 'a mocked mosaic service']]) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  el('service').appendChild(option);
+}
+el('slice').value = params.get('year') ?? '2024';
+el('service').value = params.get('service') ?? 'none';
+
+const reload = () => show(Number(el('slice').value), el('service').value).catch((error) => status(`Failed: ${error.message}`));
+el('slice').addEventListener('change', reload);
+el('service').addEventListener('change', reload);
+
+await show(Number(el('slice').value), el('service').value);
+
+// --- the verifier's handles ----------------------------------------------
+window.__cngSeamless = {
+  map,
+  manager,
+  get layer() {
+    return layer;
+  },
+  get store() {
+    return store;
+  },
+  get plan() {
+    return plan;
+  },
+  show: (year, service) => show(year, service),
+  state: () => JSON.parse(JSON.stringify({ ...layer.state, error: layer.state.error ? String(layer.state.error.message ?? layer.state.error) : null })),
+  layers: () => manager.list().map((e) => ({ id: e.id, kind: e.kind, status: e.status, error: e.error ? String(e.error.message) : null })),
+  tiers: () => plan.tiers.map((t) => ({ tier: t.tier, source: t.source, minzoom: t.minzoom, maxzoom: t.maxzoom })),
+  /** Resolves when the map has nothing left to draw. */
+  settle: () =>
+    new Promise((resolve) => {
+      if (map.loaded()) return resolve();
+      map.once('idle', resolve);
+    }),
+  /**
+   * A 64x64 sample of a lon/lat box of the map, as RGBA.
+   *
+   * Through a 2D canvas rather than `gl.readPixels`, which is what the other
+   * examples here do: deck.gl draws INTERLEAVED, as MapLibre custom layers in
+   * the same canvas, and `drawImage` takes the composited result the way a
+   * screenshot would. (`preserveDrawingBuffer` is on under `?verify`.)
+   */
+  grab: (box) => {
+    const a = map.project([box[0], box[3]]);
+    const b = map.project([box[2], box[1]]);
+    const canvas = map.getCanvas();
+    const scale = canvas.width / canvas.getBoundingClientRect().width;
+    const out = document.createElement('canvas');
+    out.width = out.height = 64;
+    const ctx = out.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(canvas, a.x * scale, a.y * scale, (b.x - a.x) * scale, (b.y - a.y) * scale, 0, 0, 64, 64);
+    return Array.from(ctx.getImageData(0, 0, 64, 64).data);
+  },
+};
+</script>
+</body>
+</html>

@@ -11,7 +11,11 @@
 // listing and footer requests, and that "Add to map" ends in pixels.
 // Requires network access and serve.py on the given port.
 //
-// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam]
+// Usage: python3 serve.py 8123 &  node examples/imagery-search/verify.mjs 8123 [s2|naip|oam|pqidx]
+//
+// `pqidx` is a mode of its own, not a collection: the same page and the same
+// default query, planned from a published index of the 2025 part's footer
+// served from this repo rather than from the footer itself. See `runPqidx`.
 //
 // Checks look at the page and the map, not at what the library believes:
 // MapLibre's own source data and layer order, pixels, the DOM, and the
@@ -38,6 +42,8 @@ function diff(a, b, tol = 12) {
   }
   return changed / (a.length / 4);
 }
+/** A scene id inside a CSS attribute selector, from Node (there is no `CSS.escape` here). */
+const attr = (value) => String(value).replace(/["\\]/g, '\\$&');
 const boxesIntersect = (a, b) => a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
 const ms = (t) => `${(t / 1000).toFixed(1)} s`;
 
@@ -248,8 +254,14 @@ async function runCase(key, expect, page) {
       const D = window.DEMO;
       await D.settle();
       for (const [x, y] of [[760, 480], [900, 430], [700, 620], [1000, 600], [820, 300]]) {
-        const hit = D.map.queryRenderedFeatures([x, y], { layers: ['cng-layer-imagery-footprints--fill'] })[0];
-        if (hit) return { x, y, id: hit.properties.id };
+        const hits = D.map.queryRenderedFeatures([x, y], { layers: ['cng-layer-imagery-footprints--fill'] });
+        // Which scene a point belongs to is the panel's answer, not the
+        // drawing order's: footprints overlap (a week of Sentinel-2 puts
+        // several on one point), and both hover and click take the one
+        // highest in the list of results, so that what lights up is what a
+        // click would add.
+        const id = D.model.topOf(hits.map((f) => f.properties.id));
+        if (id) return { x, y, id, under: hits.length };
       }
       return null;
     });
@@ -261,7 +273,7 @@ async function runCase(key, expect, page) {
       reverse = await page.evaluate(() => ({ model: window.DEMO.model.state.hovered, card: document.querySelector('.cng-is-card.is-hovered')?.dataset.sceneId ?? null }));
     }
     check(key, 'hovering a card highlights its footprint, and a footprint its card', hovered.length === 1 && hovered[0] === firstId && Boolean(target) && reverse?.model === target.id && reverse?.card === target.id,
-      `card ${firstId} -> footprint ${JSON.stringify(hovered)}; map point ${target ? `(${target.x}, ${target.y}) over ${target.id}` : 'none found'} -> card ${reverse?.card}`);
+      `card ${firstId} -> footprint ${JSON.stringify(hovered)}; map point ${target ? `(${target.x}, ${target.y}) over ${target.id} (${target.under} footprints under it)` : 'none found'} -> card ${reverse?.card}`);
     await park();
   }
 
@@ -359,27 +371,43 @@ async function runCase(key, expect, page) {
       return { id: s.id, bbox: s.bbox };
     });
     await page.locator('.cng-is-card [data-role="add"]').first().click();
-    await page.waitForFunction(() => {
+    // The SCENE's layer, not any layer: a collection whose overview the tiles
+    // service renders already has a `raster-tiles` backdrop sitting there
+    // `ready`, which would end this wait before the scene had opened a file.
+    await page.waitForFunction((group) => {
       const D = window.DEMO;
-      return D.manager.list().some((e) => e.status === 'ready' || e.status === 'error') || Boolean(D.model.state.addError);
-    }, undefined, { timeout: 120_000 }).catch(() => {});
+      return D.manager.list().some((e) => e.spec?.group === group && (e.status === 'ready' || e.status === 'error')) || Boolean(D.model.state.addError);
+    }, info.id, { timeout: 120_000 }).catch(() => {});
     const added = await page.evaluate(() => {
       const D = window.DEMO;
       return {
         list: D.manager.list().map((e) => ({ id: e.id, kind: e.kind, status: e.status, group: e.spec?.group ?? null, url: e.spec?.source?.url ?? null, error: e.error?.message ?? null, note: e.note ?? null })),
         addError: D.model.state.addError ? `${D.model.state.addError.error?.code}: ${D.model.state.addError.error?.message}` : null,
-        button: document.querySelector('.cng-is-card [data-role="add"]')?.textContent,
+        button: document.querySelector('.cng-is-card [data-role="add"]')?.dataset.state,
+        pressed: document.querySelector('.cng-is-card [data-role="add"]')?.getAttribute('aria-pressed'),
         added: [...D.model.state.added],
       };
     });
-    const layer = added.list[0];
-    const ok = added.list.length === 1 && layer.kind === 'cog' && layer.status === 'ready' && layer.group === info.id && added.added.includes(firstScene.id) && added.button === 'Added';
+    // The panel's own layers, not every layer on the map: a collection whose
+    // overview the tiles service renders also has a `raster-tiles` backdrop
+    // under the stack (see check 13).
+    const scenesAdded = added.list.filter((e) => e.group === info.id);
+    const layer = scenesAdded[0];
+    const ok =
+      scenesAdded.length === 1 &&
+      layer.kind === 'cog' &&
+      layer.status === 'ready' &&
+      added.added.includes(firstScene.id) &&
+      added.button === 'added' &&
+      added.pressed === 'true';
     check(key, '"Add to map" adds the scene as a ready cog layer in the collection\'s group', ok,
-      layer ? `${layer.id}: ${layer.kind}, ${layer.status}, group ${layer.group}; button reads "${added.button}"${layer.error ? `; error: ${layer.error}` : ''}${layer.note ? `; note: ${layer.note}` : ''}` : `nothing was added; ${added.addError}`);
+      layer ? `${layer.id}: ${layer.kind}, ${layer.status}, group ${layer.group}; the icon shows "${added.button}" (aria-pressed=${added.pressed})${layer.error ? `; error: ${layer.error}` : ''}${layer.note ? `; note: ${layer.note}` : ''}` : `nothing was added; ${added.addError}`);
 
     // Review C8/C9: every button is named after its own scene, and the one
     // just clicked keeps focus -- `disabled` on the button under the
-    // person's hand threw focus to <body> -- while still refusing a second add.
+    // person's hand threw focus to <body>. Since the icons went in, the
+    // second click is not a refusal but the OTHER half of the toggle: it
+    // takes the layer off the map again.
     {
       const layersBefore = await page.evaluate(() => window.DEMO.manager.list().length);
       const buttons = await page.evaluate(() => {
@@ -388,21 +416,29 @@ async function runCase(key, expect, page) {
           focused: document.activeElement === first,
           label: first?.getAttribute('aria-label') ?? null,
           title: document.querySelector('.cng-is-card .cng-is-title')?.textContent ?? '',
+          pressed: first?.getAttribute('aria-pressed') ?? null,
           aria: first?.getAttribute('aria-disabled') ?? null,
           disabled: first?.disabled ?? null,
+          marked: document.querySelector('.cng-is-card')?.classList.contains('is-added') ?? null,
           names: [...document.querySelectorAll('.cng-is-card [data-role="add"]')].map((b) => b.getAttribute('aria-label')),
         };
       });
-      // A second click on the same (aria-disabled) button must do nothing.
-      // Dispatched, because Playwright's own `click()` refuses an
-      // aria-disabled button -- browser behaviour we are not relying on.
-      await page.evaluate(() => document.querySelector('.cng-is-card [data-role="add"]').click());
-      await page.waitForTimeout(400);
-      const layersAfter = await page.evaluate(() => window.DEMO.manager.list().length);
+      await page.locator('.cng-is-card [data-role="add"]').first().click();
+      await page.waitForTimeout(600);
+      const after = await page.evaluate(() => ({
+        layers: window.DEMO.manager.list().length,
+        added: [...window.DEMO.model.state.added],
+        state: document.querySelector('.cng-is-card [data-role="add"]')?.dataset.state,
+        pressed: document.querySelector('.cng-is-card [data-role="add"]')?.getAttribute('aria-pressed'),
+      }));
       const distinct = new Set(buttons.names).size === buttons.names.length;
-      check(key, 'each "Add to map" button is named after its scene, keeps focus when clicked, and refuses a second add',
-        buttons.focused && buttons.aria === 'true' && buttons.disabled === false && buttons.label === `Added ${buttons.title}` && distinct && layersAfter === layersBefore,
-        `${buttons.names.length} buttons, ${new Set(buttons.names).size} distinct names, e.g. "${buttons.names[1] ?? buttons.names[0]}"; the clicked one reads "${buttons.label}" (aria-disabled=${buttons.aria}, disabled=${buttons.disabled}), still focused: ${buttons.focused}; layers ${layersBefore} -> ${layersAfter}`);
+      check(key, 'each add icon is named after its scene, shows the added state, keeps focus, and a second click takes the layer off again',
+        buttons.focused && buttons.pressed === 'true' && buttons.aria === null && buttons.disabled === false && buttons.label === `Added ${buttons.title}` && buttons.marked && distinct &&
+          after.layers === layersBefore - 1 && !after.added.includes(firstScene.id) && after.state === 'add' && after.pressed === 'false',
+        `${buttons.names.length} icons, ${new Set(buttons.names).size} distinct names, e.g. "${buttons.names[1] ?? buttons.names[0]}"; the clicked one reads "${buttons.label}" (aria-pressed=${buttons.pressed}, aria-disabled=${buttons.aria}), still focused: ${buttons.focused}; clicking it again: layers ${layersBefore} -> ${after.layers}, icon "${after.state}"`);
+      // Put it back for the pixel check below.
+      await page.locator('.cng-is-card [data-role="add"]').first().click();
+      await page.waitForFunction((id) => window.DEMO.model.state.added.has(id), firstScene.id, { timeout: 120_000 }).catch(() => {});
     }
 
     // Pixels: the part of the scene that is in view, with the layer shown and
@@ -482,6 +518,227 @@ async function runCase(key, expect, page) {
     }));
     check(key, "the collection's credit is displayed, on the map and in the panel", Boolean(info.credit) && credit.map.includes(info.credit) && credit.panel.includes(info.credit),
       `"${info.credit}" — panel: "${credit.panel}"`);
+  }
+
+  // --- 9a. One click adds, two zoom, and they do not fight --------------------------------
+  //
+  // The card's own click handling, the zoom icon, a click on a footprint and
+  // "Add all" all go through the same two model primitives (`toggle` and
+  // `focus`); these checks are that the DOM and the map really reach them.
+  {
+    await park();
+    // A card that is not already on the map. By now the narrow search of
+    // check 4 may have left only one scene, and check 7 may have added it --
+    // in which case take it off again, which is the primitive under test
+    // anyway.
+    const target = await page.evaluate(() => {
+      const D = window.DEMO;
+      let scene = D.model.state.scenes.find((s) => !D.model.state.added.has(s.id));
+      if (!scene && D.model.state.scenes.length) {
+        scene = D.model.state.scenes[0];
+        D.model.remove(scene.id);
+      }
+      return scene ? { id: scene.id, bbox: scene.bbox } : null;
+    });
+    if (!target) {
+      check(key, 'a single click on a card adds the scene and a second one takes it off', false, 'every scene found is already on the map');
+    } else {
+      const card = page.locator(`.cng-is-card[data-scene-id="${attr(target.id)}"] .cng-is-card-main`);
+      await card.click();
+      const addedByClick = await page
+        .waitForFunction((id) => window.DEMO.model.state.added.has(id) || window.DEMO.model.state.adding.has(id), target.id, { timeout: 20_000 })
+        .then(() => true)
+        .catch(() => false);
+      await page.waitForFunction((id) => !window.DEMO.model.state.adding.has(id), target.id, { timeout: 120_000 }).catch(() => {});
+      const onMap = await page.evaluate((id) => ({ added: window.DEMO.model.state.added.has(id), layers: window.DEMO.manager.list().length }), target.id);
+      await card.click();
+      const goneAgain = await page
+        .waitForFunction((id) => !window.DEMO.model.state.added.has(id), target.id, { timeout: 20_000 })
+        .then(() => true)
+        .catch(() => false);
+      check(key, 'a single click on a card adds the scene and a second one takes it off', addedByClick && onMap.added && goneAgain,
+        `${target.id}: click -> added ${onMap.added} (${onMap.layers} layers), click again -> off the map ${goneAgain}`);
+    }
+
+    // Double click: the map moves to the scene and NOTHING is added -- the
+    // pending single click is dropped by the second one.
+    if (target) {
+      const before = await page.evaluate(() => ({ center: window.DEMO.map.getCenter().toArray(), zoom: window.DEMO.map.getZoom(), added: [...window.DEMO.model.state.added] }));
+      await page.locator(`.cng-is-card[data-scene-id="${attr(target.id)}"] .cng-is-card-main`).dblclick();
+      await page.waitForTimeout(1200); // longer than CLICK_DELAY_MS: a straggling single click would have fired
+      const after = await page.evaluate(() => ({ center: window.DEMO.map.getCenter().toArray(), zoom: window.DEMO.map.getZoom(), added: [...window.DEMO.model.state.added], adding: [...window.DEMO.model.state.adding] }));
+      const moved = after.center[0] !== before.center[0] || after.center[1] !== before.center[1] || after.zoom !== before.zoom;
+      const inside = after.center[0] >= target.bbox[0] - 0.01 && after.center[0] <= target.bbox[2] + 0.01 && after.center[1] >= target.bbox[1] - 0.01 && after.center[1] <= target.bbox[3] + 0.01;
+      check(key, 'a double click zooms to the scene and adds nothing', moved && inside && after.added.length === before.added.length && after.adding.length === 0,
+        `centre ${before.center.map((n) => n.toFixed(3))} z${before.zoom.toFixed(1)} -> ${after.center.map((n) => n.toFixed(3))} z${after.zoom.toFixed(1)}; inside the footprint's box: ${inside}; added ${before.added.length} -> ${after.added.length}`);
+      // Back to where this collection's checks expect to be looking.
+      await page.evaluate(({ center, zoom }) => window.DEMO.map.jumpTo({ center, zoom }), before);
+      await page.waitForTimeout(300);
+    }
+
+    // A double click on an ICON is two presses of that icon, NOT a zoom: an
+    // impatient second press of Add toggles the scene again (a toggle pressed
+    // twice is where it started) and must leave the map exactly where it was
+    // (review, I1 -- it used to zoom).
+    if (target) {
+      const before = await page.evaluate(() => ({ center: window.DEMO.map.getCenter().toArray(), zoom: window.DEMO.map.getZoom() }));
+      await page.locator(`.cng-is-card[data-scene-id="${attr(target.id)}"] [data-role="add"]`).dblclick();
+      await page.waitForTimeout(1200);
+      const after = await page.evaluate((id) => ({
+        center: window.DEMO.map.getCenter().toArray(),
+        zoom: window.DEMO.map.getZoom(),
+        added: window.DEMO.model.state.added.has(id),
+        adding: window.DEMO.model.state.adding.has(id),
+      }), target.id);
+      const still = after.center[0] === before.center[0] && after.center[1] === before.center[1] && after.zoom === before.zoom;
+      check(key, 'a double click on the add icon presses it twice and does not move the map', still,
+        `centre ${before.center.map((n) => n.toFixed(3))} z${before.zoom.toFixed(1)} -> ${after.center.map((n) => n.toFixed(3))} z${after.zoom.toFixed(1)}; the scene ended ${after.added ? 'on the map' : after.adding ? 'still loading' : 'off the map'} (two presses of a toggle)`);
+      // Leave nothing of this check behind, whichever way the two presses fell.
+      await page.waitForFunction((id) => !window.DEMO.model.state.adding.has(id), target.id, { timeout: 120_000 }).catch(() => {});
+      await page.evaluate((id) => window.DEMO.model.remove(id), target.id);
+    }
+
+    // The zoom icon does the same thing from the keyboard path.
+    if (target) {
+      const out = await page.evaluate(async (id) => {
+        const D = window.DEMO;
+        const before = { center: D.map.getCenter().toArray(), zoom: D.map.getZoom() };
+        const button = document.querySelector(`.cng-is-card[data-scene-id="${CSS.escape(id)}"] [data-role="zoom"]`);
+        const label = button?.getAttribute('aria-label') ?? null;
+        button?.click();
+        await new Promise((r) => setTimeout(r, 800));
+        return { before, label, after: { center: D.map.getCenter().toArray(), zoom: D.map.getZoom() }, added: [...D.model.state.added].length };
+      }, target.id);
+      const moved = out.after.center[0] !== out.before.center[0] || out.after.zoom !== out.before.zoom;
+      check(key, "a card's zoom icon moves the map and is named after its scene", moved && /^Zoom to /.test(out.label ?? ''),
+        `"${out.label}": centre ${out.before.center.map((n) => n.toFixed(3))} -> ${out.after.center.map((n) => n.toFixed(3))}, z${out.before.zoom.toFixed(1)} -> ${out.after.zoom.toFixed(1)}`);
+    }
+
+    // --- a click on a footprint, on the MAP ------------------------------------
+    // The same action the card's add gives, for whichever scene is highest in
+    // the list of results at that point.
+    {
+      const aim = await page.evaluate(() => {
+        const D = window.DEMO;
+        const canvas = D.map.getCanvas().getBoundingClientRect();
+        const panel = document.querySelector('.cng-imagery-search')?.getBoundingClientRect();
+        // A grid of candidate points, skipping anything under the panels.
+        for (let fx = 0.3; fx <= 0.95; fx += 0.08) {
+          for (let fy = 0.2; fy <= 0.9; fy += 0.08) {
+            const point = [canvas.width * fx, canvas.height * fy];
+            if (panel && point[0] < panel.right - canvas.left + 10 && point[1] < panel.bottom - canvas.top + 10) continue;
+            const features = D.map.queryRenderedFeatures(point, { layers: ['cng-layer-imagery-footprints--fill'] });
+            const id = D.model.topOf(features.map((f) => f.properties?.id));
+            if (id && !D.model.state.added.has(id)) return { point, id, x: canvas.left + point[0], y: canvas.top + point[1] };
+          }
+        }
+        return null;
+      });
+      if (!aim) {
+        check(key, 'clicking a footprint adds the top result at that point', false, 'no footprint of an unadded scene was reachable on the map');
+      } else {
+        await page.mouse.click(aim.x, aim.y);
+        const landed = await page
+          .waitForFunction((id) => window.DEMO.model.state.added.has(id) || window.DEMO.model.state.adding.has(id), aim.id, { timeout: 20_000 })
+          .then(() => true)
+          .catch(() => false);
+        await page.waitForFunction((id) => !window.DEMO.model.state.adding.has(id), aim.id, { timeout: 120_000 }).catch(() => {});
+        const state = await page.evaluate((id) => ({ added: window.DEMO.model.state.added.has(id), error: window.DEMO.model.state.addError?.error?.message ?? null }), aim.id);
+        check(key, 'clicking a footprint adds the top result at that point', landed && state.added,
+          `clicked ${aim.point.map((n) => Math.round(n))} -> ${aim.id}${state.error ? `; add error: ${state.error}` : ''}`);
+      }
+    }
+
+    // --- "Add all" -------------------------------------------------------------
+    // Started and then stopped: this check is that the run reports itself and
+    // that stopping it keeps what it had already added -- not that a browser
+    // will hold ten COGs at once.
+    {
+      const labelBefore = await page.evaluate(() => {
+        const D = window.DEMO;
+        // Something must be left to add, or the button is "All added" and
+        // this check would be measuring its own setup.
+        const spare = D.model.state.scenes.find((s) => D.model.state.added.has(s.id));
+        if (D.model.state.scenes.every((s) => D.model.state.added.has(s.id)) && spare) D.model.remove(spare.id);
+        const b = document.querySelector('[data-role="add-all"]');
+        return { text: b?.textContent ?? null, hidden: b?.hidden ?? null, added: [...D.model.state.added].length };
+      });
+      // What the panel said WHILE it ran is recorded as it happens, not
+      // sampled afterwards: a list the search has narrowed to one scene can
+      // be done before any poll of ours comes round.
+      const seen = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const frames = [];
+        const off = D.model.on('change', () => {
+          frames.push({
+            text: document.querySelector('[data-role="add-all"]')?.textContent ?? null,
+            line: document.querySelector('.cng-is-status-line')?.textContent ?? '',
+            running: D.model.state.addingAll !== null,
+          });
+        });
+        // Dispatched, not `locator.click()`: an aria-disabled button is one
+        // Playwright refuses to click, and whether this one is disabled is
+        // part of what is being checked (W8).
+        document.querySelector('[data-role="add-all"]')?.click();
+        // Stop it as soon as one scene has landed. With a longer list that
+        // leaves the rest unadded, which is the point of a Stop button.
+        await new Promise((resolve) => {
+          const done = () => D.model.state.addingAll === null || D.model.state.addingAll.done >= 1;
+          const tick = () => (done() ? resolve() : setTimeout(tick, 50));
+          tick();
+        });
+        const left = D.model.state.addingAll ? D.model.state.addingAll.total - D.model.state.addingAll.done : 0;
+        D.model.cancelAddAll();
+        await new Promise((r) => setTimeout(r, 300));
+        off();
+        return {
+          frames,
+          left,
+          after: {
+            text: document.querySelector('[data-role="add-all"]')?.textContent ?? null,
+            added: [...D.model.state.added].length,
+            run: D.model.state.addingAll,
+          },
+        };
+      });
+      const during = seen.frames.find((f) => f.running) ?? { text: null, line: '' };
+      const after = seen.after;
+      check(key, '"Add all" runs down the top of the list, says so, and stops where it is told',
+        /^Stop \(\d+\/\d+\)$/.test(during.text ?? '') && /^Adding \d+ of [\d,]+ scenes? to the map…$/.test(during.line) && after.run === null && after.added > labelBefore.added,
+        `"${labelBefore.text}" -> "${during.text}" ("${during.line}") -> "${after.text}"; ${labelBefore.added} scenes on the map -> ${after.added}, ${seen.left} left unadded when it was stopped`);
+    }
+
+    // --- "Zoom to" in the layer panel ------------------------------------------
+    {
+      const out = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const rows = [...document.querySelectorAll('.layer-control-item[data-layer-id]')];
+        const withButton = rows.filter((r) => r.querySelector('.cng-layer-zoom-btn'));
+        const row = withButton.find((r) => D.manager.get(r.dataset.layerId)?.bbox);
+        if (!row) return { rows: rows.length, buttons: withButton.length, moved: false, label: null };
+        const bbox = D.manager.get(row.dataset.layerId).bbox;
+        D.map.jumpTo({ center: [0, 0], zoom: 1 });
+        await new Promise((r) => setTimeout(r, 200));
+        const button = row.querySelector('.cng-layer-zoom-btn');
+        const label = button.getAttribute('aria-label');
+        // `fitBounds` eases there; from the whole world to one scene that
+        // takes longer than any fixed wait worth writing.
+        const landed = new Promise((resolve) => D.map.once('moveend', resolve));
+        button.click();
+        await Promise.race([landed, new Promise((r) => setTimeout(r, 8000))]);
+        const centre = D.map.getCenter().toArray();
+        return {
+          rows: rows.length,
+          buttons: withButton.length,
+          label,
+          bbox,
+          centre,
+          moved: centre[0] >= bbox[0] - 0.5 && centre[0] <= bbox[2] + 0.5 && centre[1] >= bbox[1] - 0.5 && centre[1] <= bbox[3] + 0.5,
+        };
+      });
+      check(key, 'the layer panel has a "zoom to" on every row that knows where it is, and it moves the map', out.buttons > 0 && out.moved && /^Zoom to /.test(out.label ?? ''),
+        `${out.buttons} of ${out.rows} rows have one; "${out.label}" moved the view to ${out.centre?.map((n) => n.toFixed(2))} inside ${JSON.stringify(out.bbox)}`);
+    }
   }
 
   // --- 9b. The panel's words stay put (Phase 2 review, I5) -------------------------------------
@@ -595,6 +852,33 @@ async function runCase(key, expect, page) {
       `removed: ${out.gone.panels} panels, source left: ${out.gone.source}, ${out.gone.layers} layers left; added again: "${out.title}", ${out.status}, ${out.scenes} scenes, ${out.cards} cards, ${out.footprints} footprints`);
   }
 
+  // --- 9e. What tiles.portolan-sdi.org serves, and what it does not ---------------------
+  //
+  // The service's index keys collection-level COGs, collection item mirrors
+  // and zarr -- not per-item asset hrefs. So a collection whose overview it
+  // holds gets a server-rendered backdrop (NAIP's national overview, the one
+  // file of these three collections it holds), and every scene stays on the
+  // client-side COG path. This check is that the page REPORTS which, and that
+  // anything it moved over really draws from the service.
+  {
+    const tiles = await page.evaluate(() => {
+      const D = window.DEMO;
+      const served = D.manager.list().filter((e) => e.kind === 'raster-tiles');
+      return {
+        ...D.tiles,
+        layers: served.map((e) => ({ id: e.id, status: e.status, tiles: e.spec?.source?.tiles ?? [], maxzoom: e.spec?.source?.maxzoom ?? null })),
+        status: document.getElementById('status')?.textContent ?? '',
+      };
+    });
+    const fromService = tiles.layers.every((l) => l.tiles.every((t) => t.startsWith(tiles.service)) && l.status !== 'error');
+    const counted = tiles.layers.length === tiles.moved.length;
+    const said = tiles.moved.length ? tiles.status.includes('served by') : tiles.status.includes('holds none of this collection');
+    check(key, 'collection files the tiles service holds are drawn as server tiles, and the page says which', !tiles.error && fromService && counted && said,
+      tiles.moved.length
+        ? `${tiles.moved.length} moved over: ${tiles.moved.map((m) => `${m.id} -> ${m.tilesetId}/${m.preset}`).join(', ')}; layers ${tiles.layers.map((l) => `${l.id} (${l.status}, maxzoom ${l.maxzoom})`).join(', ')}`
+        : `nothing moved over; ${tiles.kept.length} collection COG(s) the service does not hold: ${tiles.kept.map((k) => k.url).join(', ') || 'none'}; scenes stay on the client-side COG path`);
+  }
+
   // --- 10. Thumbnails are lazy and http(s); nothing went to epsg.io; no console errors -----
   {
     const thumbs = await page.evaluate(() => [...document.querySelectorAll('.cng-is-card img')].map((img) => ({ lazy: img.loading === 'lazy', http: /^https?:\/\//.test(img.getAttribute('src') ?? '') })));
@@ -611,6 +895,165 @@ async function runCase(key, expect, page) {
     const excused = errors.length - own.length;
     check(key, 'no console errors', own.length === 0,
       `${own.length ? own.join(' | ').slice(0, 600) : 'none of the page\'s own'}${excused ? `; ${excused} from the data host or network (5xx or a dropped request), each retried${dropped.length ? `: ${dropped.join(' | ').slice(0, 200)}` : ''}` : ''}`);
+  }
+}
+
+/**
+ * `pqidx`: the same page, the same default query, planned from a PUBLISHED
+ * INDEX of the 2025 part's footer instead of the footer itself
+ * (spec-draft/parquet-sidecar.md §12's "validating the client end to end").
+ *
+ * Nothing on the data host changes: an index's offsets are absolute, so it
+ * may be served from anywhere, and here it is served from this repo's own
+ * `serve.py` while the 6.31 GB parquet is read live from source.coop. That is
+ * the whole point of the mode -- the feature can be proved before any
+ * publisher republishes.
+ *
+ * The index itself is generated, never committed (400 KB), by:
+ *
+ *   node tools/make-parquet-index.mjs \
+ *     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+ *     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+ *     --stats datetime,eo:cloud_cover \
+ *     --out examples/imagery-search/.pqidx/'year=2025.items.pqidx.json'
+ *
+ * `.pqidx/` is gitignored. Set PQIDX_DIR to serve one from elsewhere.
+ */
+async function runPqidx(page) {
+  const key = 'pqidx';
+  const { existsSync, readdirSync, statSync } = await import('node:fs');
+  const dir = process.env.PQIDX_DIR ?? new URL('./.pqidx/', import.meta.url).pathname;
+  const file = 'year=2025.items.pqidx.json';
+  if (!existsSync(`${dir}${file}`)) {
+    check(key, 'the generated index is there to serve', false,
+      `${dir}${file} is missing -- generate it with tools/make-parquet-index.mjs (see this file's comment)${existsSync(dir) ? `; the directory holds ${readdirSync(dir).join(', ') || '(nothing)'}` : ''}`);
+    return;
+  }
+  const indexBytes = statSync(`${dir}${file}`).size;
+  // The template is filled from each part's URL: `{parent}` is its last
+  // directory segment (`year=2025`), `{name}` the file's basename. Only the
+  // part a June 2025 window selects is ever asked for; every other part's
+  // index would 404 and fall back to the footer, which is why `indexNaming`
+  // is opt-in.
+  const template = `http://localhost:${port}/examples/imagery-search/.pqidx/{parent}.{name}.pqidx.json`;
+
+  /** Load the page once and run the default search, logging every request. */
+  const run = async (usePqidx) => {
+    const requests = [];
+    const errors = [];
+    const t0 = Date.now();
+    // The index's own path, NOT the page URL -- which carries the template in
+    // its query string and so matches a naive `includes('.pqidx.json')`.
+    const isIndex = (url) => /\.pqidx\.json$/.test(url.split('?')[0]);
+    const onResponse = (res) => {
+      const url = res.request().url();
+      if (url.startsWith(`http://localhost:${port}/`) && !isIndex(url)) return;
+      const range = /bytes (\d+)-(\d+)\/(\d+)/.exec(res.headers()['content-range'] ?? '');
+      const bytes = Number(res.headers()['content-length'] ?? 0);
+      requests.push({
+        url,
+        at: Date.now() - t0,
+        bytes: Number.isFinite(bytes) ? bytes : 0,
+        // A footer read is the one that runs to the END of the file.
+        footer: Boolean(range) && Number(range[2]) === Number(range[3]) - 1,
+        index: isIndex(url),
+        parquet: /\.parquet(\?|$)/.test(url),
+      });
+    };
+    const onError = (m) => { if (m.type() === 'error') errors.push(m.text()); };
+    page.on('response', onResponse);
+    page.on('console', onError);
+    try {
+      const started = Date.now();
+      const url = `${base}?collection=s2&verify=1${usePqidx ? `&pqidx=${encodeURIComponent(template)}` : ''}`;
+      await page.goto(url, { waitUntil: 'load' });
+      await page.waitForFunction(() => /^(ready|error):/.test(document.getElementById('status')?.textContent ?? ''), undefined, { timeout: 120_000 });
+      const warmed = Date.now() - started;
+      const out = await page.evaluate(async () => {
+        const D = window.DEMO;
+        const t0 = performance.now();
+        let firstSceneAt = null;
+        const off = D.model.on('change', (s) => { if (firstSceneAt === null && s.scenes.length > 0) firstSceneAt = performance.now() - t0; });
+        await D.control.search();
+        off();
+        const s = D.model.state;
+        return {
+          elapsed: performance.now() - t0,
+          firstSceneAt,
+          status: s.status,
+          error: s.error?.message ?? null,
+          scenes: s.scenes.map((x) => x.id),
+          plan: s.plan ? { prune: s.plan.prune, files: s.plan.files, rowGroups: s.plan.rowGroups, requests: s.plan.requests, metadataSource: s.plan.metadataSource, warnings: s.plan.warnings.map((w) => w.code) } : null,
+        };
+      });
+      return { ...out, warmed, requests, errors };
+    } finally {
+      page.off('response', onResponse);
+      page.off('console', onError);
+    }
+  };
+
+  const viaIndex = await run(true);
+  const viaFooter = await run(false);
+  if (!viaIndex.plan || !viaFooter.plan) {
+    check(key, 'both runs searched', false, `index run: ${viaIndex.status} ${viaIndex.error ?? ''}; footer run: ${viaFooter.status} ${viaFooter.error ?? ''}`);
+    return;
+  }
+
+  const of = (run, pred) => run.requests.filter(pred);
+  const bytes = (rows) => rows.reduce((n, r) => n + r.bytes, 0);
+  const items2025 = (r) => r.parquet && r.url.includes('year=2025/items.parquet');
+
+  // 1. The footer of the 6.31 GB file was never touched.
+  const footerReads = of(viaIndex, (r) => items2025(r) && r.footer);
+  const indexReads = of(viaIndex, (r) => r.index);
+  check(key, 'the index replaced the footer: no footer-range request to items.parquet', footerReads.length === 0 && indexReads.length === 1,
+    `${footerReads.length} footer reads of items.parquet (the footer path made ${of(viaFooter, (r) => items2025(r) && r.footer).length}); ${indexReads.length} index fetch of ${(indexBytes / 1e3).toFixed(0)} KB, at ${indexReads.map((r) => `${r.at}ms`).join(', ')} -- the warm's, which the search then found in the plan cache`);
+
+  // 2. metadataSource says so, and nothing was warned about.
+  check(key, "the plan says metadataSource: 'index'", viaIndex.plan.metadataSource === 'index' && viaFooter.plan.metadataSource === 'footer',
+    `index run: ${viaIndex.plan.metadataSource}, warnings ${JSON.stringify(viaIndex.plan.warnings)}; footer run: ${viaFooter.plan.metadataSource}`);
+
+  // 3. The pruning narration is identical, stage for stage, basis included.
+  const same = JSON.stringify(viaIndex.plan.prune) === JSON.stringify(viaFooter.plan.prune);
+  const rg = viaIndex.plan.prune.find((s) => s.stage === 'row-group-bbox');
+  check(key, 'est.prune is identical to the footer path, down to the basis', same && rg?.before > 100 && rg.after < rg.before / 5,
+    `row-group-bbox ${rg?.before} -> ${rg?.after} by '${rg?.basis}'; every stage equal: ${same}${same ? '' : `\n  index:  ${JSON.stringify(viaIndex.plan.prune)}\n  footer: ${JSON.stringify(viaFooter.plan.prune)}`}`);
+
+  // 4. The answer itself.
+  check(key, 'the scene list is identical to the footer path\'s', viaIndex.scenes.length > 0 && viaIndex.scenes.join('|') === viaFooter.scenes.join('|'),
+    `${viaIndex.scenes.length} scenes either way; files ${JSON.stringify(viaIndex.plan.files)} vs ${JSON.stringify(viaFooter.plan.files)}; rowGroups ${JSON.stringify(viaIndex.plan.rowGroups)} vs ${JSON.stringify(viaFooter.plan.rowGroups)}`);
+
+  // 5. And what it cost, both ways. Reported, not asserted: every request to
+  //    this host varies by seconds run to run, so a threshold here would be
+  //    a coin toss (AGENTS.md recipe 7 says the same of the cold footer).
+  // The split between "metadata" and "rows" cannot be read off the request
+  // log alone: hyparquet's footer read is a 64 KiB tail to the end of the
+  // file AND a second range for the rest of the footer, and that second one
+  // looks exactly like a row read. So the parquet total is reported whole,
+  // and the difference between the two runs IS the footer.
+  const summary = (run, label) => {
+    // STAC documents and the index -- not the basemap's tiles and styles.
+    const docs = run.requests.filter((r) => r.index || /\.json$/.test(r.url.split('?')[0]));
+    const parquet = run.requests.filter((r) => r.parquet);
+    return `${label}: page+warm ${ms(run.warmed)}, first scene ${run.firstSceneAt === null ? 'n/a' : ms(run.firstSceneAt)}, search ${ms(run.elapsed)}; documents ${docs.length} / ${(bytes(docs) / 1e3).toFixed(0)} KB; parquet ${parquet.length} requests / ${(bytes(parquet) / 1e6).toFixed(2)} MB`;
+  };
+  console.log(`      ${summary(viaIndex, 'index ')}`);
+  console.log(`      ${summary(viaFooter, 'footer')}`);
+  timings[key] = { first: viaIndex.elapsed, firstRequests: null, repeat: viaFooter.elapsed, repeatRequests: null };
+
+  const own = [...viaIndex.errors, ...viaFooter.errors].filter((e) => !/Failed to load resource: (net::ERR_|the server responded with a status of 5\d\d)/.test(e));
+  check(key, 'no console errors in either run', own.length === 0, own.length ? own.join(' | ').slice(0, 400) : 'none');
+}
+
+if (only === 'pqidx') {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  try {
+    await runPqidx(page);
+  } catch (err) {
+    check('pqidx', 'the run got to the end', false, String(err?.message ?? err).split('\n')[0].slice(0, 300));
+  } finally {
+    await page.close();
   }
 }
 

@@ -61,7 +61,7 @@ function baseCeiling() {
  * default is 0 for a streaming format (it writes bytes as they arrive,
  * holding nothing beyond one batch) and 3 for a buffering one (the
  * generic "accumulates the whole output, plus working copies" case --
- * `format-gpkg`'s measured 2.9 is why this is a per-format override, not
+ * `format-gpkg`'s measured 3.0 is why this is a per-format override, not
  * a constant).
  *
  * @param {{ streaming?: boolean, capabilities?: { memoryFactor?: number } }} format
@@ -71,6 +71,31 @@ export function memoryFactorOf(format) {
   const declared = format?.capabilities?.memoryFactor;
   if (typeof declared === 'number') return declared;
   return format?.streaming ? 0 : 3;
+}
+
+/**
+ * A ceiling the FORMAT itself imposes, whatever the memory derivation
+ * says -- `capabilities.maxOutputBytes`, in bytes, or `null` for a format
+ * with no such limit.
+ *
+ * This exists because "how much can this format write" and "how much
+ * memory does this writer hold" are two different questions, and before
+ * `@cngeo/format-shapefile` started streaming only the second one was
+ * ever asked. A Shapefile's .shp and .dbf each stop being addressable
+ * around 2 GiB (`.shx` stores byte offsets as signed int32 counts of
+ * 16-bit words) -- that is a fact about the file format, true on a
+ * 64-core server writing straight to disk, and it should be what refuses
+ * an over-large Shapefile, with `suggestedFormats` naming the formats
+ * that have no such limit. A memory budget standing in for it both
+ * refused downloads that would have been fine and said the wrong thing
+ * about why.
+ *
+ * @param {{ capabilities?: { maxOutputBytes?: number } }} format
+ * @returns {number|null}
+ */
+export function maxOutputBytesOf(format) {
+  const declared = format?.capabilities?.maxOutputBytes;
+  return typeof declared === 'number' && declared > 0 ? declared : null;
 }
 
 /**
@@ -130,7 +155,7 @@ export function effectiveCeiling({ format, sink, overrides = {} } = {}) {
       // But `blobSink` genuinely refuses to write above `blobBytes`
       // (`SINK_QUOTA_EXCEEDED` in sinks.js) regardless of what the
       // format's own memory factor would otherwise allow -- without this,
-      // gpkg (factor 2.9) passes the gate up to ~353 MiB while the sink
+      // gpkg (factor 3.0) passes the gate up to ~341 MiB while the sink
       // itself dies at 256 MiB (geoparquet was the other example, at factor
       // 2 and 512 MiB, until it began streaming in GitHub issue #4),
       // so a user waits through the whole read-and-encode only to hit a
@@ -144,6 +169,11 @@ export function effectiveCeiling({ format, sink, overrides = {} } = {}) {
         outputBytes = Math.min(outputBytes, blobLimit);
       }
     }
+    // A limit the format itself imposes narrows either derivation, and is
+    // never narrowed BY them -- an explicit `overrides.outputBytes` has
+    // already won above if there was one.
+    const formatMax = maxOutputBytesOf(format);
+    if (formatMax !== null) outputBytes = Math.min(outputBytes, formatMax);
   }
 
   return {

@@ -12,8 +12,8 @@ Plain ESM + JSDoc. No build step. It imports only `@cngeo/spec`.
 <script type="importmap">
 {
   "imports": {
-    "@cngeo/spec":      "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js",
-    "@cngeo/timeline":  "https://cdn.jsdelivr.net/npm/@cngeo/timeline@0.4.0/src/index.js"
+    "@cngeo/spec":      "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js",
+    "@cngeo/timeline":  "https://cdn.jsdelivr.net/npm/@cngeo/timeline@0.5.0/src/index.js"
   }
 }
 </script>

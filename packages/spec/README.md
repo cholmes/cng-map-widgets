@@ -44,7 +44,7 @@ import { buildArea, normalizeName } from '@cngeo/spec';
 ```
 
 From npm: `npm i @cngeo/spec`, or the CDN form —
-`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js'`.
+`import { buildArea } from 'https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js'`.
 The module code never changes between those; only the specifier does.
 
 ## Size
@@ -53,13 +53,20 @@ No build step exists yet, so what crosses the wire is the commented source.
 
 | | files | raw | gzip | gzip, comments stripped | design-doc budget (§4.5) |
 |---|---|---|---|---|---|
-| `@cngeo/spec` src | 9 | 47.0 KiB | 13.8 KiB | **6.2 KiB** | ≤ 10 KB min+gz |
+| `@cngeo/spec` src | 12 | 114.6 KiB | 35.6 KiB | **15.0 KiB** | ≤ 10 KB min+gz |
 
-Measured with `cat src/*.js | gzip -9`; the stripped column is the same with
-block and line comments removed, which is the closest honest stand-in for the
-minified build that §4.5 budgets against. This package is comfortably inside
-its budget; the gap between columns 4 and 5 is doc comments, which a build
-would drop.
+Measured 2026-12-14 with `cat src/*.js | gzip -9`; the stripped column is the
+same with block and line comments removed, which is the closest honest
+stand-in for the minified build that §4.5 budgets against. The gap between
+columns 4 and 5 is doc comments, which a build would drop.
+
+This package is **over** its budget, by 5.0 KiB. The condition model is why:
+`conditions.js` is about 4 KiB stripped and `cql2.js` — the CQL2-Text parser
+that reads a publisher's filter into the same vocabulary — about 2.6 KiB, and
+both are here rather than in `@cngeo/extract-core` because `@cngeo/maplibre`
+has to reach them and does not depend on that package. The design doc's §4.5 amendment carries the
+row; the alternative — a copy of the predicate vocabulary per package — is
+the thing `@cngeo/spec` exists to prevent.
 
 ---
 
@@ -387,6 +394,136 @@ gives a layer whose ref is gone, which the renderer reports as an error rather
 than drawing nothing — the honest answer for a layer that only ever existed in
 one tab.
 
+### The condition model
+
+A reader's query as editable rows — `{ column, op, value, kind }` — and its
+compilation into the `FilterSpec` vocabulary `@cngeo/extract-core` executes.
+This is portolan-browser's GeoParquet/Iceberg query builder, moved here so
+that a query panel, a scene search and a layer's saved default-selection rule
+mean the same thing by a filter. No DOM, no I/O.
+
+```js
+import {
+  columnsFromParquetSchema, filterableColumns,
+  addCondition, retargetCondition, patchCondition,
+  validateConditions, compileConditions, filterFromConditions,
+} from '@cngeo/spec';
+
+// Type a file's columns from its footer. GeoParquet 1.x geometry is plain
+// WKB in a BYTE_ARRAY, so the geometry column is named, not guessed.
+const columns = filterableColumns(columnsFromParquetSchema(metadata, { geometryColumn: 'geometry' }));
+// [{ name: 'confidence', type: 'float32', kind: 'number' }, ...]
+
+let conditions = addCondition([], columns);                      // one row, first column
+conditions = patchCondition(conditions, 0, { op: 'gte', value: '98' });
+
+validateConditions(conditions);        // null, or { index, reason: 'invalidNumber' | ... }
+compileConditions(conditions).where;   // [{ col: 'confidence', op: '>=', value: 98 }]
+
+// Everything a query needs, in one object:
+const { filter, area, warnings, unsupported } = filterFromConditions(conditions, {
+  bbox: covering,        // the dataset's bbox covering; `is within box` needs it
+  geometryColumn: 'geometry',
+  limit: 200,
+  base: savedSelectionRule,   // its own `where` is kept, and these AND onto it
+});
+```
+
+| export | notes |
+|---|---|
+| `OPERATORS` / `OPERATORS_BY_KIND` | The operator vocabulary, keyed by itself so a localized view can use the key as a locale key. Kinds: `text`, `number`, `date`, `boolean`, `geometry`. |
+| `columnKind(type)` | A type label → a kind, or `other` for what no box filter can compare (a geometry in another CRS, a geography, a struct, a list, binary). Reads Iceberg names (`long`, `decimal(9,2)`, `timestamptz`) and the Arrow spellings a STAC `table:columns` carries (`int64`, `timestamp[us, tz=UTC]`). |
+| `columnsFromParquetSchema(metadata, { geometryColumn? })` / `columnsFromTableColumns(list)` | `{ name, type, kind }[]` from a parquet footer or a STAC `table:columns` (repeats collapsed). |
+| `filterableColumns(fields)` / `sridGeometryColumns(fields)` | The columns to offer; and the geometry columns nothing can place, by name, for a warning. |
+| `newCondition`, `addCondition`, `removeCondition`, `patchCondition`, `retargetCondition`, `columnsForCondition` | Pure list editing. `retargetCondition` keeps the operator and value when the new column takes them; `columnsForCondition` keeps offering a column this snapshot no longer has, so a row still says what it reads. |
+| `isCompleteCondition` / `completeConditions` / `needsValue` | A row in progress is left out of a run. A null check needs no value. |
+| `validateConditions(conditions)` | `{ index, reason }` or null. Reasons: `CONDITION_ERROR_NUMBER` (`'invalidNumber'`), `CONDITION_ERROR_DATE`, `CONDITION_ERROR_BBOX`. `index` counts complete rows. |
+| `compileConditions(conditions, options?)` | `{ where, area, spatial, warnings, unsupported }`. See the table below. |
+| `filterFromConditions(conditions, options?)` | `{ filter, area, warnings, unsupported }` — a complete `FilterSpec` for `queryRows` / `estimate` / `download`. |
+| `conditionToPredicate`, `whereFromConditions`, `conditionColumns`, `conditionsKey`, `parseBbox` | The pieces. `conditionsKey` identifies a query (row ids excluded), for a cache or a saved rule. |
+| `describeCondition` / `describeConditions` | One query in English, for a status line or a layer subtitle. A localized host builds its own from `op`. |
+
+**What each operator becomes.** Eleven of thirteen are exact: `eq`/`ne`/`gt`/
+`gte`/`lt`/`lte` are `=`/`!=`/`<`/`<=`/`>`/`>=` (SQL's null rule included — no
+comparison matches a null, not even `is not`); `isNull`/`notNull` are
+`is_null`/`is_not_null` on a column of any kind; `starts` is `ilike`
+`value%`; `within` is four comparisons on the bbox covering, which is exact
+because a geometry lies inside an axis-aligned box exactly when its bounding
+box does; `intersects` becomes the `area` + `spatial.mode: 'intersects'` the
+engine already answers with a bbox prune and an exact edge test.
+
+Two differ from the SQL the browser used to generate, and are reported in
+`warnings` so a view can say so:
+
+- `contains` and `starts` are `ilike` `%value%` and `value%`, so a `%` or `_`
+  in the value is a **wildcard** (code `like-wildcards`, raised by both).
+  `Predicate`'s LIKE has no escape, and adding one would mean a new operator
+  in a vocabulary `prune.js`, a Python reader and every serialized
+  `FilterSpec` have to agree on.
+- a number past the exactly-representable integer range is rounded (code
+  `number-precision`), because `ScalarValue` is `string|number|boolean|null`:
+  a `FilterSpec` is embedded in a shareable `DownloadRequest` and must
+  survive `JSON.stringify`. The test asks the parsed value, not its spelling,
+  so `9007199254740993.0` and `+9007199254740993` warn exactly as the bare
+  digits do. A caller that needs exactness can put a `BigInt` into the
+  compiled `where` — both the evaluator and the row-group pruner compare
+  BigInts exactly.
+
+And one has no predicate: `geoContains` ("the geometry contains this box") is
+a containment test on decoded geometry, which neither `Predicate` nor
+`SpatialFilter` offers. It is listed in `unsupported` (`reason:
+'no-predicate'`) rather than approximated — a bbox-level answer would be
+wrong, not merely loose, for any concave shape. The other reasons are
+`no-bbox-covering`, `not-the-geometry-column` and `one-area-per-filter`.
+
+### CQL2-Text
+
+The same predicate vocabulary, read from the filter language STAC writes in.
+A publisher's default selection for a mosaic
+([stac-mosaic](https://github.com/cholmes/stac-mosaic)'s `mosaic:default.filter`)
+is CQL2-Text; so is a `filter` in an Item Search request. This parses the
+subset the extension requires into the `Predicate` rows `compileConditions`
+produces, so a published rule and a reader's own conditions are one model and
+compose:
+
+```js
+import { parseCql2Text, filterFromConditions } from '@cngeo/spec';
+
+const rule = parseCql2Text("eo:cloud_cover < 20 AND datetime >= TIMESTAMP('2024-01-01T00:00:00Z')");
+rule.ok;           // true
+rule.where;        // [{ col: 'eo:cloud_cover', op: '<', value: 20 },
+                   //  { col: 'datetime', op: '>=', value: Date(2024-01-01) }]
+rule.conditions;   // the same rule as editable rows, or null when it is not a flat AND
+rule.columns;      // ['eo:cloud_cover', 'datetime'] -- what the file must hold
+
+// The publisher's rule as the base, the reader's conditions ANDed onto it.
+filterFromConditions(readerConditions, { columns, base: { where: rule.where } });
+```
+
+- The subset is the one the extension requires: `AND`, `OR`, `NOT`,
+  parentheses, `=`, `<>`/`!=`, `<`, `<=`, `>`, `>=`, `IS [NOT] NULL`, `IN`,
+  `BETWEEN`, `LIKE`, and `DATE(...)`/`TIMESTAMP(...)` literals, over a
+  property on the left and a literal on the right. Property names may be
+  quoted (`"eo:cloud_cover"`) and may contain colons unquoted. A date
+  literal becomes a real `Date`, which is what hyparquet decodes a timestamp
+  column to and what `compareScalar` compares.
+- Anything outside it is **refused, with a reason and an offset**, never
+  approximated: `CQL2_REFUSALS.SPATIAL` (`S_INTERSECTS` and the rest),
+  `.TEMPORAL` (`T_AFTER`), `.ARITHMETIC`, `.ARRAY`, `.FUNCTION`,
+  `.PROPERTY_TO_PROPERTY`, `.NOT_A_LITERAL`, `.SYNTAX`, `.EMPTY`,
+  `.TRAILING`, and `.UNSUPPORTED_LANG` for a rule whose `filter-lang` names a
+  language this parser does not read — a different thing for a host to say,
+  and a different thing for a publisher to fix, from "it uses a function the
+  subset excludes". A refusal is a published rule this client cannot honour, and
+  a caller that draws the data anyway is drawing something other than what
+  the publisher selected — so `ok: false` is worth showing, not swallowing.
+- `NOT` parses, and warns `not-null-logic`: SQL's three-valued logic and this
+  evaluator's two-valued one differ on `NOT (a = 1)` where `a` is null. The
+  divergence is the extension's own known issue; the warning says where it
+  can bite.
+- `describeWhere(where)` renders a compiled rule as one line of English, for
+  a panel that has to say what a reader is looking at.
+
 ### Errors
 
 | export | notes |
@@ -400,7 +537,20 @@ one tab.
 not.** `retryable` defaults to `true` for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
 `FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`,
-`ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`, and `false` otherwise.
+`FORMAT_WORKER_TIMEOUT`, `ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`,
+and `false` otherwise.
+
+Two codes belong to a format plugin's own scratch storage and its own
+worker, and today only `@cngeo/format-gpkg`'s OPFS writer raises either:
+`FORMAT_QUOTA_EXCEEDED` -- the browser's storage quota ran out mid-write,
+which no `Ceiling` can predict, since a streaming format's "unbounded" is
+about the package's memory and not the browser's disk (the half-written
+file is deleted first; offer `geojson` or `parquet-raw`); and
+`FORMAT_WORKER_TIMEOUT` -- the plugin's worker stopped answering, with
+`context.step` naming the protocol stage. The usual cause of the second is
+the browser killing a worker under memory pressure, which fires no
+`error` event at all in Chromium, so a deadline is the only way to notice
+it; it is retryable because a retry spawns a fresh worker.
 
 Three codes belong to layers: `LAYER_INVALID` — a `LayerSpec` failed
 validation (`context.field`), or its id is already in the stack
@@ -458,7 +608,7 @@ it is the package that can throw most of them.
 
 | export | notes |
 |---|---|
-| `VERSION` | `'0.4.0'`. |
+| `VERSION` | `'0.5.0'`. |
 
 ---
 

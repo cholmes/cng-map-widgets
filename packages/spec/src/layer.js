@@ -22,13 +22,13 @@ import { CngError } from './errors.js';
 export const LAYER_SPEC = 'cng-layer/1.0';
 
 /** Every kind a LayerSpec may carry. */
-export const LAYER_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
+export const LAYER_KINDS = Object.freeze(['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline', 'table', 'unsupported']);
 
 /** The kinds a map can draw. `table` and `unsupported` are described, not drawn. */
-export const RENDERABLE_KINDS = Object.freeze(['pmtiles-vector', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
+export const RENDERABLE_KINDS = Object.freeze(['pmtiles-vector', 'raster-tiles', 'cog', 'scenes', 'geojson', 'iceberg', 'timeline']);
 
 /**
- * @typedef {'pmtiles-vector'|'cog'|'scenes'|'geojson'|'iceberg'|'timeline'|'table'|'unsupported'} LayerKind
+ * @typedef {'pmtiles-vector'|'raster-tiles'|'cog'|'scenes'|'geojson'|'iceberg'|'timeline'|'table'|'unsupported'} LayerKind
  * @typedef {{ text?: string, license?: string, url?: string, shareAlike?: boolean, share_alike?: boolean }} LayerAttribution
  * @typedef {Object} LayerSpec
  * @property {'cng-layer/1.0'} spec
@@ -71,8 +71,42 @@ const SOURCE_CHECKS = {
     }
     if (source.style !== undefined) requireUrl(source.style?.url, 'source.style.url');
   },
+  // A server-rendered XYZ raster tileset, read off a TileJSON: what a
+  // tiles.portolan-sdi.org `/raster/{id}/{preset}/tilejson.json` carries, and
+  // the one tier of the seamless raster ladder that needs no client renderer
+  // beyond a MapLibre `{type: 'raster'}` source. `tiles` holds the templates
+  // themselves rather than the TileJSON URL: a LayerSpec is self-contained
+  // (so a stack can be saved and replayed), and handing MapLibre the document
+  // URL would cost a second fetch of it per layer.
+  'raster-tiles'(source) {
+    if (!Array.isArray(source.tiles) || source.tiles.length === 0) {
+      throw invalid('A raster-tiles LayerSpec needs source.tiles: at least one XYZ tile template', 'source.tiles');
+    }
+    source.tiles.forEach((template, n) => requireUrl(template, `source.tiles[${n}]`));
+    for (const field of ['minzoom', 'maxzoom', 'tileSize']) {
+      if (source[field] !== undefined && !(typeof source[field] === 'number' && Number.isFinite(source[field]))) {
+        throw invalid(`A raster-tiles LayerSpec's source.${field} must be a finite number`, `source.${field}`);
+      }
+    }
+    if (source.bounds !== undefined) {
+      const b = source.bounds;
+      if (!(Array.isArray(b) && b.length === 4 && b.every((n) => typeof n === 'number' && Number.isFinite(n)))) {
+        throw invalid("A raster-tiles LayerSpec's source.bounds must be [w, s, e, n] with finite numbers", 'source.bounds');
+      }
+    }
+  },
   cog(source) {
     requireUrl(source.url, 'source.url');
+    // The display range, in the file's own digital numbers, for a file that
+    // carries none of its own: anything with more than 8 bits a sample. A
+    // renderer that normalizes by the sample type's range instead draws such
+    // a file almost black. Optional, because an 8-bit RGB COG needs no such
+    // statement and almost no published imagery makes one.
+    if (source.rescale !== undefined) {
+      const r = source.rescale;
+      const fine = Array.isArray(r) && r.length === 2 && r.every((n) => typeof n === 'number' && Number.isFinite(n)) && r[1] > r[0];
+      if (!fine) throw invalid('A cog LayerSpec\'s source.rescale must be [min, max], finite numbers with max > min', 'source.rescale');
+    }
   },
   geojson(source) {
     if (source.url !== undefined) requireUrl(source.url, 'source.url');

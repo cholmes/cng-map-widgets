@@ -49,6 +49,13 @@
 > developers search for; docs state it's place-name/boundary lookup over
 > gazetteer data, not address geocoding. A future public umbrella repo name
 > should prefer "gazetteer" over "geocoding".
+>
+> **Amended 2026-12-13 (0.5.1):** the "not address geocoding" half of that is
+> no longer the scope. A gazetteer that publishes street addresses as rows of
+> its own index — the St. Louis and Bexar County instances — makes address
+> lookup the same operation as place lookup, over the same file. The scope
+> rule that replaces it: *this finds what the gazetteer publishes, and
+> invents nothing it does not.* The naming split stands unchanged.
 
 **Date:** 2026-11-12
 **Status:** Draft for review

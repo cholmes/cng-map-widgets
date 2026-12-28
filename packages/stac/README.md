@@ -5,10 +5,13 @@ imagery, search a `collections.parquet` index, and read an Apache Iceberg
 table. Headless — no DOM and no map library; the controls that use it live in
 `@cngeo/maplibre`.
 
-Five things, each usable without the others: `layersFromCollection`,
-`imageryProfile` + `ImagerySearch`, `CatalogIndex`, `chunksFromStac`, and
-`openIcebergTable`. Recipes 6–10 of [`AGENTS.md`](../../AGENTS.md) run each
-against live data.
+Six things, each usable without the others: `layersFromCollection`,
+`imageryProfile` + `ImagerySearch`, `CatalogIndex`, `chunksFromStac`,
+the [stac-mosaic](https://github.com/cholmes/stac-mosaic) reader
+(`mosaicProfile` + `resolveSelection`), the two pieces that turn a whole
+raster collection into one map (`resolveMosaicTileset` and `seamlessTiers`),
+and `openIcebergTable`. Recipes 6-10 of [`AGENTS.md`](../../AGENTS.md) run
+each against live data.
 How it came to be this shape is in
 [`docs/superpowers/specs/2026-11-25-map-widgets-design.md`](../../docs/superpowers/specs/2026-11-25-map-widgets-design.md).
 
@@ -21,9 +24,9 @@ In a page with no build step, an import map. `@cngeo/stac` imports
 <script type="importmap">
 {
   "imports": {
-    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.4.0/src/index.js",
-    "@cngeo/extract-core":  "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.4.0/src/index.js",
-    "@cngeo/stac":          "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.4.0/src/index.js"
+    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js",
+    "@cngeo/extract-core":  "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.5.0/src/index.js",
+    "@cngeo/stac":          "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.5.0/src/index.js"
   }
 }
 </script>
@@ -96,7 +99,7 @@ The first layer takes the collection's `id` and `title`; any further layer
 is `<id>:<asset key>`. `bbox` is left off when the collection's extent
 crosses the antimeridian (no single `[w, s, e, n]` box describes it).
 
-## `imageryProfile(collection, { baseUrl, overrides? })`
+## `imageryProfile(collection, { baseUrl, overrides?, indexes?, indexNaming? })`
 
 Reads an imagery collection into what a scene search needs. Synchronous, no
 fetch. It exists because published imagery collections agree on STAC and on
@@ -162,6 +165,8 @@ import { imageryProfile, ImagerySearch } from '@cngeo/stac';
 
 const search = new ImagerySearch(imageryProfile(collection, { baseUrl: collectionUrl }));
 search.warm();                                  // when the search panel opens; optional
+search.warm({ time: { start: '2025-06-01T00:00:00Z', end: '2025-07-01T00:00:00Z' } });
+                                                 // also prefetches the footer(s) that window needs
 
 const { scenes, truncated, partial, plan } = await search.search({
   area,                                         // an Area, or omit to search everywhere
@@ -201,19 +206,88 @@ footers are kept (a plan cache, 10 minutes and 64 entries by default; `options.m
 pass your own `options.cache` to share one). A repeated search pays for row
 reads only. `onPlan(plan)` fires before any row with what will be read
 (`plan.files`, `plan.rowGroups`) and the pruning narration (`plan.prune`).
-`plan.requests` models one request per row group; the reader makes one per
-column chunk, so expect about four times as many on a wide table.
+`plan.requests` is the real range count: one per RUN of nearby column chunks
+in each row group read, which on a wide table is about four per row group
+(measured: 87 for 21 selected row groups of Sentinel-2's item table). Pass
+`coalesce: true` to `new ImagerySearch(...)` to merge those runs further --
+87 requests become 47 for +26% bytes, measured, which at the engine's 12
+concurrent reads was *not* faster; see `@cngeo/extract-core`'s README for
+when that trade pays.
 
-**`limit`, `sort` and `scanLimit`.** Rows come in file order, so the newest N
-cannot be had without reading every match. A search therefore reads up to
-`scanLimit` matching rows (5,000 by default), then sorts, then cuts to
-`limit`. `truncated` says there were more matches than `scenes` returned;
-`partial: true` says the read itself stopped at `scanLimit`, so the order is
-over that subset only — narrow the area or the dates. `matched` is how many
-rows were read. `onScenes` batches are unsorted and uncut. A non-positive or
-non-finite `limit` (`0`, a negative number, `NaN`) is not refused: it falls
-back to the default (200), the same rule `CatalogIndex.search`'s `limit`
-already followed.
+For a *partitioned* collection (hive, `stac-items` enumeration — Sentinel-2),
+resolving the dataset and listing its parts both start from the same
+`collection.json`, and `ImagerySearch` never fetches that document itself: the
+profile carries the document `imageryProfile()` was handed
+(`profile.collectionDocument`), and `warm()` forwards it straight through to
+`@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions` (`search()`
+itself never needs to: by the time it runs, `warm()` has already resolved the
+dataset and listed its parts, and both are kept in the plan cache). A cold
+search of such a collection used to fetch its `collection.json` three times
+over — once for the page's own `imageryProfile()` call, once more to resolve
+the dataset, and once more again to enumerate its parts.
+
+`warm(window)` goes further: pass it the SAME `{ time, area }` the first
+`search()` call will use (the search panel's own date fields, say) and, for a
+partitioned collection, it also opens the footer(s) of whichever parts that
+window selects — one year out of Sentinel-2's twelve, typically — so that
+first `search()` finds the listing AND the footer already in the plan cache
+and pays for row reads only. Call it again with a new window (the person
+changed a date) to warm that one too: a search that starts before a warm
+finishes shares its in-flight listing/footer loads rather than repeating
+them, and a footer that fails to open while warming is never fatal and never
+fails or poisons the search that follows. `warm()` with no window, or
+`warm({})`, costs exactly what it always did — the listing, never every
+part's footer opened blindly.
+
+**A part can publish an index of its footer.** `cng-pqidx/1.0`
+(`spec-draft/parquet-sidecar.md`) is a small JSON document beside a parquet
+file carrying the slice of its footer a range-reading client needs: on
+Sentinel-2's 2025 part, 0.4 MB and one request in place of 7.9 MB and three.
+The scenes and their order are always identical. `plan.prune` is identical
+too only when the index carries the same statistics as the footer for the
+columns this search reads — a publisher may narrow `--stats`, in which
+case pruning through the index is correspondingly weaker (more read,
+possibly a `no-statistics` the footer path would not raise). `plan.metadataSource`
+(`'footer' | 'index' | 'mixed'`) says which was used. Both `warm()` and `search()` plan from the same thing,
+because `warm()` passes the columns a search reads and an index is used only
+where it covers them.
+
+A collection's items declare their indexes as an asset with
+`roles: ['index']` bound by `cng:indexes`, which costs no extra request.
+**No published collection declares them yet**, so supply them yourself:
+
+```js
+const profile = imageryProfile(collection, {
+  baseUrl: collectionUrl,
+  // Either an exact map from part URL to index URL...
+  indexes: { 'https://…/year=2025/items.parquet': 'http://localhost:8000/items.2025.pqidx.json' },
+  // ...or an opt-in template, filled from each part's URL. `{stem}`, `{name}`
+  // and `{parent}` (the last directory segment, e.g. `year=2025`); it may point
+  // at another host, because an index's offsets are absolute.
+  indexNaming: '{stem}.pqidx.json',
+});
+```
+
+`indexNaming` is the one form that can 404; a miss reads the footer and the
+estimate raises `index-unusable`. Nothing is ever probed speculatively
+otherwise.
+
+**`limit`, `sort` and `scanLimit`.** Rows come in *completion* order — a
+search reads with `deliveryOrder: 'completion'` (extract-core's
+`queryRows`), so a scene from a row group that finished reading first
+reaches `onScenes` before one from an earlier, slower row group, rather
+than waiting for its turn — so the newest N cannot be had without reading
+every match either way. A search therefore reads up to `scanLimit`
+matching rows (5,000 by default), then sorts, then cuts to `limit`.
+`truncated` says there were more matches than `scenes` returned;
+`partial: true` says the read itself stopped at `scanLimit` — **by
+completion order, not file order**, so which matches make the cut can
+depend on which row group happened to finish first — and the order of
+what came back is over that subset only; narrow the area or the dates.
+`matched` is how many rows were read. `onScenes` batches are unsorted,
+uncut, and in completion order too. A non-positive or non-finite `limit`
+(`0`, a negative number, `NaN`) is not refused: it falls back to the default
+(200), the same rule `CatalogIndex.search`'s `limit` already followed.
 
 **A scene's files are resolved when you ask for them**, not for every row.
 `resolveAssets(scene)` returns the first of:
@@ -234,6 +308,14 @@ Otherwise it rejects with `SCENE_ASSETS_UNAVAILABLE` (`context.scene`,
 collection's attribution, the scene's bbox, time span and thumbnail. The
 asset is `asset ?? profile.displayAsset` and must be an http(s) GeoTIFF;
 anything else is `LAYER_UNSUPPORTED` rather than a layer that draws nothing.
+
+**A declared display range is carried over.** When the asset declares
+`raster:bands[].statistics` (or STAC 1.1's `bands[]`), `rescaleFromAsset`
+widens them into one `[min, max]` and `layerSpecFor` puts it on the layer as
+`source.rescale`. That is what saves a 16-bit scene from being drawn as
+black: see the `cog` renderer in `@cngeo/maplibre`, which falls back to
+measuring the file's own overview when nothing is declared — which, for
+OpenAerialMap, is always.
 
 **The profile is checked against the file.** `search.profile` starts as the
 profile you passed. After `warm()` — for a single-file item table — it has
@@ -399,6 +481,171 @@ Without one, a layer is credited with the collection's title and licence.
 
 Rejects `CATALOG_INDEX_INVALID` for something that is not a collections
 index. `close()` forgets what was read.
+
+## `mosaicProfile(collection, { asset? })` and `resolveSelection(profile, …)`
+
+The [stac-mosaic](https://github.com/cholmes/stac-mosaic) extension, read.
+It is the metadata that says how the items of a raster collection fit
+together: whether they tile their area or overlap, which asset holds the
+pixels, what a time slice is, and which item wins where several cover a
+point.
+
+```js
+import { mosaicProfile, resolveSelection } from '@cngeo/stac';
+
+const profile = mosaicProfile(collection);
+// { assets: ['data'], asset: 'data', overlap: false, sliceProperty: 'naip:year',
+//   sliceType: 'integer', slice: null, series: null, slices: [2021, 2023, 2025],
+//   default: { slice: 'latest', filter: 'eo:cloud_cover < 20', sortby: [...] } }
+
+const selection = resolveSelection(profile, { slices: [2021, 2023, 2025] });
+// { slice: 2025, where: [{ col: 'naip:year', op: '=', value: 2025 },
+//                        { col: 'eo:cloud_cover', op: '<', value: 20 }],
+//   sort: { by: 'datetime', order: 'desc' }, refused: null,
+//   description: 'naip:year = 2025 and eo:cloud_cover < 20' }
+```
+
+- The selection rule is the extension's own: *the first item, in `sortby`
+  order, whose footprint contains that location, among the items of the
+  selected slice that satisfy `filter`*. `where` is the filter half of it in
+  the one `Predicate` vocabulary (through
+  [`parseCql2Text`](../spec/README.md#cql2-text)); `sort` is the order half,
+  in `ImagerySearch`'s shape.
+- `mosaic:default.slice` may be the reserved `"latest"`, which is the
+  greatest slice by `mosaic:slice_type` — integers numerically, dates as
+  dates, strings by code point. `compareSlices` and `sortSlices` are
+  exported for a switcher that has to order them the same way.
+- The slice predicate is added **only where a slice property partitions the
+  collection**. For a series of slice collections (`mosaic:series`, one
+  collection per year) the slice IS the collection: narrowing by a property
+  that does not exist would select nothing.
+- A `filter` this client cannot honour comes back in `refused` — with the
+  reason and offset — and does **not** silently become "no filter". A page
+  that drew everything would be showing something other than what the
+  publisher selected.
+- `mosaic:overlap` defaults to **true**, as the extension says. The
+  difference matters: `false` means the items of a slice tile their area, so
+  every one in view is wanted and a server mosaic can stand in for all of
+  them; `true` means choosing between them is the whole problem.
+- `seriesOf(root, { children })` groups sibling collections of one
+  `mosaic:series` into a slice ladder.
+
+## `resolveMosaicTileset(baseUrl, itemsUrl, { assetKey?, preset?, fetch? })`
+
+The raster branch of a Portolan tiles service's lookup, as a client.
+
+A service that renders a collection's items into a mosaic publishes, under
+one sharded index, an entry keyed by the collection's **item-mirror URL**;
+the entry names a tileset id and its presets, and each preset has a static
+TileJSON. One function walks it:
+
+```js
+import { resolveMosaicTileset } from '@cngeo/stac';
+
+const found = await resolveMosaicTileset(
+  'https://tiles.portolan-sdi.org',
+  'https://data.source.coop/ftw/global-data-2e/raster/2024/items.parquet',
+  { assetKey: 'data' },
+);
+found.fields;   // { tiles: ['https://…/{z}/{x}/{y}.png'], minzoom: 0, maxzoom: 16,
+                //   bounds: [...], tileSize: 256, attribution: '…' }
+```
+
+- One shard is fetched, named by the first two hex characters of the SHA-256
+  of the href's UTF-8 bytes. **A shard that loads and holds nothing is the
+  answer** — the whole index is fetched only when there is no shard at all,
+  which is what a sharded index exists to avoid.
+- The TileJSON's `portolan:source` must equal the href the lookup was keyed
+  under, exactly. A service that answers with a tileset of some other
+  dataset is not a near miss; it is the wrong pixels.
+- A TileJSON with `vector_layers` is refused: that is a vector tileset
+  answering a raster question.
+- A service that is unreachable, or that holds nothing for this collection,
+  is **not an error**: it is one fewer tier. `resolveRasterRecords` returns
+  `[]`.
+- `lookupUrl`, `shardUrl`, `shardPrefix`, `rasterTilejsonUrl`,
+  `rasterTilejsonFields`, `loadRasterTilejson` and `rasterPreset` are
+  exported for a host that already speaks this contract (portolan-browser
+  does) and wants to use one half of it.
+
+## `resolveCogTileset(baseUrl, href, { preset?, fetch?, signal? })` and `preferServerTiles(layers, { tilesService, … })`
+
+The same lookup, for a **single COG** rather than a mosaic: a service that
+renders one file keys it under that file's own href. `resolveCogTileset`
+returns `{ record, tilejson, fields, preset }` or `null`, with the same
+`portolan:source` equality check and the same "a shard that holds nothing is
+the answer".
+
+`preferServerTiles` is the decision made over a whole list of layers: for
+each `cog` layer, ask the service, and if it holds that file, hand back a
+`raster-tiles` layer in its place, keeping the layer's `id`, `title`,
+`group`, `bbox` and attribution.
+
+```js
+const { layers, moved, kept } = await preferServerTiles(
+  layersFromCollection(collection, { baseUrl }),
+  { tilesService: 'https://tiles.portolan-sdi.org' },
+);
+moved; // [{ id, url, tilesetId, preset, tilejson }] -- drawn by the service
+kept;  // [{ id, url }] -- the service does not have these; read them in the browser
+```
+
+**It never takes a layer away.** A service that is down, that answers
+nonsense, or that simply does not hold a file leaves that layer exactly as it
+was, to be read from object storage by the client-side COG renderer. The
+split is reported rather than guessed at, so a page can say which of its
+layers came from where.
+
+**What a tiles service holds, and what it does not.** The index keys
+collection-level assets, collection item mirrors and zarr — not the per-item
+asset hrefs that an imagery search returns. So a collection's own overview
+COG moves over and its scenes do not, and there is nothing a client can do
+about that but ask. Checked against tiles.portolan-sdi.org (2026-12-15): of
+NAIP, Sentinel-2 C1 L2A and OpenAerialMap, exactly one href is served —
+NAIP's `overviews/national-latest.tif` — and none of nine sampled scene
+hrefs across the three.
+
+## `seamlessTiers(collection, { baseUrl, tilesService?, … })`
+
+A whole raster collection as one map: which tiers to draw, at which zooms,
+and why. This is the headless half of the seamless raster layer — it fetches
+at most a lookup shard and a TileJSON, touches no map library, and returns a
+plan.
+
+```js
+import { seamlessTiers, showingAt } from '@cngeo/stac';
+
+const plan = await seamlessTiers(collection, { baseUrl, tilesService: 'https://tiles.portolan-sdi.org' });
+plan.tiers.map((t) => `${t.tier} z${t.minzoom}-${t.maxzoom}`);
+// ['overview z0-10', 'footprints z7-22', 'items z10-22']
+plan.skipped;    // [{ tier: 'mosaic', reason: 'the tiles service holds no mosaic for this collection' }]
+showingAt(plan, 12, { items: 3 }).line;  // 'Showing source data: 3 images at full resolution.'
+```
+
+The ladder, in order, and the rule for each rung:
+
+| tier | when | what it is |
+|---|---|---|
+| `mosaic` | the tiles service has one for this collection's item mirror | one XYZ raster source, `z0` to the GSD-derived ceiling. For a wall-to-wall collection (`mosaic:overlap: false`) this is the **whole** ladder: the service renders the overview below the item-index floor itself, so a client that added tiers under it would be drawing the same pixels twice |
+| `overview` | the collection publishes an `overview`-role COG | that COG, drawn in the browser, below the zoom where items are worth loading. A `thumbnail` is never mistaken for one; a per-slice `mosaic:slice` asset wins for the slice being shown |
+| `footprints` | there is a footprint PMTiles asset, else an item mirror | where the data is, at zooms where the data itself is too much. PMTiles where published; else a viewport-filtered read of the mirror under a row-group budget |
+| `items` | zoomed past `zooms.item` | the items' own COGs for this view, capped (16 by default). `mosaic:overlap: true` draws one — the reader's pick, else the first in `sortby` order |
+
+- `zooms.native` is the items' own resolution as a zoom (`zoomFromGsd`, the
+  same formula the tiles service uses). `zooms.item` — where footprints give
+  way to pixels — defaults to six levels below it, which is about where a
+  single-file overview of a whole collection runs out; pass `overviewZoom`
+  if you have read the overview's header, or `itemZoom` to set it outright.
+- The budget is in the plan, not hidden in a renderer: `maxItems`,
+  `maxRowGroups` and the footprint `limit` are all overridable, and a read
+  whose plan exceeds the row-group cap is refused **before a row is read**.
+- A collection with nothing to draw gets an empty `tiers` and a populated
+  `skipped`. Every absent tier has a sentence saying why, which is the
+  difference between a page that is broken and a page that is honest.
+- `tiersAtZoom(plan, z)` and `showingAt(plan, z, counts?)` are the two
+  functions a UI needs: what to draw, and what to say it is drawing.
+  `showingAt` calls it **source data** only when the items' own pixels are
+  on the map — a zoom threshold alone would promise them one frame early.
 
 ## `chunksFromStac(collection, { baseUrl, fetch?, unit?, format?, assetType? })`
 

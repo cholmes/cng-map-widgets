@@ -158,3 +158,21 @@ test('where nothing says the file changed, a failed query drops the footers it u
   const result = await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache });
   assert.deepEqual(result.rows.map((r) => r.id), ['new-g0-r0', 'new-g0-r1']);
 });
+
+// Range-read coalescing (coalesce.js) wraps the AsyncBuffer ABOVE the
+// `sizeCheckedFetch` that makes the tests above work, so every response still
+// passes through the check. Asserted rather than assumed: a coalescing
+// wrapper that fetched for itself would silently disable the staleness checks
+// and nothing else here would notice.
+test('with coalescing on, a rewritten file is still caught by the size/Last-Modified check', async () => {
+  const host = trickyHost(buildScenes());
+  host.state.hide = ['content-range'];
+  host.state.lastModified = 'Tue, 25 Nov 2026 10:00:00 GMT';
+  const cache = createPlanCache();
+  await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache, coalesce: true });
+  host.replace(buildScenes({ groups: 6, tag: 'new-' }));
+  host.state.lastModified = 'Tue, 25 Nov 2026 11:00:00 GMT';
+  const result = await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache, coalesce: true });
+  assert.equal(result.rows.length, 18, 're-planned once, by itself');
+  assert.ok(result.rows.every((r) => r.id.startsWith('new-')));
+});

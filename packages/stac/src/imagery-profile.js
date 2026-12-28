@@ -43,11 +43,18 @@ import { layersFromCollection } from './layers-from-collection.js';
  * @property {number[]} [bbox]
  * @property {[string|null, string|null]} [temporal]
  * @property {object} dataset   A `DatasetDescriptor`: one parquet file, or the collection itself to resolve.
+ * @property {object} [collectionDocument]  The collection JSON this profile was built from -- `undefined`
+ *   when `dataset.source.kind` is already `'parquet'` (nothing left to resolve). `ImagerySearch` forwards
+ *   it to `@cngeo/extract-core`'s `resolveDataset`/`enumeratePartitions`, so neither re-fetches the same
+ *   collection a search's own caller already has in memory.
  * @property {{ idColumn: string, geometryColumn: string, timeColumn?: string, timeInterval?: { start: string, end: string } }} table
  * @property {boolean} columnsKnown   Whether the collection declared its columns (else STAC defaults were assumed).
  * @property {string} [displayAsset]  The item asset key to draw.
  * @property {{ column?: string, asset?: string }} [thumbnail]  A URL column, or an asset key.
  * @property {'struct'|'json'|'unknown'} assets   How the `assets` column is encoded.
+ * @property {{ kind: string, column?: string }} [covering]  The item table's bbox covering, as
+ *   `@cngeo/extract-core` inferred it from the real schema. Present only after `ImagerySearch.warm()`,
+ *   and only for a dataset whose schema (or descriptor) says.
  * @property {ImageryFilter[]} filters
  * @property {string[]} searchColumns   What a search reads.
  * @property {(scene: object) => string|undefined} [assetHref]  A convention shortcut to a scene's picture.
@@ -200,8 +207,18 @@ function searchColumnsOf(profile, columns) {
  * `searchColumns` is itself overridden it is computed AFTER the others, so it
  * follows them.
  *
+ * `options.indexes` and `options.indexNaming` are how a caller supplies
+ * published parquet-footer indexes (`cng-pqidx/1.0`) for a collection whose
+ * items do not declare any yet -- the only way to use the feature, or to
+ * test it, before a publisher republishes. `indexes` maps a part's URL to
+ * its index URL; `indexNaming` is a template filled from the part's URL
+ * (`{stem}`, `{name}`, `{parent}`), which may point at another host
+ * entirely, since an index's offsets are absolute. Both go straight onto
+ * the dataset's `source`, where `@cngeo/extract-core` reads them; a
+ * collection whose items DO declare their indexes needs neither.
+ *
  * @param {object} collection  A STAC collection.
- * @param {{ baseUrl: string, overrides?: Partial<ImageryProfile> }} options  `baseUrl` is the collection's own URL.
+ * @param {{ baseUrl: string, overrides?: Partial<ImageryProfile>, indexes?: Record<string, string>, indexNaming?: string }} options  `baseUrl` is the collection's own URL.
  * @returns {ImageryProfile}
  * @throws {CngError} `LAYER_UNSUPPORTED` when the collection has no item table to search;
  *   `LAYER_INVALID` (from `layersFromCollection`) for a non-collection or a missing `baseUrl`.
@@ -219,6 +236,12 @@ export function imageryProfile(collection, options = {}) {
   const summaries = isObject(collection.summaries) ? collection.summaries : {};
   const collectionUrl = scenes.source.collectionUrl;
 
+  // Carried onto whichever source this collection resolves to;
+  // `resolveDataset` keeps them when it replaces a `portolan-collection`.
+  const indexFields = {
+    ...(isObject(options.indexes) ? { indexes: options.indexes } : {}),
+    ...(typeof options.indexNaming === 'string' && options.indexNaming ? { indexNaming: options.indexNaming } : {}),
+  };
   const dataset =
     scenes.source.items.kind === 'parquet'
       ? {
@@ -227,10 +250,15 @@ export function imageryProfile(collection, options = {}) {
           title: scenes.title,
           // No `table`: for one file, extract-core reads the table off the
           // file's own schema, which cannot be out of date.
-          source: { kind: 'parquet', url: scenes.source.items.url },
+          source: { kind: 'parquet', url: scenes.source.items.url, ...indexFields },
           attribution: scenes.attribution,
         }
-      : { spec: 'cng-dataset/1.0', id: collection.id, title: scenes.title, source: { kind: 'portolan-collection', url: collectionUrl } };
+      : { spec: 'cng-dataset/1.0', id: collection.id, title: scenes.title, source: { kind: 'portolan-collection', url: collectionUrl, ...indexFields } };
+  // Kept so `ImagerySearch` can hand this exact document to `resolveDataset`/
+  // `enumeratePartitions` instead of fetching `collectionUrl` a second (and
+  // third) time -- only meaningful when there is a collection left to
+  // resolve at all (the `parquet` branch above already has a concrete source).
+  const collectionDocument = scenes.source.items.kind === 'parquet' ? undefined : collection;
 
   const hasInterval = columns ? columns.has('start_datetime') && columns.has('end_datetime') : true;
   const hasInstant = columns ? columns.has('datetime') : true;
@@ -253,6 +281,7 @@ export function imageryProfile(collection, options = {}) {
     ...(scenes.bbox ? { bbox: scenes.bbox } : {}),
     ...(scenes.temporal ? { temporal: scenes.temporal } : {}),
     dataset,
+    ...(collectionDocument ? { collectionDocument } : {}),
     table,
     columnsKnown: Boolean(columns),
     ...(displayAsset ? { displayAsset } : {}),

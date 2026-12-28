@@ -44,6 +44,20 @@ test('avgColumnBytesPerRow returns null when the column is absent or the groups 
   assert.equal(avgColumnBytesPerRow([rg(0, 0, { geometry: [0, 0] })], 'geometry'), null);
 });
 
+// Reviewer finding 3: an index built with `--no-uncompressed` (or without
+// `--stats`'s cousin, the uncompressed-size column) carries NO uncompressed
+// figure at all for a chunk -- `decodeRowGroups` (parquet-io.js) must then
+// hand this function `totalUncompressedSize: null`, not `0`, for that
+// chunk. Reading it as 0 silently told `genericOutputBytesModel`/a format's
+// `estimateBytes` the geometry is zero bytes, instead of "unknown, fall
+// back to the per-row constant" -- measured in the repro as 1,485 bytes
+// modelled where the footer path (which always has the real figure) models
+// 2,117.
+test('avgColumnBytesPerRow returns null (not 0) when no chunk had an uncompressed size at all', () => {
+  const groups = [rg(0, 100, { geometry: [1_000, null] }), rg(1, 100, { geometry: [2_000, null] })];
+  assert.equal(avgColumnBytesPerRow(groups, 'geometry'), null, 'unknown, not zero');
+});
+
 // --- the per-format geometry term --------------------------------------
 
 test('geojson estimateBytes adds a geometry term from ctx.avgGeometryBytes', () => {

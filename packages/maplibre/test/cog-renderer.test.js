@@ -1,7 +1,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { LayerManager } from '../src/layer-manager.js';
-import { cogRenderer } from '../src/renderers/cog.js';
+import { cogRenderer, normalizedRescale, stretchFromArray, rescalingCogLayer, cogSupportsStretch, STRETCH_PERCENTILES } from '../src/renderers/cog.js';
 import { DECK_REQUIRED_EXPORTS, setDeckModules, clearDeckModules } from '../src/deck-loader.js';
 import { createFakeMap, fakeDeckModules } from './helpers/fake-map.js';
 
@@ -177,4 +177,177 @@ test('the pool is the same object on every rebuild, so deck.gl does not see a ch
   const first = overlayLayers(map)[0].props.pool;
   manager.setOpacity('img', 0.3);
   assert.equal(overlayLayers(map)[0].props.pool, first);
+});
+
+// --- the display range of a file that carries none of its own ------------------
+//
+// A uint16 band reaches the shader as DN / 65535. A 2016 DigitalGlobe
+// panchromatic scene in OpenAerialMap holds DNs around 450-1200, which is
+// under 2% of that -- black, on a layer that is `ready` and whose tiles all
+// load. These are the three pieces that fix it: the arithmetic, the
+// measurement, and the pipeline stage.
+
+test('normalizedRescale: digital numbers become the fraction of the texture range the shader sees', () => {
+  assert.deepEqual(normalizedRescale([0, 65535], 16), [0, 1]);
+  const [lo, hi] = normalizedRescale([508, 1010], 16);
+  assert.ok(Math.abs(lo - 508 / 65535) < 1e-12 && Math.abs(hi - 1010 / 65535) < 1e-12);
+  assert.deepEqual(normalizedRescale([0, 255], 8), [0, 1]);
+  // Nothing it cannot express.
+  assert.equal(normalizedRescale([5, 5], 16), null);
+  assert.equal(normalizedRescale([10, 5], 16), null);
+  assert.equal(normalizedRescale([0, 100], 32), null);
+  assert.equal(normalizedRescale(null, 16), null);
+  assert.equal(normalizedRescale([0, 100], NaN), null);
+});
+
+test('stretchFromArray: the percentiles of band 0, with nodata left out', () => {
+  // 0 is nodata and is most of the tile; the data sits between 500 and 1000.
+  const data = new Uint16Array(400);
+  for (let i = 0; i < 200; i++) data[i] = 500 + i * 2.5;
+  const measured = stretchFromArray({ data, width: 20, height: 20 }, { nodata: 0 });
+  assert.ok(measured.range[0] >= 500 && measured.range[0] < 520, `low ${measured.range[0]}`);
+  assert.ok(measured.range[1] > 950 && measured.range[1] <= 1000, `high ${measured.range[1]}`);
+  assert.equal(measured.valid, 200);
+  assert.equal(measured.sampled, 400);
+  assert.deepEqual(STRETCH_PERCENTILES, [2, 98]);
+});
+
+test('stretchFromArray: band 0 of an interleaved tile, band 0 of a separate one', () => {
+  // Pixel-interleaved RGB: band 0 is every third value. Band 1 is 9000s and
+  // must not reach the answer.
+  const rgb = new Uint16Array(300);
+  for (let i = 0; i < 100; i++) {
+    rgb[i * 3] = 100 + i;
+    rgb[i * 3 + 1] = 9000;
+    rgb[i * 3 + 2] = 9000;
+  }
+  assert.ok(stretchFromArray({ data: rgb, width: 10, height: 10 }, { samplesPerPixel: 3 }).range[1] < 1000);
+  // Band-separate: band 0 is the first width*height values.
+  const separate = new Uint16Array(200);
+  separate.fill(9000);
+  for (let i = 0; i < 100; i++) separate[i] = 100 + i;
+  assert.ok(stretchFromArray({ data: separate, width: 10, height: 10, layout: 'band-separate' }, { samplesPerPixel: 2 }).range[1] < 1000);
+});
+
+test('stretchFromArray: too little data, or a flat tile, measures nothing rather than guessing', () => {
+  const empty = new Uint16Array(400); // all nodata
+  assert.equal(stretchFromArray({ data: empty, width: 20, height: 20 }, { nodata: 0 }), null);
+  const flat = new Uint16Array(400).fill(700);
+  assert.equal(stretchFromArray({ data: flat, width: 20, height: 20 }), null); // high === low
+  assert.equal(stretchFromArray({ data: new Uint16Array(0), width: 0, height: 0 }), null);
+  assert.equal(stretchFromArray(null), null);
+});
+
+/** A deck module set whose COGLayer has the private hook the stretch appends through. */
+function stretchyDeckModules() {
+  const mods = fakeDeckModules(DECK_REQUIRED_EXPORTS);
+  const inferred = { module: { name: 'black-is-zero' } };
+  class COGLayer {
+    constructor(props) {
+      this.props = props;
+      this.id = props.id;
+      this.state = { defaultRenderTile: () => ({ renderPipeline: [inferred] }) };
+    }
+    _renderTileCallback() {
+      return this.props.renderTile ?? this.state.defaultRenderTile;
+    }
+  }
+  COGLayer.defaultProps = {};
+  mods.COGLayer = COGLayer;
+  mods.gpuModules = { LinearRescale: { name: 'linearRescale' } };
+  return { mods, inferred };
+}
+
+test('rescalingCogLayer appends the stretch AFTER everything deck.gl inferred, and only when asked', () => {
+  const { mods, inferred } = stretchyDeckModules();
+  assert.equal(cogSupportsStretch(mods), true);
+  const Layer = rescalingCogLayer(mods);
+  assert.notEqual(Layer, mods.COGLayer);
+  const plain = new Layer({ id: 'x', cngRescale: null });
+  assert.deepEqual(plain._renderTileCallback()({}).renderPipeline, [inferred]);
+  const stretched = new Layer({ id: 'x', cngRescale: [0.1, 0.4] });
+  const pipeline = stretched._renderTileCallback()({}).renderPipeline;
+  assert.equal(pipeline.length, 2);
+  assert.equal(pipeline[0], inferred, 'the nodata test and the colour expansion still run first');
+  assert.deepEqual(pipeline[1], { module: mods.gpuModules.LinearRescale, props: { rescaleMin: 0.1, rescaleMax: 0.4 } });
+});
+
+test('a deck.gl-raster without the hook, or without the module, draws as before instead of throwing', () => {
+  const { mods } = stretchyDeckModules();
+  const renamed = { ...mods, COGLayer: class { constructor(props) { this.props = props; } } };
+  assert.equal(cogSupportsStretch(renamed), false);
+  assert.equal(rescalingCogLayer(renamed), renamed.COGLayer);
+  const noModule = { ...mods, gpuModules: {} };
+  assert.equal(cogSupportsStretch(noModule), false);
+  assert.equal(rescalingCogLayer(noModule), noModule.COGLayer);
+});
+
+/** A stand-in for an opened `COGSource`: the tags, and one overview that answers with a tile. */
+function fakeSource({ bits = 16, samplesPerPixel = 1, nodata = 0, data, overviews = 1 } = {}) {
+  const tile = { array: { data: data ?? (() => { const a = new Uint16Array(400); for (let i = 0; i < 400; i++) a[i] = 500 + (i % 200) * 2.5; return a; })(), width: 20, height: 20 } };
+  const fetched = [];
+  const image = { fetchTile: async (x, y, options) => { fetched.push({ x, y, options }); return tile; } };
+  return {
+    fetched,
+    geotiff: {
+      cachedPrimaryImageTags: { bitsPerSample: new Uint16Array([bits]), samplesPerPixel, nodata, photometric: 1 },
+      overviews: Array.from({ length: overviews }, () => image),
+    },
+  };
+}
+
+/** Add a cog layer with the stretch-capable deck stub and hand its source to the layer. */
+async function openedCog(spec, sourceOptions) {
+  const { mods } = stretchyDeckModules();
+  clearDeckModules();
+  setDeckModules(mods);
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: cogRenderer } });
+  await manager.add(spec);
+  const source = fakeSource(sourceOptions);
+  await overlayLayers(map)[0].props.onSourceLoad(source);
+  // `examine` ends in ctx.redraw(), which rebuilds the overlay's layers.
+  return { map, manager, source, layer: () => overlayLayers(map)[0] };
+}
+
+test('a uint16 COG that declares nothing is measured from its smallest overview and says so', async () => {
+  const { manager, source, layer } = await openedCog(cog());
+  assert.equal(source.fetched.length, 1, 'one tile, of the coarsest level the file publishes');
+  assert.deepEqual([source.fetched[0].x, source.fetched[0].y], [0, 0]);
+  const [min, max] = layer().props.cngRescale;
+  // ~508..~995 of 65535, measured from the tile above.
+  assert.ok(min > 500 / 65535 && min < 530 / 65535, `min ${min * 65535}`);
+  assert.ok(max > 950 / 65535 && max < 1000 / 65535, `max ${max * 65535}`);
+  const note = manager.get('img').note;
+  assert.match(note, /Shown at \d+–\d+ \(2nd–98th percentile of [\d,]+ pixels of its smallest overview\)/);
+  assert.match(note, /16-bit pixels have no display range of their own/);
+});
+
+test('a declared rescale is used as declared, and nothing is read to find it', async () => {
+  const { manager, source, layer } = await openedCog({ ...cog(), source: { url: URL_A, rescale: [456, 1174] } });
+  assert.deepEqual(source.fetched, [], 'the publisher said what the range is');
+  assert.deepEqual(layer().props.cngRescale, [456 / 65535, 1174 / 65535]);
+  assert.match(manager.get('img').note, /Shown at 456–1174, the range this scene declares/);
+});
+
+test('an 8-bit COG is left exactly as deck.gl drew it: nothing read, nothing stretched, nothing said', async () => {
+  const { manager, source, layer } = await openedCog(cog(), { bits: 8 });
+  assert.deepEqual(source.fetched, []);
+  assert.equal(layer().props.cngRescale, null);
+  assert.equal(manager.get('img').note, undefined);
+});
+
+test('a file with no overviews, or one measuring nothing, is reported rather than probed or guessed at', async () => {
+  const none = await openedCog(cog(), { overviews: 0 });
+  assert.equal(none.layer().props.cngRescale, null);
+  assert.match(none.manager.get('img').note, /none could be measured from its overviews/);
+  const flat = await openedCog(cog(), { data: new Uint16Array(400).fill(700) });
+  assert.equal(flat.layer().props.cngRescale, null);
+  assert.match(flat.manager.get('img').note, /none could be measured/);
+});
+
+test('more than 16 bits a sample is said plainly, not stretched wrongly', async () => {
+  const { manager, layer } = await openedCog(cog(), { bits: 32 });
+  assert.equal(layer().props.cngRescale, null);
+  assert.match(manager.get('img').note, /32-bit samples, which this renderer cannot stretch/);
 });

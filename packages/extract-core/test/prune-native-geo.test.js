@@ -5,7 +5,7 @@
 // previously treated as `no-covering` and full-scanned.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { coveringPaths, rowGroupBBoxFromStats, pruneRowGroupsByBBox } from '../src/prune.js';
+import { coveringPaths, rowGroupBBoxFromStats, rowGroupBBoxesFromStats, pruneRowGroupsByBBox } from '../src/prune.js';
 
 /** A row group whose geometry column carries native geospatial statistics. */
 function rgNative(index, bbox, { numRows = 1000, bytes = 1000, column = 'geometry' } = {}) {
@@ -106,4 +106,62 @@ test('a usable covering is preferred over native stats', () => {
   const { selected, stage } = pruneRowGroupsByBBox([group], { kind: 'struct', column: 'bbox' }, [[0, 0, 1, 1]], 'geometry');
   assert.equal(selected.length, 1);
   assert.equal(stage.basis, 'covering bbox', 'a working covering must win; native is the fallback');
+});
+
+// --- geometry.bbox_split: the one thing a published index can say that a
+// parquet footer cannot (design doc §6.7, decision D8) --------------------
+//
+// Measured on the live 2025 Sentinel-2 part: 15 of its 825 row groups have
+// an xmin/xmax of exactly -180/180, because their UTM zone 01 footprints
+// cross the antimeridian and a single thrift bbox for them degenerates to
+// the whole world. Those 15 prune nothing at all today. An index may publish
+// the two real boxes instead, and a client intersects against both.
+
+/** A row group whose native statistics carry an antimeridian SPLIT as well as the one enclosing box. */
+function rgSplit(index, boxes, { numRows = 1000, column = 'geometry' } = {}) {
+  const xs = boxes.flatMap((b) => [b[0], b[2]]);
+  const ys = boxes.flatMap((b) => [b[1], b[3]]);
+  const columns = new Map();
+  columns.set(column, {
+    statistics: undefined,
+    geoStats: { xmin: Math.min(...xs), ymin: Math.min(...ys), xmax: Math.max(...xs), ymax: Math.max(...ys), split: boxes },
+    totalCompressedSize: 1000,
+    totalUncompressedSize: 2000,
+  });
+  return { index, rowStart: index * numRows, rowEnd: index * numRows + numRows, numRows, columns };
+}
+
+test('rowGroupBBoxesFromStats returns every published box, and the one enclosing box when there is no split', () => {
+  const split = rgSplit(0, [[174.2, -18.1, 180, -16.2], [-180, -18, -174.1, -16.3]]);
+  assert.deepEqual(rowGroupBBoxesFromStats(split, { native: 'geometry' }), [[174.2, -18.1, 180, -16.2], [-180, -18, -174.1, -16.3]]);
+  assert.deepEqual(rowGroupBBoxesFromStats(rgNative(0, [33.9, -4.7, 41.9, 5.5]), { native: 'geometry' }), [[33.9, -4.7, 41.9, 5.5]]);
+  assert.equal(rowGroupBBoxesFromStats(rgNative(0, null), { native: 'geometry' }), null);
+});
+
+test('a split antimeridian row group is pruned out by an area the degenerate -180..180 box would have kept', () => {
+  const fijiZone = rgSplit(0, [[174.2, -18.1, 180, -16.2], [-180, -18, -174.1, -16.3]]);
+  // Nairobi: inside the degenerate box (-180..180 x -18..-16 in latitude it
+  // is not, so widen the latitude to make the point unambiguous).
+  const wide = rgSplit(1, [[174.2, -5, 180, 6], [-180, -5, -174.1, 6]]);
+  const nairobi = [[36.6, -1.5, 37.1, -1.1]];
+
+  const { selected, stage } = pruneRowGroupsByBBox([fijiZone, wide], { kind: 'native', column: 'geometry' }, nairobi);
+  assert.deepEqual(selected.map((g) => g.index), [], 'neither half of either split reaches Kenya');
+  assert.equal(stage.after, 0);
+  // Without the split, `wide`'s enclosing box is -180..180 x -5..6, which
+  // contains Nairobi -- so this is only prunable BECAUSE the index said two boxes.
+  const { selected: unsplit } = pruneRowGroupsByBBox([rgNative(1, [-180, -5, 180, 6])], { kind: 'native', column: 'geometry' }, nairobi);
+  assert.deepEqual(unsplit.map((g) => g.index), [1]);
+});
+
+test('a split that DOES reach the area still selects the row group', () => {
+  const group = rgSplit(0, [[174.2, -18.1, 180, -16.2], [-180, -18, -174.1, -16.3]]);
+  const { selected } = pruneRowGroupsByBBox([group], { kind: 'native', column: 'geometry' }, [[-179, -17.5, -176, -17]]);
+  assert.deepEqual(selected.map((g) => g.index), [0]);
+});
+
+test("the selectivity heuristic still sees ONE box per row group: the split narrows what is read, not how rows are modelled", () => {
+  const group = rgSplit(0, [[174.2, -18.1, 180, -16.2], [-180, -18, -174.1, -16.3]]);
+  const { rowGroupBBoxes } = pruneRowGroupsByBBox([group], { kind: 'native', column: 'geometry' }, [[-179, -17.5, -176, -17]]);
+  assert.deepEqual(rowGroupBBoxes.get(0), [-180, -18.1, 180, -16.2], 'the enclosing box, as the footer would have given it');
 });

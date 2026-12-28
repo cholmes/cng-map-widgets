@@ -16,11 +16,20 @@ and the design doc is what it should be.
 
 ## Mental model in five lines
 
-**Scope note:** this is place-name/boundary lookup, not address geocoding.
-Queries are place names; results are boundaries. No street addresses, ever.
+**Scope note:** this is lookup over whatever a gazetteer publishes. For the
+catalogs most of this document uses, that is place names and boundaries: you
+ask for "Contra Costa County" and get a polygon. **Since 0.5.1 it is also
+street addresses — but only where the gazetteer itself publishes them**, as
+the St. Louis and Bexar County instances do. Addresses are not a second data
+source bolted on; they are rows in the same sorted index, found by the same
+range reads. What the catalog does not publish, this does not invent: there is
+no interpolation from thin air, no fallback to a third-party API, and no
+guessed postcode. See [Recipe 1b](#recipe-1b--addresses-when-the-gazetteer-publishes-them).
 
 1. A **cloud-native gazetteer** is published static data: a names-index parquet
-   + an `index.json` manifest + per-level boundary parquets, on object storage.
+   + an `index.json` manifest (or a STAC Collection declaring the
+   [`gazetteer` extension](https://github.com/cholmes/stac-gazetteer))
+   + per-level boundary parquets, on object storage.
 2. `@cngeo/geocoder-core` reads it over HTTP range requests and emits an
    **`Area`**.
 3. `@cngeo/upload-core` emits the same `Area` from a GeoJSON file.
@@ -115,7 +124,7 @@ table is opened; proj4 only for a table in a projected CRS).
 Do **not** add `hyparquet` to that map. The packages `import()` it themselves
 from pinned absolute CDN URLs (`src/cdn.js` in each). The packages are on
 npm too, so each line can instead be
-`https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.4.0/src/index.js` with no
+`https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.5.0/src/index.js` with no
 module code changed (`@cngeo/stac` and `@cngeo/timeline` from 0.4.0; check
 `npm view @cngeo/<name> version` for what is released).
 
@@ -129,7 +138,7 @@ https://cholmes.github.io/cng-map-widgets/packages/<name>/src/index.js
 or, pinned to a tag,
 
 ```
-https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.4.0/packages/<name>/src/index.js
+https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/<name>/src/index.js
 ```
 
 Either way, **map every package you need transitively**, not just the ones
@@ -190,7 +199,19 @@ setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteM
 //   setPmtilesModules(pmtiles)                pmtiles 4.5.0
 //   setLayerControlModules({ LayerControl })  maplibre-gl-layer-control 0.18.3; its stylesheet is then yours to load
 //   setTimelineModules(await import('@cngeo/timeline'))
+
+// @cngeo/format-gpkg has TWO, one per writer:
+import initSqlJs from 'sql.js';                            // 1.13.0
+import { setSqlJsModule, setSqliteWasmModules } from '@cngeo/format-gpkg';
+setSqlJsModule(await initSqlJs());                         // the in-memory fallback
+setSqliteWasmModules({ sqliteUrl: '/vendor/sqlite-wasm/index.mjs' });  // the OPFS path
 ```
+
+`setSqliteWasmModules` is the odd one out: it takes a **URL**, not a
+module. The OPFS path runs SQLite inside the worker that owns the sync
+access handles, and a module object cannot cross `postMessage` — so what
+a host can replace is the URL the worker `import()`s, or (`spawnWorker`)
+the worker itself. Call it before the first `probeGpkgPath()`/`load()`.
 
 `@cngeo/stac` reads parquet through `@cngeo/extract-core`, so the
 `setDownloadModules` call above covers it.
@@ -270,7 +291,102 @@ Hard rules:
 `SearchResult` fields worth using: `featureId`, `name`, `level`, `country`,
 `parentName` ?? `countryName` (dropdown context), `areaKm2`, `moreCount`
 (render as "(+N more)"), `bbox`, `rank.matchClass`, `rank.viewportRank`,
-`score` (display only — the sort never reads it).
+`score` (display only — the sort never reads it), and — 0.5.1 —
+`classLabel`, `postal`, `rank.matchStage`, `rank.suggestion`, `interpolated`
+(see Recipe 1b).
+
+---
+
+## Recipe 1b — addresses, when the gazetteer publishes them
+
+Same class, same index, same range reads. What changes is one option and
+five retries.
+
+```js
+import { Geocoder } from '@cngeo/geocoder-core';
+
+const geocoder = new Geocoder({
+  // A STAC Collection declaring the `gazetteer` extension works wherever an
+  // `index.json` manifest does: `indexUrl` sniffs which it got.
+  indexUrl: 'https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json',
+  limit: 5,
+  // 'auto' (the default) turns this on only for a catalog that DECLARES
+  // `gazetteer:range_encoding`. No published catalog does yet, so say
+  // `true` to opt in against the ones that exist today.
+  addresses: true,
+});
+await geocoder.load();
+geocoder.info.rows;        // 786159
+geocoder.info.levels;      // [0, 1, 2, 3] -- 3 is `class: 'address'`
+geocoder.info.strategy;    // 'range' -- 35.7 MB, so never fully downloaded
+
+// The one that matters. The index holds "2106-2110 Blair Ave" as ONE row,
+// a parcel range; 2108 is not a row at all. Measured 3% -> 100%.
+const [addr] = await geocoder.search('2108 Blair Ave');
+addr.name;                 // '2108 Blair Ave, St. Louis, MO 63106'
+addr.rank.matchStage;      // 'interpolated'
+addr.interpolated;         // { number: 2108, low: 2106, high: 2110, fraction: 0.5,
+                           //   step: 2, sourceFeatureId: 'parcel-06259095000-range',
+                           //   sourceName: '2106-2110 Blair Ave, St. Louis, MO 63106',
+                           //   structured: false, lon: -90.19593…, lat: 38.64587… }
+
+// This gazetteer declares NO boundary assets -- the `gazetteer` extension
+// exists so a publisher need not. select() gives the row's own bbox.
+const area = await geocoder.select(addr);
+area.provenance.bboxOnly;         // true
+area.provenance.geometryVariant;  // 'unknown'
+area.provenance.interpolated;     // the same arithmetic, carried onto the Area
+```
+
+**`rank.matchStage` names which retry answered**, absent when the plain
+prefix search did. Cheapest first, each stopping the ladder:
+
+| stage | fixes | example |
+|---|---|---|
+| *(absent)* | — | `'4100 Delmar'` → `'4100 Delmar Blvd, St. Louis, MO 63108'` |
+| `'alias'` | a suffix or honorific spelled the other way | `'4608 Saint Louis Ave'` → `'4608 St Louis Ave, …'` |
+| `'interpolated'` | a number inside a published parcel range | `'2108 Blair Ave'` → above |
+| `'directional'` | an N/S/E/W token the query omits or adds | `'Skinker Blvd'` → `'N Skinker Blvd'` |
+| `'suffix'` | the same street under another suffix | `'Olive Blvd'` → `'Olive St'` |
+| `'relaxed'` | trailing tokens the index does not carry | `'fox theatre st louis'` → `'Fox Theatre'` |
+
+Hard rules:
+
+- **The ladder only runs when the prefix search found nothing** — same rule
+  as the fuzzy fallback. A non-empty result list is never reordered or
+  augmented, so no retry can demote an answer the plain search got right.
+- **`rank.suggestion: true` means did-you-mean, not answer.** Only the
+  `'relaxed'` stage sets it. `'olive blvd'` relaxed to the bare prefix
+  `'olive'` finds *Olivette*, a municipality seven miles away — which is why
+  the `'suffix'` stage exists and runs first, and why anything the
+  relaxation reaches is flagged. Render those differently or not at all.
+- **`interpolated` is the audit trail, and you should show it.** An
+  interpolated point is arithmetic on a parcel-run bbox, not a surveyed
+  location. `interpolated.fraction` and `low`/`high` are what let a UI say
+  "between 2106 and 2110" instead of implying a rooftop.
+- **`postal` is `null` unless the catalog declares
+  `gazetteer:postal_pattern`**, and `classLabel` falls back to the raw
+  `class` string unless it declares `gazetteer:labels`. Neither is ever
+  guessed: five digits is a US ZIP, a French *code postal* and a Finnish
+  *postinumero*, and they are not interchangeable.
+- **An address query costs more than a place query.** Measured against the
+  live 786,159-row St. Louis index: a plain prefix hit is ~130 ms at the
+  median; an interpolated one ~390 ms (p90 ~800 ms), because finding the
+  range row means probing the plausible `low` values and reading 2–9 row
+  groups. Capped at 24 row groups per query.
+- `addresses` also takes `{ enabled, maxGroups, maxVariants, interpolate,
+  directional, suffix, relax, suggest, locale, aliases }` — turn individual
+  rungs off, or hand in a folding table before a catalog declares one:
+  `addresses: { enabled: true, aliases: { folding: {…}, equivalences: [['mlk', 'martin luther king']] } }`.
+
+The five catalog fields that drive all of this — `gazetteer:range_encoding`,
+`gazetteer:aliases`, `gazetteer:postal_pattern`, `gazetteer:classes`,
+`gazetteer:labels` — are a **proposal** against
+[cholmes/stac-gazetteer](https://github.com/cholmes/stac-gazetteer), not
+something published catalogs carry. Everything above works without them,
+on documented heuristics; declaring them replaces each heuristic with the
+publisher's own answer. See
+[`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#addresses).
 
 ---
 
@@ -445,10 +561,16 @@ const filter = {
 };
 
 const est = await estimate(dataset, area, filter);
-est.files;        // { total: 12, selected: 1 }
+est.files;        // { total: 17, selected: 1 } <- one part per `data`-role ASSET, not per
+                  //    item: this collection's current year publishes the year's archive
+                  //    plus a rolling monthly file per month since the last fold, and they
+                  //    hold different scenes. The count therefore moves over time.
 est.rowGroups;    // { total: 825, selected: 27 } -- pruned by the geometry's
                   //    native GeospatialStatistics (see pitfall 10)
-est.requests;     // 28  <- was 838 before native statistics were read
+est.requests;     // 86  <- the REAL range count: about 4 per selected row group,
+                  //    because the projected column chunks are not adjacent. (It
+                  //    said 28 -- one per row group -- until the model was fixed;
+                  //    see pitfall 9. Before native statistics it was ~3,300.)
 est.columns;      // ['id', 'datetime', 'eo:cloud_cover', 'geometry']
 est.warnings;     // includes 'share-alike' (no longer 'no-covering')
 ```
@@ -465,7 +587,19 @@ source: {
   // Optional per-file metadata. Supply it and whole files prune with ZERO
   // HTTP requests.
   parts: [
-    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null] },
+    { url: 'https://…/a.parquet', bbox: [-10, 40, 10, 60], rowCount: 1000, interval: ['2025-01-01T00:00:00Z', null],
+      // Optional: a published index of that file's footer (`cng-pqidx/1.0`,
+      // spec-draft/parquet-sidecar.md). One small document instead of the
+      // footer -- 0.4 MB against 7.9 MB on Sentinel-2's 2025 part -- and
+      // the rows are always IDENTICAL, `est.metadataSource` says `'index'`.
+      // `est.prune`/`est.rows`/`est.readBytes` are unchanged too ONLY when
+      // the index carries the same statistics as the footer for the columns
+      // the filter uses -- a publisher may narrow `--stats`, in which case
+      // pruning through the index is correspondingly weaker (more read,
+      // possibly a `no-statistics` the footer path would not raise). It may
+      // be on another host; its offsets are absolute. `null` means "there
+      // is none, do not look", which is also what omitting it means.
+      indexUrl: 'https://…/a.pqidx.json' },
   ],
 }
 ```
@@ -604,8 +738,15 @@ overrides: options.ceiling })`:
     that is what both this cap and the buffering clamp below use (an
     explicit `ceiling.blobBytes` override still wins).
   - **buffering** (`memoryFactor` absent on a `streaming: false` format
-    defaults to `3`; `gpkg` declares `2.9`. `geoparquet` used to be here at
-    `2` and has streamed since issue #4):
+    defaults to `3`; `gpkg` declares `3.0` — but **only on its fallback
+    path**: where OPFS is available (every current Chromium and Firefox)
+    `@cngeo/format-gpkg` runs SQLite on the `opfs-sahpool` VFS in a worker
+    and is `streaming: true` / `memoryFactor: 0`, i.e. in the bullet above
+    this one. Which it is depends on a capability probe, so **call
+    `probeGpkgPath()` from `@cngeo/format-gpkg` once at startup if you show
+    a size estimate before the first download** — until it has run, the
+    lazy descriptor deliberately reports the conservative fallback numbers.
+    `geoparquet` used to be here at `2` and has streamed since issue #4):
     `outputBytes = memoryBudget / memoryFactor` — `memoryBudget` defaults to
     **1 GiB** — because the cost is spent inside the writer (row arrays, a
     wasm heap, an export copy), not in where the bytes land, this derivation
@@ -614,18 +755,62 @@ overrides: options.ceiling })`:
     additionally clamps the result to `blobBytes`
     (`Math.min(derived, blobBytes)`): `blobSink` genuinely refuses above 256
     MiB at write time regardless of what a format's memory factor would
-    otherwise allow, so `gpkg` (~353 MiB derived) would otherwise pass this
-    gate only to die at the sink's own
+    otherwise allow, so `gpkg` on its fallback path (~341 MiB derived)
+    would otherwise pass this gate only to die at the sink's own
     limit later, with no `suggestedFormats` on that late failure. A `memory`
     sink is exempt from BOTH the budget (when `memoryFactor === 0`) AND the
     `blobBytes` clamp (always) — it is not a loophole for a buffering
     format's own derivation, which still applies in full on a `memorySink`
     (an earlier draft of this had the budget exemption wrong, which left
     `gpkg` through a `memorySink` unbounded).
+- **`capabilities.maxOutputBytes`** is a limit the FORMAT imposes, and it
+  narrows whichever of the two derivations above applies (an explicit
+  `ceiling.outputBytes` override still wins over both). Today only
+  `shapefile` declares one: **2 GiB**, because `.shx` stores byte offsets as
+  signed int32 counts of 16-bit words, so `.shp`/`.dbf` stop being reliably
+  readable around there — a fact about the file format, true on a server
+  writing straight to disk, and the honest thing to refuse a large
+  Shapefile for. `maxOutputBytesOf(format)` reads it.
 
-Import `effectiveCeiling`, `memoryFactorOf`, `UNBOUNDED_BYTES`,
-`MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to compute the same numbers
-a UI would show before calling `download()`.
+**A streaming format's "unbounded" is this package's honesty, not the
+world's.** `gpkg` on the OPFS path writes its database into OPFS before
+copying it to the sink, so the browser's storage quota bounds it where no
+`Ceiling` can see: running out raises `FORMAT_QUOTA_EXCEEDED` (the file is
+deleted), and a UI should offer `geojson` or `parquet-raw` rather than
+report an internal error. Two more codes of its own on that path:
+`FORMAT_WORKER_TIMEOUT` (retryable — its worker stopped answering;
+`context.step` names the stage) and `FORMAT_CAPABILITY` when the chunked
+read cannot recognize sqlite-wasm's pool layout *and* the database is too
+big for the one-piece fallback. Measured (2026-12-02, medians of 3):
+a 1.2 GB GeoPackage writes in Chromium at ~228 MB/s holding ~337 MB, and
+peak memory grows by 0.30 bytes per output byte against sql.js's 2.99.
+`suggestedFormats` never names the raw path (see pitfall 11).
+
+`shapefile`'s spool reaches the same wall through a different API, and
+raises the same `FORMAT_QUOTA_EXCEEDED` (with `context.backend`,
+`retryable: false`, and the half-written spool deleted); Node's `ENOSPC`
+maps to it too. It needs neither of the other two codes — no worker, so
+nothing to time out. Spools an interrupted page left behind are collected
+once per session by `sweepOpfsSpools()`, which only ever removes files
+older than 24 hours that OPFS is not holding a write lock on.
+
+**`shapefile` streams, but only where it has somewhere to spool to.** It
+writes each row's `.shp`/`.shx`/`.dbf` record straight to a spool — OPFS in
+a browser, a temp file in Node — and assembles the `.shp.zip` at `close()`,
+so it is `streaming: true` / `memoryFactor: 0` there, bounded by the 2 GiB
+above (measured: a 61–140 MiB peak that does not track the output, so
+0.68× of 100 MiB falling to 0.09× of 903 MiB — read the ratio, not the
+figure; the absolute peak is V8's GC slack, not retention).
+Where OPFS is unusable the bodies stay in the heap and it declares
+`memoryFactor: 1.2`. Which one you get depends on a capability probe, so
+**call `probeShapefilePath()` from `@cngeo/format-shapefile` once at startup
+if you show a size estimate before the first download** — until it has run,
+the lazy descriptor deliberately reports the conservative fallback numbers.
+Same rule, same reason, as `gpkg`'s `probeGpkgPath()`.
+
+Import `effectiveCeiling`, `memoryFactorOf`, `maxOutputBytesOf`,
+`UNBOUNDED_BYTES`, `MEMORY_BUDGET_DEFAULT` from `@cngeo/extract-core` to
+compute the same numbers a UI would show before calling `download()`.
 
 `CeilingExceededError.context.suggestedFormats` lists OTHER registered
 formats whose own `effectiveCeiling` would fit this exact plan. It never
@@ -641,11 +826,22 @@ Reading the estimate:
 ```js
 est.rows;        // { min, max, estimate, exact } -- exact:false means it is a MODEL
 est.readBytes;   // exact:true -- summed column-chunk sizes from the footers
-est.requests;    // request DEPTH is the latency on this path, not bytes
+est.requests;    // request DEPTH is the latency on this path, not bytes -- and it is
+                 //   now the REAL range count (pitfall 9), not one per row group
+est.coalesce;    // null unless you passed `coalesce`; then the policy plus
+                 //   { wasteBytes, requestsWithout } -- what the trade costs and saves
 est.prune;       // the narration: [{ stage, before, after, basis }, …]
 est.columns;     // the output projection
 est.warnings;    // see below
+est.metadataSource;  // 'footer' | 'index' | 'mixed' -- see recipe 7's note on published indexes
 ```
+
+**Exception: `est.metadataSource` is absent on a raw-passthrough estimate**
+(`output.format: 'parquet-raw'`, recipe 3e). That path never opens a
+part's footer OR a published index at all -- its plan comes from part
+metadata (a declared `bbox`/`interval`/`rowCount`, or a probed size), so
+there is no "which kind of metadata" to report. Read it as absent, not as
+`'footer'` by default.
 
 Warning codes and what they mean for you: `no-covering` (no bbox column —
 or a declared covering none of the files can be read from — → full scan),
@@ -658,7 +854,17 @@ applied to it), `degraded-to-bbox` (the `Area` has no usable
 — say "between X and Y", do not pretend to know), `share-alike` (the output
 inherits a share-alike license), `large-download` (`{ bytes, estimatedSeconds
 }`, fires over 1 GiB), `slow-download` (`{ estimatedSeconds }`, fires over
-120 s at an assumed 10 MB/s) — nine codes so far.
+120 s at an assumed 10 MB/s), `index-unusable` (`{ indexUrl, reason }` —
+a part's published parquet-footer index was found and not used, `reason`
+one of `'spec'` / `'invalid'` / `'fetch-failed'` / `'stale'`), `index-partial`
+(`{ indexUrl, missing }` — it does not cover those columns), `data-asset-skipped`
+(`{ url, assets }` — a `data`-role, plainly-parquet asset of the same STAC
+item or collection-mirror row was passed over because another asset already
+qualified as the slice; FIRMS' `aggregate-r5`/`aggregate-r8` beside `data`
+raise this, correctly — they are a different table, not a bigger answer) —
+twelve codes so far. `index-unusable`/`index-partial`/`data-asset-skipped`
+are all informational: nothing was read wrong, only dearer or narrower than
+it might have been. Do not show them to an end user.
 
 The raw path (recipe 3e) raises `share-alike` exactly as the decoded path
 does — it matters most there, since a single file is handed over verbatim
@@ -682,8 +888,8 @@ neither this warning nor any other signal fires for the second group — a
 known gap, not a correctness bug (`basis` itself is never wrong; there is
 just no way yet to say "some of these").
 
-**All twelve codes above — the nine first, plus these three raw-only ones —
-are FLAT on the warning object** (`w.bytes`, never `w.context.bytes`), so a
+**All fifteen codes above — the twelve first, plus these three raw-only ones
+— are FLAT on the warning object** (`w.bytes`, never `w.context.bytes`), so a
 consumer can switch on `w.code` without special-casing any of them.
 
 Output formats: `geojson` (`memoryFactor: 0` — streams; options `precision`,
@@ -846,9 +1052,11 @@ In a browser (`examples/imagery-search/verify.mjs`, per collection):
 
 ```js
 import { LayerManager, ImagerySearchControl } from '@cngeo/maplibre';
-map.addControl(new ImagerySearchControl({ search, manager }), 'top-left');
+map.addControl(new ImagerySearchControl({ search, manager, addAllMax: 10 }), 'top-left');
 // area (the map view, or one you hand it: `area: () => Area`), dates, the profile's filters, cards with
 // thumbnails, footprints on the map, and "Add to map" -> manager.add(layerSpecFor(scene))
+// One click on a card (or on its footprint) adds or removes it; a double click, or the card's
+// magnifier, zooms to it; "Add all" walks the top of the list, up to `addAllMax`, and can be stopped.
 ```
 
 Hard rules:
@@ -867,14 +1075,78 @@ Hard rules:
   minutes and up to 64 entries, least recently used dropped first
   (`options.maxAgeMs`; a bigger bound needs your own `options.cache`, a
   `createPlanCache({ maxEntries })`), so a repeated search pays for row
-  reads only. `search.warm()`, when the panel opens, pays for the listing
-  ahead of time — and for the footer too only when the items are one file
-  (NAIP, OpenAerialMap), not a partitioned set (Sentinel-2).
+  reads only. `search.warm()`, when the panel opens, pays for the listing ahead of
+  time — and for the footer too only when the items are one file (NAIP,
+  OpenAerialMap), not a partitioned set (Sentinel-2) **unless you tell it
+  the window**: `search.warm({ time, area? })` additionally opens the
+  footer(s) of whichever parts that window selects (Sentinel-2: usually
+  one year, out of a 12-file listing), so the first `search()` with that
+  SAME window finds the listing AND the footer already cached and pays for
+  row reads only. Call it again with a new window (a changed date field)
+  to warm that one too — a search that starts before a warm finishes
+  shares its in-flight listing/footer loads rather than repeating them,
+  and a footer that fails to open while warming is never fatal and never
+  poisons the search that follows. Omit the window, or call `warm()` with
+  none, and it costs exactly what it always did: the listing, never every
+  part's footer opened blindly.
+- `imageryProfile(collection, { baseUrl })` keeps the `collection` document
+  it was handed (`profile.collectionDocument`), and `ImagerySearch` forwards
+  it to `resolveDataset`/`enumeratePartitions` instead of fetching
+  `collectionUrl` again -- so the snippet above, which already fetches the
+  collection itself, issues **zero** further requests for it. Before this,
+  a cold search of a partitioned collection fetched its `collection.json`
+  three times over (this page, `resolveDataset`, and the `stac-items`
+  enumeration reading its `links`).
 - **Do not ask for `assets` in a search of Sentinel-2.** It is a JSON string
   of about 18 KB a row. `layerSpecFor(scene)` finds the one asset it needs.
+- **A part can publish an index of its footer** (`cng-pqidx/1.0`,
+  spec-draft/parquet-sidecar.md): one small JSON document carrying the
+  column-chunk byte ranges and per-row-group statistics a plan needs, in
+  place of the footer — 0.4 MB against 7.9 MB on Sentinel-2's 2025 part, one
+  request instead of three. The rows returned never change; what can change
+  is pruning cost when the index carries fewer statistics than the footer
+  for the columns searched, and `plan.metadataSource`
+  (`'footer' | 'index' | 'mixed'`) says which was used. A collection's items declare theirs as an asset with
+  `roles: ['index']` bound by `cng:indexes`, which costs no extra request
+  because the item document is fetched anyway. For a collection that
+  declares none — every published one today — supply them yourself:
+  `imageryProfile(collection, { baseUrl, indexes: { '<part url>': '<index
+  url>' } })`, or `indexNaming: '{stem}.pqidx.json'` (`{stem}`, `{name}`,
+  `{parent}` are filled from the part's URL, and the template may point at
+  another host, since an index's offsets are absolute). `indexNaming` is the
+  one form that can 404; a miss reads the footer and raises
+  `index-unusable`.
 - A non-finite or non-positive `limit` (`0`, a negative number, `NaN`) is
   not refused: it falls back to the default (200).
 - `truncated: true` means `limit` cut the list, not that the search failed.
+- **Every way of adding or zooming goes through two model primitives**,
+  `model.toggle(id)` and `model.focus(id)` — the card, the card's icons, a
+  click on a footprint (`model.topOf(ids)` picks the one highest in the
+  result list, the same one hovering highlights) and `model.addAll()`. Add
+  a way of your own by calling those, not by calling `manager.add` again:
+  the add icon's state, the `is-added` card and the Stop button all read one
+  piece of state. The single/double click pair is settled by a 250 ms timer
+  (`CLICK_DELAY_MS`), and a click with `event.detail > 1` is left to
+  `dblclick`.
+- **`addAll` is capped** (`addAllMax`, default 10) and sequential. Each
+  scene is a `cog` layer holding its own open file and reading its own
+  tiles; "add all" of a 200-scene answer is not a thing to hand a browser.
+  The button says which it is doing — `Add all 6` against `Add top 10` —
+  and becomes `Stop (3/10)` while it runs.
+- **A 16-bit scene is stretched, and says so.** `layerSpecFor` copies a
+  declared `raster:bands[].statistics` onto the layer as `source.rescale`;
+  with nothing declared, the `cog` renderer measures the 2nd–98th percentile
+  of one tile of the file's smallest overview and notes the range on the
+  layer. Without this, OpenAerialMap's 2016 DigitalGlobe scenes (uint16, DN
+  450–1200, no statistics anywhere) draw as black rectangles that report
+  `ready`. 8-bit files are untouched. See pitfall 14.
+- **Ask a tiles service before reading a COG in the browser.**
+  `preferServerTiles(layers, { tilesService })` turns each collection-level
+  `cog` the service holds into a `raster-tiles` layer and leaves the rest
+  alone, reporting `{ moved, kept }`. It is for collection-level assets
+  only: a Portolan tiles service keys collection assets, item mirrors and
+  zarr, **not** the per-item hrefs a scene search returns, so scenes stay on
+  the client-side COG path no matter what the service holds.
 
 ## Recipe 8 — catalog search over a `collections.parquet`
 
@@ -1218,7 +1490,7 @@ objects with no upload (measured: a 5-file table folder drew all 87 features
 with zero requests for the table's own files). It has a hidden
 `<input type="file">` and a hidden `<input type="file" webkitdirectory>`,
 which are the only drop paths browser automation can drive
-(`examples/iceberg-viewer/verify.mjs`, 25 checks).
+(`examples/iceberg-viewer/verify.mjs`, 45 checks).
 
 Hard rules:
 
@@ -1309,8 +1581,43 @@ manifest.attribution;      // [{ text, license, url, share_alike }]  <- snake_ca
 Index columns — required: `name`, `name_norm`, `level`, `country`,
 `feature_id` (renamable), `source` (defaultable), `bbox`. Read when present:
 `parent_name`, `parent_id`, `country_name`, `area_km2`, `geometry_ref`,
-`name_lang`, `alt_of`, `class`, `population`. A missing required column throws
+`name_lang`, `alt_of`, `class`, `population`, and — for addresses (Recipe 1b)
+— `addr_low`, `addr_high`, `addr_parity` when the catalog declares them under
+`gazetteer:range_encoding.columns`. A missing required column throws
 `INDEX_SCHEMA_MISMATCH` naming it. No silent coercion.
+
+### A STAC Collection instead of a manifest
+
+`indexUrl` also takes a STAC Collection declaring the
+[`gazetteer` extension](https://github.com/cholmes/stac-gazetteer) —
+`loadManifest` sniffs `stac_extensions[]` for a `/gazetteer/` URI and maps it
+onto the shape above, so nothing downstream knows the difference. The mapping:
+
+| Collection | manifest |
+|---|---|
+| the asset with `roles: ['gazetteer-index']` | `index.url`/`.size`/`.row_groups`/… |
+| the same asset also tagged `prominent` | `prominent_index` |
+| `gazetteer:levels` | `levels` |
+| assets with `roles: ['gazetteer-boundaries']`, grouped by `gazetteer:level` | `boundaries[]` |
+| `license` + `providers[]` + `sci:citation` | `attribution[]` |
+
+Five more are read when present, all **proposed** for that extension's v1.1.0
+and declared by nothing yet (Recipe 1b): `gazetteer:range_encoding`,
+`gazetteer:aliases` (inline, `{ href }`, or an asset with role
+`gazetteer-aliases`), `gazetteer:postal_pattern`, `gazetteer:classes`,
+`gazetteer:labels`. **A Collection that declares `gazetteer:range_encoding`
+switches `addresses: 'auto'` on by itself** — that declaration is the
+publisher stating its rows encode address ranges, which is the one fact a
+client cannot discover without reading data.
+
+Two live Collections, neither of which declares any of the five:
+
+```
+STL  https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json
+     786,159 rows, levels 0-3, addresses + streets + POIs, 35.7 MB (range path), no boundary assets
+BEX  https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json
+     997,118 rows, levels 1-3, one row per address (no parcel ranges), 26.5 MB (range path)
+```
 
 **The sort guarantee:** rows ascend by `name_norm` compared **byte-wise on its
 UTF-8 encoding** — not locale collation — so a JavaScript `a < b` agrees with
@@ -1437,11 +1744,52 @@ you write your own reader, pass it.
 parallel, and `onBatch` still delivers them in row-group order, so output
 order is unchanged. Request *depth* is still the latency on this path, so
 `est.requests` is still the number to show a user and to budget against.
-That number also got far smaller: the s2 footprints query planned **838
-requests** before native geometry statistics were read and plans **28**
-after (measured, live, 2026-11-17). Lower the option for a
-file with very large row groups: peak memory is one decoded row group per
-concurrent read.
+Lower the option for a file with very large row groups: peak memory is one
+decoded row group per concurrent read.
+
+**`est.requests` used to be one per selected row group, and that was about
+4x too low.** A projected read is several column chunks and they are not
+adjacent: hyparquet merges gaps up to 8 KiB, which leaves about four range
+requests per row group on the s2 item table (measured live: **87 requests**
+for 21 selected row groups, where the old model said 22). It now counts the
+runs, from the chunk offsets the footer or the published index already
+carries, and a unit test holds the number to what a real read issues.
+
+**You can trade bytes for requests, and by default nothing does.**
+`coalesce: true` (on `estimate`, `download`, `queryRows` and
+`new ImagerySearch`) merges a read's column-chunk ranges that sit within
+64 KiB of each other, inside four bounds — an absolute gap cap, an absolute
+waste cap, an adaptive waste *ratio* against the bytes the run wants, and a
+span cap that keeps peak memory near one row group per concurrent read. On
+recipe 7's s2 imagery search -- nine columns, whose chunks sit tens of KB
+apart -- it does what it says: **87 range requests become 47**
+(84 → 44 on the index path) for **+2.1 MB, +26% of the row bytes**, with
+the same 18 scenes. What it does *not* buy is time, at 12 concurrent reads:
+5 paired runs of 5 were **slower** with it (index path 5.7–6.6 s off,
+6.2–7.4 s on), because at that parallelism the extra bytes cost more than
+the saved requests. At 4 concurrent reads the same query is marginally
+faster with it. So it is off unless asked for; turn it on where the request
+count is what binds (a browser capped at 6 connections per host, a host
+charged per request, a low-concurrency read), and measure. `coalesce:
+false` and `{ gapBytes: 0 }` are the same as not asking.
+`est.coalesce.wasteBytes` is what it will read and throw away;
+`est.readBytes` deliberately does **not** move (it is the column-chunk
+bytes, exact, and the ceiling gates on it). FIRMS detections, measured the
+same way, goes from 10 requests to 7 for +0.05 MB, and recipe 3c's
+four-column footprint estimate does not change at all (86 requests either
+way, `wasteBytes: 0`) — on a narrow projection the waste ratio declines
+every candidate merge, which is the bound working, not a no-op.
+
+"Still delivers in row-group order" is the *default*, not the only mode.
+`queryRows`'s (and so `ImagerySearch.search()`'s) internal engine call can
+pass `deliveryOrder: 'completion'`: `onBatch`/`onRows` then fires the
+moment each row group's OWN read finishes, instead of waiting for every
+earlier one to arrive first — which is what let a slow first row group of
+a Sentinel-2 search hold up every scene behind it, even ones already read.
+`download()` and every format writer keep the default (`'file'`): a file's
+row order has to be stable, and `filter.limit` with `'completion'` is
+honoured by *completion* order, not file order (a deliberate difference,
+fine for a search's `scanLimit`, wrong for a download's page of rows).
 
 ### 10. `includeBbox: true` is a no-op without a covering — but `{ kind: 'none' }` no longer means "full scan"
 
@@ -1763,6 +2111,27 @@ the refusal must dispatch the click (`el.click()`). The first panel of a
 kind on a map keeps the documented source/layer ids; a second one derives
 its own with a numeric suffix.
 
+**W9. A COG that reports `ready` with every tile loaded can still be
+black.** deck.gl-raster draws a file by what its TIFF tags say, and a uint16
+band becomes an `r16unorm` texture — the shader reads DN / 65535, so a scene
+whose digital numbers top out near 1,200 is at 2% brightness. Nothing fails:
+no error, no missing tile. The `cog` renderer therefore gives any file wider
+than 8 bits a display range — `spec.source.rescale` when the publisher
+declares one, otherwise the 2nd–98th percentile of one tile of the file's
+smallest overview — and writes what it used onto the layer (`entry.note`).
+When you add a `cog` layer of your own from a 16-bit file, put the range in
+`source.rescale` if you know it; and if an image looks black, read the note
+before suspecting the data.
+
+**W10. A tiles service's answer for one file says nothing about the next.**
+`preferServerTiles` asks per href, because a Portolan tiles service keys
+collection-level assets, collection item mirrors and zarr only. The scene
+hrefs an imagery search returns are not in its index — checked against
+tiles.portolan-sdi.org on 2026-12-15: NAIP's national overview is served,
+and none of nine sampled scene COGs across NAIP, Sentinel-2 and
+OpenAerialMap are. Never make "the service has this collection" mean "the
+service has this file": `moved` and `kept` are the per-file answer.
+
 ---
 
 ## Error handling
@@ -1789,10 +2158,10 @@ try {
 not.** `retryable` is `true` by default for `INDEX_FETCH_FAILED`,
 `DATASET_UNRESOLVED`, `SINK_PERMISSION_DENIED`, `NETWORK`,
 `FORMAT_LOAD_FAILED`, `DECK_LOAD_FAILED`, `LAYER_LOAD_FAILED`,
-`ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`. The Iceberg codes that
-describe the TABLE rather than the network -- `ICEBERG_INVALID_URL`,
-`ICEBERG_NOT_A_TABLE`, `ICEBERG_METADATA_NOT_FOUND`, `ICEBERG_NO_GEOMETRY`,
-`ICEBERG_CRS_UNSUPPORTED`, `ICEBERG_LOCAL_PATHS`,
+`FORMAT_WORKER_TIMEOUT`, `ICEBERG_READ_FAILED` and `ICEBERG_FETCH_FAILED`.
+The Iceberg codes that describe the TABLE rather than the network --
+`ICEBERG_INVALID_URL`, `ICEBERG_NOT_A_TABLE`, `ICEBERG_METADATA_NOT_FOUND`,
+`ICEBERG_NO_GEOMETRY`, `ICEBERG_CRS_UNSUPPORTED`, `ICEBERG_LOCAL_PATHS`,
 `ICEBERG_READER_UNAVAILABLE` -- are not: the same table fails the same way. A failed lazy
 load of pmtiles, the layer panel or hyparquet is `NETWORK` (retryable, and
 not remembered: the next call tries again); the deck.gl bundle is
@@ -1819,18 +2188,26 @@ npm test                              # 1,400+ unit tests. Offline, but for two 
                                       # fail when that host does: re-run before believing them.
 npm run check:deck                    # the committed deck.gl bundle equals a fresh build
 node docs/verify-snippets.mjs         # every snippet in every doc, against live data
-node docs/verify-snippets.mjs agents  # just this file's recipes 1-5
+node docs/verify-snippets.mjs agents  # just this file's recipes 1, 1b and 2-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
 node docs/verify-snippets.mjs iceberg # recipe 10, against the live Iceberg v3 fixtures
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
 node examples/quickstart/verify.mjs 8000
+node examples/address-search/verify.mjs 8000   # recipe 1b, in a browser
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6
 node examples/imagery-search/verify.mjs 8000     # recipe 7: Sentinel-2, NAIP and OpenAerialMap (add `naip` for one)
+node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned from a published footer index,
+                                      # served locally against the live 6.31 GB file. Generate the index first:
+                                      #   node tools/make-parquet-index.mjs \
+                                      #     https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/year=2025/items.parquet \
+                                      #     --columns id,datetime,bbox,geometry,eo:cloud_cover,thumbnail_url,links,platform,constellation \
+                                      #     --stats datetime,eo:cloud_cover --out 'examples/imagery-search/.pqidx/year=2025.items.pqidx.json'
+                                      # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
-node examples/iceberg-viewer/verify.mjs 8000    # recipe 10: 25 checks, live Iceberg tables
+node examples/iceberg-viewer/verify.mjs 8000    # recipe 10: 45 checks, live Iceberg tables
 
 # Starts its own server; needs no running serve.py. The File System Access
 # path -- the one `npm test` cannot reach, because no Node runtime has a
@@ -1838,6 +2215,37 @@ node examples/iceberg-viewer/verify.mjs 8000    # recipe 10: 25 checks, live Ice
 # dialog. Drives the real `download()` into a real OPFS writable, which has
 # the same swap-file commit semantics a picker handle does.
 node packages/extract-core/test/browser/filesystem-sink.verify.mjs
+
+# Same shape, same reason: `opfs-sahpool` needs a dedicated worker and a
+# `FileSystemSyncAccessHandle`, which no Node runtime has. Drives the real
+# `download()` for format: 'gpkg' through the real OPFS VFS and the real
+# sqlite-wasm from the CDN, validates the bytes with ogrinfo + DuckDB, and
+# checks that an abort leaves no OPFS directory behind. `--measure` adds
+# the peak-memory table for both writers, `--large` a 1.2 GB download.
+node packages/format-gpkg/test/browser/opfs-writer.verify.mjs
+
+# Same shape, same reason: `@cngeo/format-shapefile` spools its component
+# files to OPFS, which no Node runtime has. Drives the real `download()`
+# for format: 'shapefile' through the real probe and the real OPFS spool,
+# reads the committed archive back with ogrinfo, and checks that neither a
+# finished run nor a cancelled one leaves a spool behind. `--rows N` sizes
+# the big run.
+node packages/format-shapefile/test/browser/opfs-spool.verify.mjs
+
+# Address matching, measured rather than asserted: ~1,550 cases generated
+# live from the St. Louis gazetteer (exact addresses, the perturbations a
+# person actually types, house numbers inside published parcel ranges, a
+# second publisher's formatting, and 100 hand-written colloquial queries),
+# scored per category with a 90% blended acceptance bar as the exit code.
+# Minutes, tens of MB of row groups -- which is why it is not a unit test.
+# `--collection <url>` points it at another gazetteer, `--cases N` shrinks it.
+node packages/geocoder-core/test/address-harness.verify.mjs
+
+# The memory claim `capabilities.memoryFactor` makes, measured rather than
+# reasoned about: one child process per spool backend, hundreds of
+# megabytes of output, peak heap + arrayBuffers against it. Non-zero exit
+# if the spool path's peak grows with the output. `--mb N` sizes it.
+node packages/format-shapefile/test/memory.verify.mjs
 ```
 
 If you add a widget to a page, copy the shape of one of the
