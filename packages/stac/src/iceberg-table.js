@@ -878,7 +878,7 @@ export class IcebergTable {
             // clipped to how many are still needed: a row group of 200 rows
             // is fetched either way, but only the rows asked for are decoded.
             // With a bbox, matching rows can be anywhere in the group.
-            ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, remaining);
+            ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, limit - features.length);
           }
         } catch {
           /* a footer this cannot read is a file read whole, not a failure */

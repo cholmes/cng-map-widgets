@@ -184,15 +184,17 @@ import { setMinisearchModules } from '@cngeo/stac';
 setMinisearchModules({ MiniSearch });                      // catalog search (recipe 8)
 
 // Iceberg (recipe 10). icebird 0.10.0, and FIVE modules, not one: the
-// package entry plus the three deeper ones the per-file read path needs and
-// the BigInt-preserving JSON parser. `ICEBIRD_REQUIRED_EXPORTS` is the list.
+// package entry plus the three deeper ones the per-file read path needs
+// (fetch.js gives two names) and the BigInt-preserving JSON parser.
+// `ICEBIRD_REQUIRED_EXPORTS` is the list, and a set missing one of its eight
+// names is refused.
 import * as icebird from 'icebird';
 import { readDataFile } from 'icebird/src/read.js';
 import { splitManifestEntries } from 'icebird/src/manifest.js';
-import { fetchDeleteMaps } from 'icebird/src/fetch.js';
+import { fetchDeleteMaps, readParquetMetadata } from 'icebird/src/fetch.js';
 import { parseIcebergJson } from 'icebird/src/json.js';
 import { setIcebirdModules } from '@cngeo/stac';
-setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
+setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
 
 // In a browser bundle, from @cngeo/maplibre (each exercised by that package's unit tests):
 //   setDeckModules(deckStack)                 deck.gl 9.4.2 + deck.gl-raster, ONE copy on the page
@@ -1963,10 +1965,14 @@ particular. The three levels, in order, each with its count in
 2. **row groups**, from each surviving file's footer: native Parquet
    `GeospatialStatistics`, one bbox per group, which is a contiguous run of
    rows and therefore a row range (`rowGroupsRead` of `rowGroupsTotal`; 5 of
-   91). One extra read per file buys this. It is skipped when the snapshot
-   has **delete files**, because `readDataFile`'s row positions are then
-   pre-delete coordinates that no longer line up — which is why icebird
-   itself drops position pushdown there;
+   91). One extra read per file buys this. It applies to a snapshot with
+   **delete files** too: `readDataFile`'s `fileRowStart`/`fileRowEnd` are
+   PHYSICAL positions in one file and a deletion vector addresses rows by the
+   same physical position, so a range selects the same rows either way. (It is
+   `icebergRead`'s table-wide `rowStart`/`rowEnd` that are post-delete
+   coordinates and cannot be pushed down.) Proven rather than reasoned: with
+   it on, all six snapshots of the testbed's `airports-edits` still count what
+   DuckDB counts, deletion vectors and all;
 3. **rows**, by decoding each surviving geometry (`outsideBbox`).
 
 A level that cannot rule something out keeps it: a file or a group with no

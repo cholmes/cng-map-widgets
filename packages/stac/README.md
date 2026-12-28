@@ -1108,11 +1108,11 @@ the injection seam:
 import * as icebird from 'icebird';
 import { readDataFile } from 'icebird/src/read.js';
 import { splitManifestEntries } from 'icebird/src/manifest.js';
-import { fetchDeleteMaps } from 'icebird/src/fetch.js';
+import { fetchDeleteMaps, readParquetMetadata } from 'icebird/src/fetch.js';
 import { parseIcebergJson } from 'icebird/src/json.js';
 import { setIcebirdModules } from '@cngeo/stac';
 
-setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
+setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
 ```
 
 Call it once, before the first `openIcebergTable()`. It is also how Node runs

@@ -111,7 +111,7 @@ export class IcebergControl {
     injectCss(doc);
     this._model =
       this._options.model ??
-      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures });
+      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures, maxBytes: this._options.maxBytes });
 
     const root = (this._root = this._el('div', 'maplibregl-ctrl cng-iceberg'));
     if (this._options.theme === 'dark') root.classList.add('is-dark');

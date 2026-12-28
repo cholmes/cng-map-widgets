@@ -285,6 +285,27 @@ test('toggle and selectAll pick what to add, and never tick a table that cannot 
 
 // --- the model: adding -----------------------------------------------------
 
+test('add() carries the reader\'s caps onto every spec, bytes as well as rows', async () => {
+  // `maxBytes` is the cap that matters on a table whose rows are megabytes
+  // each -- a row limit is no protection there. It was reaching the spec from
+  // a model built by hand but not from `new IcebergControl({ maxBytes })`,
+  // which built its model with `maxFeatures` alone.
+  const manager = stubManager();
+  const model = createIcebergModel({
+    manager,
+    maxFeatures: 250,
+    maxBytes: 8 * 1024 * 1024,
+    resolveInput: async () => ({ kind: 'catalog', url: 'c', tables: [table(URL_A), table(URL_B)] }),
+  });
+  await model.resolve('c');
+  model.selectAll(true);
+  await model.add();
+
+  assert.deepEqual(manager.added.map((s) => s.source.maxFeatures), [250, 250]);
+  assert.deepEqual(manager.added.map((s) => s.source.maxBytes), [8 * 1024 * 1024, 8 * 1024 * 1024]);
+  model.destroy();
+});
+
 test('add() adds every ticked table and clears the list it was choosing from', async () => {
   const manager = stubManager();
   const model = createIcebergModel({ manager, resolveInput: async () => ({ kind: 'catalog', url: 'c', tables: [table(URL_A), table(URL_B)] }) });

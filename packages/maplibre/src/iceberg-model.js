@@ -200,6 +200,7 @@ export async function entriesFromDataTransfer(dataTransfer) {
  * @param {(source: any) => Promise<any>} [options.openTableWith] `openIcebergTableWith`, for a dropped
  *   table. Default: lazy. Supply this one with `classifyLocal` and `openLocal` and a drop fetches nothing.
  * @param {number} [options.maxFeatures] Carried into every spec this model adds.
+ * @param {number} [options.maxBytes] Carried into every spec this model adds.
  */
 export function createIcebergModel(options = {}) {
   const { manager } = options;

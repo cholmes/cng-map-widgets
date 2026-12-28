@@ -1562,6 +1562,33 @@ test('features: a footer that cannot be read falls back to reading the file', as
   assert.equal(out.features.length, 3);
 });
 
+test('features: a read with no bbox is bounded by the byte budget, not just the row limit', async () => {
+  // With no bbox there is nothing to prune BY, but there is still a budget to
+  // keep, and `rowRangesForBbox` returns the groups it can afford. Applying
+  // that plan went through an undefined variable, so the ReferenceError
+  // landed in the bare `catch` that exists for an unreadable footer: the read
+  // fell back to "every row up to the limit" and spent the whole file, while
+  // `budgetStopped` and `rowGroupsRead` had already been set from the plan it
+  // then discarded. The counts said the budget had stopped the read; the read
+  // had ignored it.
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 300, [-100, 0, 100, 50])],
+    rowsFor: () => pointBatches(2),
+    footer: fakeFooter({ rowsPer: 100, boxes: [[-100, 0, -90, 10], [-10, 10, 10, 20], [50, 30, 60, 40]] }),
+  });
+  // Each group costs 110 bytes of the columns this read fetches; 150 pays for
+  // one and not two. The row limit is high enough that only bytes can bind.
+  const out = await table.features({ limit: 1000, maxBytes: 150 });
+  assert.deepEqual(
+    icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]),
+    [[0, 100]],
+    'the first row group only -- the budget, not the 1,000-row limit, bounded it',
+  );
+  assert.equal(out.counts.rowGroupsRead, 1);
+  assert.equal(out.counts.rowGroupsTotal, 3);
+  assert.equal(out.budgetStopped, true, 'and it says so');
+});
+
 test('features: a snapshot with delete files is narrowed by row position too', async () => {
   // `readDataFile`'s fileRowStart/fileRowEnd are PHYSICAL positions in one
   // file, and a deletion vector addresses rows by the same physical
