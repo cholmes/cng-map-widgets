@@ -285,6 +285,35 @@ test('toggle and selectAll pick what to add, and never tick a table that cannot 
 
 // --- the model: adding -----------------------------------------------------
 
+test('a panel asked for working copies puts `copy` on every spec it adds', async () => {
+  // The panel is how tables get opened, so a `copy` it cannot pass on is a
+  // copy a reader can never have.
+  const manager = stubManager();
+  const model = createIcebergModel({
+    manager,
+    copy: { budget: 8 * 1024 * 1024, maxRows: 50000 },
+    resolveInput: async () => ({ kind: 'catalog', url: 'c', tables: [table(URL_A), table(URL_B)] }),
+  });
+  await model.resolve('c');
+  model.selectAll(true);
+  await model.add();
+
+  assert.deepEqual(manager.added.map((s) => s.source.copy), [
+    { budget: 8 * 1024 * 1024, maxRows: 50000 },
+    { budget: 8 * 1024 * 1024, maxRows: 50000 },
+  ]);
+  model.destroy();
+});
+
+test('`copy: true` is carried as true, and no copy at all leaves the field off', () => {
+  const entry = table(URL_A, { rowCount: 20000 });
+  assert.equal(icebergSpecFromTable(entry, { copy: true }).source.copy, true);
+  assert.equal('copy' in icebergSpecFromTable(entry, {}).source, false, 'read-per-view stays the default');
+  assert.equal('copy' in icebergSpecFromTable(entry, { copy: false }).source, false);
+  // A dropped table is the same promise through the other branch.
+  assert.equal(icebergSpecFromTable({ local: true, ref: 'drop-1' }, { copy: true }).source.copy, true);
+});
+
 test('add() carries the reader\'s caps onto every spec, bytes as well as rows', async () => {
   // `maxBytes` is the cap that matters on a table whose rows are megabytes
   // each -- a row limit is no protection there. It was reaching the spec from

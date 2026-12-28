@@ -1849,6 +1849,114 @@ async function groupIceberg() {
 }
 
 // ===========================================================================
+// packages/extract-core/README.md "Working copy",
+// packages/stac/README.md "A working copy of an Iceberg table"
+
+async function groupCopy() {
+  console.log('\nThe working copy (live: the iceberg-go v3 fixtures on source.coop)');
+  const { setIcebirdModules, openIcebergTable, icebergCopySource } = await import('@cngeo/stac');
+  const {
+    fillWorkingCopy, createCopyDefinition, queryCopy, coversBbox, copyRowAt,
+    COPY_BYTES, SCOPE_ENTIRE, SCOPE_SAMPLE, COVERS_INSIDE, COVERS_PARTIAL,
+  } = await import('@cngeo/extract-core');
+
+  const [icebird, read, manifest, fetchMod, json] = await Promise.all([
+    import('icebird'),
+    import('icebird/src/read.js'),
+    import('icebird/src/manifest.js'),
+    import('icebird/src/fetch.js'),
+    import('icebird/src/json.js'),
+  ]);
+  setIcebirdModules({ ...icebird, ...read, ...manifest, ...fetchMod, ...json });
+
+  await snippet('packages/extract-core/README.md', 'a copy of a live table, then every question answered without the network', async () => {
+    const table = await openIcebergTable(ICEBERG_TABLE);
+    const definition = createCopyDefinition({});           // the whole table
+    const { copy } = await fillWorkingCopy(icebergCopySource(table), definition, { budget: COPY_BYTES });
+
+    assert.equal(copy.provenance.complete, true, '20,000 points fit under the budget');
+    assert.equal(copy.provenance.scope, SCOPE_ENTIRE);
+    assert.equal(copy.rows.length, 20000);
+    assert.equal(copy.provenance.totalRows, 20000);
+    assert.equal(copy.provenance.totalRowsExact, true);
+
+    // From here the network is not touched again. Prove it, rather than say it.
+    const before = table.stats.requests;
+    const all = queryCopy(copy, {});
+    const west = queryCopy(copy, { bbox: [-180, -90, 0, 90] });
+    const east = queryCopy(copy, { bbox: [0, -90, 180, 90] });
+    const sorted = queryCopy(copy, { sort: { column: 'id', direction: 'desc' } });
+    assert.equal(table.stats.requests, before, 'four more questions, no further requests');
+
+    assert.equal(all.count, 20000);
+    assert.equal(west.count + east.count >= all.count, true, 'every row is in one half or the other');
+    assert.ok(west.bounds[2] <= 0.000001, 'the bounds are of what matched, not of the copy');
+    const first = copyRowAt(copy, sorted.indexes[0]);
+    const last = copyRowAt(copy, sorted.indexes.at(-1));
+    assert.ok(first.id >= last.id, 'a descending sort really descends');
+
+    // A complete copy of the whole table can answer any box: it holds
+    // everything there is.
+    assert.equal(coversBbox(copy, [-10, -10, 10, 10]), COVERS_INSIDE);
+    table.close();
+    return `${copy.rows.length} rows held, ${(copy.provenance.bytes / 1024 / 1024).toFixed(1)} MB, ${table.stats.requests} requests in all`;
+  });
+
+  await snippet('packages/stac/README.md', 'a copy that is a SAMPLE says so, and never claims to cover the view', async () => {
+    const table = await openIcebergTable(ICEBERG_TABLE);
+    // A deliberately small rail: what comes back is the first rows, not an answer.
+    const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { maxRows: 500 });
+
+    assert.equal(copy.rows.length, 500);
+    assert.equal(copy.provenance.complete, false);
+    assert.equal(copy.provenance.rowLimited, true);
+    assert.equal(copy.provenance.scope, SCOPE_SAMPLE, 'nothing bounds it, so there is nothing to promise');
+    assert.match(copy.provenance.reason, /500/);
+
+    // THE rule: an incomplete copy never says a view is covered, however the
+    // geometry works out. A count from it is exact for what it holds and
+    // nothing more.
+    assert.equal(coversBbox(copy, [-10, -10, 10, 10]), COVERS_PARTIAL);
+    table.close();
+    return copy.provenance.reason;
+  });
+
+  await snippet('packages/stac/README.md', 'conditions are applied as the copy fills, so its count is the real count', async () => {
+    const table = await openIcebergTable(ICEBERG_TABLE);
+    const source = icebergCopySource(table);
+
+    // A value the table really holds, so the condition selects a real subset.
+    const { copy: whole } = await fillWorkingCopy(source, createCopyDefinition({}), { budget: COPY_BYTES });
+    // Long enough to select SOME of the table: these ids share a leading
+    // "10", so a two-character probe would match every row and prove nothing.
+    const sample = String(copyRowAt(whole, 0).id);
+    let prefix = '';
+    for (let n = 2; n <= sample.length; n++) {
+      prefix = sample.slice(0, n);
+      const hits = queryCopy(whole, { conditions: [{ id: 1, column: 'id', kind: 'text', op: 'contains', value: prefix }] }).count;
+      if (hits > 0 && hits < whole.rows.length) break;
+    }
+    const conditions = [{ id: 1, column: 'id', kind: 'text', op: 'contains', value: prefix }];
+
+    // The same question, asked two ways: filtered locally over a copy of
+    // everything, and applied while a second copy filled. A copy whose rows
+    // were chosen as it read must hold exactly what filtering afterwards
+    // would have left -- otherwise a count taken from it is a count of
+    // something else.
+    const locally = queryCopy(whole, { conditions });
+    const { copy: filtered } = await fillWorkingCopy(source, createCopyDefinition({ conditions }), { budget: COPY_BYTES });
+
+    assert.ok(locally.count > 0 && locally.count < 20000, 'a condition that selects some of the table');
+    assert.equal(filtered.rows.length, locally.count, 'filtered as it filled === filtered afterwards');
+    assert.equal(filtered.provenance.complete, true, 'every row the filter selects is held');
+    assert.equal(queryCopy(filtered, {}).count, filtered.rows.length);
+    for (const row of filtered.rows) assert.ok(String(row.id).includes(prefix));
+    table.close();
+    return `id contains "${prefix}": ${filtered.rows.length} of 20,000 rows, both ways`;
+  });
+}
+
+// ===========================================================================
 // packages/spec/README.md "CQL2-Text", packages/stac/README.md
 // "mosaicProfile", "resolveMosaicTileset" and "seamlessTiers"
 // (live: the FTW 2nd-edition raster catalog on source.coop)
@@ -1962,6 +2070,7 @@ const GROUPS = {
   widgets: groupWidgets,
   raster: groupRaster,
   iceberg: groupIceberg,
+  copy: groupCopy,
 };
 
 const requested = process.argv.slice(2).filter((a) => !a.startsWith('-'));

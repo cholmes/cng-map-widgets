@@ -113,7 +113,10 @@ out fails then, not at load.
 page never imports it by name: `@cngeo/maplibre` imports it itself, lazily,
 the first time such a layer is added — the same arrangement as
 `@cngeo/timeline`, and it fails the same way (when the layer is added, not
-at load).
+at load). A layer with **`source.copy`** (the working copy, recipe 10) needs
+`@cngeo/extract-core` mapped too, for the same reason and with the same
+failure mode — `@cngeo/stac` brings it in anyway, so a page that maps `stac`
+transitively already has it.
 
 deck.gl, PMTiles, the layer panel, MiniSearch, **icebird** and **proj4** are
 **not** import-map lines: like hyparquet, each loads from a pinned URL the
@@ -1492,7 +1495,7 @@ objects with no upload (measured: a 5-file table folder drew all 87 features
 with zero requests for the table's own files). It has a hidden
 `<input type="file">` and a hidden `<input type="file" webkitdirectory>`,
 which are the only drop paths browser automation can drive
-(`examples/iceberg-viewer/verify.mjs`, 45 checks).
+(`examples/iceberg-viewer/verify.mjs`, 50 checks).
 
 Hard rules:
 
@@ -1545,6 +1548,94 @@ Hard rules:
   still offered, with `unsupported` set to a sentence saying the read may
   fail for want of credentials; icebird itself has the REST, Glue and S3
   Tables clients if you need them.
+
+### Checking a table out: the working copy
+
+Everything above re-reads the table whenever the view changes. A **working
+copy** reads once instead and holds the rows, so that filtering, sorting and
+panning are local, instant and **exact** — the copy is its own denominator.
+The model is
+[portolan-browser PR #201](https://github.com/portolan-sdi/portolan-browser/pull/201)'s;
+the engine is `@cngeo/extract-core`, the Iceberg half is `@cngeo/stac`, and a
+layer opts in with one field.
+
+```js
+import { openIcebergTable, icebergCopySource } from '@cngeo/stac';
+import { fillWorkingCopy, createCopyDefinition, queryCopy, coversBbox, copyRowAt, COPY_BYTES } from '@cngeo/extract-core';
+
+const table = await openIcebergTable(METADATA_URL);
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { budget: COPY_BYTES });
+
+copy.provenance.scope;          // 'entire' | 'subset' | 'sample'
+copy.provenance.complete;       // true -- 20,000 points fit under the budget
+copy.rows.length;               // 20000, and `totalRowsExact: true`
+
+const before = table.stats.requests;
+queryCopy(copy, { bbox: [-180, -90, 0, 90] }).count;          // exact
+queryCopy(copy, { sort: { column: 'id', direction: 'desc' } });
+queryCopy(copy, { conditions: [{ id: 1, column: 'id', kind: 'text', op: 'contains', value: '107' }] }).count;  // 2108
+table.stats.requests === before;   // true -- none of that touched the network
+coversBbox(copy, [-10, -10, 10, 10]);   // 'inside': it holds everything there is
+```
+
+Measured live: 20,000 points cost **1.3 MB and 11 requests** to check out, and
+100,000 rows filter-and-sort in **~8 ms**.
+
+On a map, `source.copy` (`true`, or `{ budget, maxRows }`) turns it on, and
+`IcebergControl({ copy })` passes it to every table the panel opens:
+
+```js
+map.addControl(new IcebergControl({ manager, copy: { budget: 48 * 1024 * 1024, maxRows: 200000 } }), 'top-left');
+
+const session = manager.handle(layerId);
+session.state.copy;        // the provenance object: scope, complete, rows, totalRows, bytes, which rail stopped it
+session.state.view;        // { count, bounds } -- what is drawn, counted off the copy
+session.state.coverage;    // 'inside' | 'partial' | 'outside' for the current view
+session.setConditions(conditions);   // local, no network
+session.setSort({ column: 'id', direction: 'desc' });   // local, no network
+await session.updateCopy({ area });  // the ONE network action after the first fill
+```
+
+Hard rules:
+
+- **`scope` is the claim, and a UI must render it.** `entire` = the read
+  finished and nothing narrowed it; `subset` = every row the definition
+  selects, with an edge the reader can see; `sample` = the first rows, with
+  nothing to show for a boundary and nothing to promise. Completeness is the
+  axis, not geometry: a complete read under conditions alone is a **subset**,
+  not a sample.
+- **An incomplete copy never reports `coverage: 'inside'`**, however the
+  geometry works out — `inside` is a promise that a count from the copy is the
+  real count. A box in the *notch* of a concave boundary is `outside`, because
+  it holds none of the copy's rows; and the box a copy was read FOR is
+  `inside`, edges included (that one needed an epsilon — a corner exactly on
+  the ring is not inside a polygon by a ray cast, and without it a panel told
+  readers to refresh what they had just refreshed).
+- **The first fill is sized to the table.** Under the row rail it is taken
+  whole, and then every view is free; over it the copy is taken for the
+  current **view** instead, because copying the first slice of a
+  58-million-row table spends both rails on an arbitrary sample, where the
+  same read bounded by a box prunes files and row groups and comes back a
+  subset. A table that states no `rowCount` is assumed big.
+- **Pruning is a property of a bounded read.** A copy of a whole table reads
+  every file, by design. Measured: sandy-parcels bounded to one view reads
+  **8 of 48 row groups**, in the table's own CRS (US survey feet).
+- **`setConditions`/`setSort` are local and synchronous and throw
+  `COPY_INVALID` on a layer with no copy** — a filter a reader sets and cannot
+  see the effect of is the failure this model exists to prevent.
+- A **snapshot change is a refetch, never a local recompute**, and it drops
+  the old rows rather than mixing them: another snapshot is another table.
+- **There is no second evaluator.** `queryCopy` compiles conditions with
+  `compileConditions` and runs `evaluateWhere` — the predicate `prune.js`
+  pushes down. A filter naming a column the copy does not hold **matches
+  nothing** and says so in `missingColumns`.
+- `state.result` still carries the underlying read's facts on the copy path
+  (files pruned, row groups narrowed, `reprojectedFrom`, `unusableFields`): a
+  copy is still a read, and those are not re-derivable from the rows.
+- The engine and the copy source are **lazily loaded**, through
+  `setCopyEngineModules(core)` and the existing `setIcebergModules()`. A page
+  with a copy layer needs `@cngeo/extract-core` in its import map, or that
+  call; it fails when such a layer is added, not at page load.
 
 ---
 
@@ -2197,6 +2288,7 @@ node docs/verify-snippets.mjs         # every snippet in every doc, against live
 node docs/verify-snippets.mjs agents  # just this file's recipes 1, 1b and 2-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
 node docs/verify-snippets.mjs iceberg # recipe 10, against the live Iceberg v3 fixtures
+node docs/verify-snippets.mjs copy    # the working copy, against the same live fixtures
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
 node examples/quickstart/verify.mjs 8000
@@ -2213,7 +2305,7 @@ node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned fr
                                       # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
-node examples/iceberg-viewer/verify.mjs 8000    # recipe 10: 45 checks, live Iceberg tables
+node examples/iceberg-viewer/verify.mjs 8000    # recipe 10 + the working copy: 50 checks, live Iceberg tables
 
 # Starts its own server; needs no running serve.py. The File System Access
 # path -- the one `npm test` cannot reach, because no Node runtime has a

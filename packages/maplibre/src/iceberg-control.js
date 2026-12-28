@@ -94,6 +94,9 @@ export class IcebergControl {
    * @param {number} [options.maxFeatures] Features one read draws. Carried into every layer this control adds.
    * @param {number} [options.maxBytes] Compressed bytes one read may pull before it stops and says so.
    *   A row limit is no protection on a table whose rows are megabytes each.
+   * @param {true|{ budget?: number, maxRows?: number }} [options.copy] Open every
+   *   table into a working copy: one read, then filtering, sorting and panning
+   *   are local and exact. Absent, a layer re-reads on every view change.
    * @param {(err: CngError) => void} [options.onError] Also told about every failure. The panel always shows it.
    * @param {'auto'|'dark'|'light'} [options.theme]
    * @param {object} [options.model] A model made by `createIcebergModel` (a test, or a shared one).
@@ -111,7 +114,7 @@ export class IcebergControl {
     injectCss(doc);
     this._model =
       this._options.model ??
-      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures, maxBytes: this._options.maxBytes });
+      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures, maxBytes: this._options.maxBytes, copy: this._options.copy });
 
     const root = (this._root = this._el('div', 'maplibregl-ctrl cng-iceberg'));
     if (this._options.theme === 'dark') root.classList.add('is-dark');

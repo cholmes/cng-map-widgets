@@ -22,6 +22,7 @@
  *   'ICEBERG_INVALID_URL'|'ICEBERG_NOT_A_TABLE'|'ICEBERG_METADATA_NOT_FOUND'|
  *   'ICEBERG_FETCH_FAILED'|'ICEBERG_READ_FAILED'|'ICEBERG_NO_GEOMETRY'|
  *   'ICEBERG_CRS_UNSUPPORTED'|'ICEBERG_LOCAL_PATHS'|'ICEBERG_READER_UNAVAILABLE'|
+ *   'COPY_INVALID'|
  *   'SINK_PERMISSION_DENIED'|'SINK_QUOTA_EXCEEDED'|'SINK_UNSUPPORTED'|
  *   'NETWORK'|'CORS'|'HTTP_STATUS'|'CANCELLED'|'INTERNAL'|
  *   'GEOCODER_NOT_LOADED'} CngErrorCode
@@ -60,6 +61,12 @@ const RETRYABLE_DEFAULTS = new Set([
   // cause is the browser killing the worker under memory pressure, which
   // fires no `error` event at all in Chromium.
   'FORMAT_WORKER_TIMEOUT',
+  // NOT here, deliberately: COPY_INVALID (`working-copy.js`). It describes
+  // the ARGUMENT -- a definition that is not one, a scope that is not a
+  // scope, a CopySource missing `describe`/`read` -- never the network, so
+  // the same call fails the same way. A copy whose underlying READ failed
+  // reports the reader's own code (ICEBERG_READ_FAILED, NETWORK), which is
+  // retryable, rather than being flattened into this one.
 ]);
 
 export class CngError extends Error {

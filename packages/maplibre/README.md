@@ -925,12 +925,12 @@ factory)` adds one for `chunk.format: name`: a `ChunkFormat` from
 `@cngeo/timeline` whose mounts also return `layers(state, beforeId)` (deck.gl
 layers). `pmtilesChunkFormat()` is exported as the example.
 
-### An Iceberg layer, and `new IcebergControl({ manager, url?, maxFeatures?, dropOnMap?, onError?, theme?, model? })`
+### An Iceberg layer, and `new IcebergControl({ manager, url?, maxFeatures?, maxBytes?, copy?, dropOnMap?, onError?, theme?, model? })`
 
 An Apache Iceberg table on the map, and a panel to open one and travel
 through its snapshots. Working example:
 [`examples/iceberg-viewer`](../../examples/iceberg-viewer/index.html), checked
-against the live iceberg-go fixtures by its `verify.mjs` (45 checks).
+against the live iceberg-go fixtures by its `verify.mjs` (50 checks).
 
 ```js
 import { LayerManager, LayerControl, IcebergControl, icebergAddProvider } from '@cngeo/maplibre';
@@ -987,15 +987,55 @@ layer stays in `manager.list()` with `status: 'error'` and its own
 the layer down: what was drawn stays drawn and the error is on the session,
 for the panel to show.
 
-`createIcebergModel({ manager, map?, resolveInput?, openLocal?, classifyLocal?, openTableWith?, maxFeatures? })`
+`createIcebergModel({ manager, map?, resolveInput?, openLocal?, classifyLocal?, openTableWith?, maxFeatures?, maxBytes?, copy? })`
 is the panel without the DOM: `resolve()`, `drop()`, `toggle()`,
 `selectAll()`, `add()`, `select()`, `setSnapshot()`, `setFollowView()`,
-`refresh()`, `remove()`, `destroy()`, with `state` and `on()`. Everything the
+`refresh()`, `remove()`, `destroy()`, `setConditions()`, `setSort()`,
+`updateCopy()`, with `state` and `on()`. Everything the
 panel decides is there and is tested in Node;
 `icebergStatusOf(state)` is the one line it prints.
 
-`icebergSpecFromTable(entry, { maxFeatures?, followView? })` turns a resolved
-table into a validated `iceberg` `LayerSpec`. Its `id` is the metadata URL's
+#### Checking the table out: `copy`
+
+`new IcebergControl({ manager, copy: true })` — or `copy: { budget, maxRows }`
+— reads each table **once** into a working copy
+(`@cngeo/extract-core`'s, documented
+[there](../extract-core/README.md#the-working-copy)) and holds the rows.
+Filtering, sorting and panning are then local, instant and exact; the
+re-read-per-view behaviour above is what you get without it, and remains the
+default. On a `LayerSpec` the field is `source.copy`.
+
+```js
+const session = manager.handle(layerId);
+session.state.copy;       // the provenance: { scope, complete, rows, totalRows, totalRowsExact, bytes, byteLimited, rowLimited, reason }
+session.state.view;       // { count, bounds } -- what is drawn, counted off the copy, exact
+session.state.coverage;   // 'inside' | 'partial' | 'outside' for the current view
+session.state.definition; // what the copy is OF: { area, conditions }
+session.setConditions([{ id: 1, column: 'id', kind: 'text', op: 'contains', value: '107' }]);  // local
+session.setSort({ column: 'id', direction: 'desc' });                                          // local
+await session.updateCopy({ area });   // the one network action after the first fill
+```
+
+`copyStatusOf(layer)` is the sentence, and it leads with the **scope** rather
+than the count: "1,204 features" is the whole truth about a copy of a table
+and a dangerous half of it about a sample. A subset names what narrowed it —
+an area, a filter, or both.
+
+Three things worth knowing before you turn it on:
+
+- **The first fill is sized to the table**: whole under the row rail, the
+  current view over it (a table that states no row count is assumed big). So
+  a big table still prunes files and row groups from the view's own box, in
+  the table's own CRS.
+- **A map move costs nothing** with a copy in hand — no debounce, because
+  there is nothing to debounce. A snapshot change is still a refetch: another
+  snapshot is another table.
+- The engine arrives lazily, like everything else here:
+  `setCopyEngineModules(core)` beside `setIcebergModules()`, both checked
+  when a copy layer is added rather than at load.
+
+`icebergSpecFromTable(entry, { maxFeatures?, maxBytes?, copy?, followView? })`
+turns a resolved table into a validated `iceberg` `LayerSpec`. Its `id` is the metadata URL's
 host and path, so two tables never claim one id, and the same table added
 twice is refused by the manager rather than drawn twice.
 

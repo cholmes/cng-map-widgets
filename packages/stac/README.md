@@ -892,6 +892,80 @@ and `CANCELLED` for an aborted `signal`.
 `close()` drops the cached manifests. Re-open the table to pick up a new
 commit.
 
+### `icebergCopySource(table, { snapshotId?, fields?, geometryColumn?, maxBytes? })`
+
+A `CopySource` for `@cngeo/extract-core`'s **working copy**: one read of the
+table, and then every filter, sort and extent question is local and exact.
+What a copy is and what it promises is documented
+[there](../extract-core/README.md#the-working-copy); this is the half that
+knows about Iceberg.
+
+```js
+import { openIcebergTable, icebergCopySource } from '@cngeo/stac';
+import { fillWorkingCopy, createCopyDefinition, queryCopy, coversBbox, COPY_BYTES } from '@cngeo/extract-core';
+
+const table = await openIcebergTable(METADATA_URL);
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { budget: COPY_BYTES });
+
+copy.provenance.scope;      // 'entire' -- it fit, so this IS the table
+copy.provenance.complete;   // true
+queryCopy(copy, { bbox: [-180, -90, 0, 90] }).count;   // exact, and free
+coversBbox(copy, [-10, -10, 10, 10]);                  // 'inside'
+```
+
+A copy that was cut short says so, and never claims to cover a view it merely
+contains:
+
+```js
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { maxRows: 500 });
+copy.provenance.complete;   // false
+copy.provenance.rowLimited; // true -- which rail stopped it
+copy.provenance.scope;      // 'sample': nothing bounds it, so there is nothing to promise
+coversBbox(copy, [-10, -10, 10, 10]);   // 'partial', however the geometry works out
+```
+
+Conditions are applied **as the copy fills**, so a count taken from it is the
+real count:
+
+```js
+const conditions = [{ id: 1, column: 'id', kind: 'text', op: 'contains', value: '107' }];
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({ conditions }), { budget: COPY_BYTES });
+copy.rows.length;   // 2108 of 20,000 -- the same number filtering a copy of
+                    // everything afterwards gives. Verified live, both ways.
+```
+
+What this source decides, and why:
+
+- **No attribute pushdown exists.** `features()` takes a bbox, a limit, a byte
+  budget and a projection — there is no `where`, no sort, no offset. So
+  conditions are evaluated after decode, with `evaluateWhere` (the one
+  evaluator, never a second). The bytes were paid either way; filtering here
+  makes the copy's claims true and saves memory, not requests. To pay less,
+  narrow the **area** — that is the only thing manifests and row groups prune
+  by.
+- **The snapshot is part of the copy's identity**, resolved once at
+  construction so "current" cannot drift mid-read. A cursor naming another
+  snapshot is refused (`COPY_INVALID`): another snapshot is another table.
+- **Resuming re-reads.** The cursor is `{ snapshotId, featuresRead, rows }` —
+  a count, because there is no position to name. Handing it back re-runs the
+  read with a bigger limit and discards what it already has. A snapshot is
+  immutable and scan order is deterministic, so it is correct; it is not
+  cheap, and the doc comment says so rather than implying a resume.
+- **Two currencies.** The copy's budget is *decoded* bytes; `maxBytes` is
+  *compressed bytes planned*, summed from footers before a byte moves. Neither
+  bounds the other, and `byteLimited` reports whichever actually stopped the
+  read.
+- **`complete` is earned**: nothing truncated it, neither byte rail stopped it,
+  every selected file was read, no row was dropped, no condition went
+  unapplied, and the caller never asked it to stop.
+- **`result.table`** carries the underlying read's own facts (files pruned,
+  row groups narrowed, the CRS it was reprojected from, unusable columns) —
+  a copy is still a read, and those are not re-derivable from the rows.
+
+**`features()`' `onFeatures` is awaited, and `false` stops the read.** That is
+what makes the back-pressure real: a caller charging a budget for what it has
+been handed decides before the next data file is fetched, not after.
+
 ### CRS
 
 An Iceberg `geometry`/`geography` type carries a CRS as a bare string and
