@@ -1069,7 +1069,18 @@ Hard rules:
 - **`select()` is safe to call again before the last one finishes**, and the
   superseded pick never writes to the model or touches the map. A style that
   will not fetch or parse reports `status: 'failed'` and leaves the previous
-  basemap on the map.
+  basemap on the map. A failure AFTER the swap was committed -- the
+  `style.load` backstop timing out, or the satellite's imagery failing to add
+  -- also reports `'failed'`, but with `state.current` already moved to the
+  NEW id: the old basemap is gone by then, so naming it would make the button
+  and the next pick wrong.
+- **`initial` is the style you already applied, so a descriptor with
+  `imagery` is not one.** Pass `satellite` as `initial` and the chooser
+  reports it as current over a map with no mosaic: the model records
+  `initial` and never adds a layer on construction. `model.destroy()` is the
+  other half of that bookkeeping -- it removes the imagery layer the model
+  itself added, which the panel never shows a row for and nothing else could
+  remove.
 - **A basemap switch does not make the data layers read their data again.**
   `setStyle()` drops their sources and `LayerManager` adds them back from
   what each renderer already holds. Measured on 2026-12-29 against

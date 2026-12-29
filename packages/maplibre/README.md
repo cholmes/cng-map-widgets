@@ -528,7 +528,10 @@ whenever anything changes.
 because this package does not import `@cngeo/stac`.
 
 `basemapStyleUrl` is the style whose own layers the panel collapses into its
-one **Background** row. `control.setBasemapStyleUrl(url)` changes it after the
+one **Background** row. A refetch that fails leaves the previous url and
+layer-id list in place — the panel goes on collapsing the style it last read,
+rather than listing all 71 of its layers as rows — and says so with a
+`console.warn` naming the url. `control.setBasemapStyleUrl(url)` changes it after the
 panel is built, which is how the chooser below keeps that row honest: the
 vendored panel reads the style document once in `onAdd` and has no way to
 learn of a new one by itself.
@@ -596,10 +599,34 @@ basemaps.state;      // { current, basemaps, status, note, error }
 
 `model.state.status` is `'idle'` before the first pick, then `'loading'`,
 `'ready'` or `'failed'`. `model.on(listener)` returns an unsubscribe;
-`model.destroy()` drops the listeners. `basemapStatusOf(state)` gives the one
+`model.destroy()` drops the listeners **and takes the model's own imagery
+layer (`BASEMAP_IMAGERY_ID`) off your `LayerManager`** — a basemap entry is
+kept out of the panel's rows, so one left behind by a destroyed model would be
+on the map, in no row, with nothing able to remove it, still reading tiles on
+every pan. The style itself is left where it is: your map, your business.
+`basemapStatusOf(state)` gives the one
 line a panel shows for it, the same status-line pattern as `icebergStatusOf`,
 except this one returns `{ tone: 'info' | 'error', line }` so a panel can
-style a failure differently from the rest.
+style a failure differently from the rest. It carries `state.note` for both
+`'ready'` and `'idle'`, so a note that came with `initial` is shown before the
+first pick too.
+
+**`initial` names the style you have already applied yourself**; the model
+records it and never calls `setStyle()` or adds a layer on construction. So a
+descriptor that carries `imagery` — `satellite`, of the five — is **not** a
+valid `initial` unless you added that imagery yourself, as
+`BASEMAP_IMAGERY_ID` with `{ role: 'basemap' }`: otherwise the chooser reports
+Satellite as current over a map with no mosaic on it, and the hybrid overlay
+draws over nothing. The model cannot fix that for you from the constructor —
+`createBasemapModel` is synchronous and `manager.add()` is not.
+
+**A pick that fails after the style is on the map still moves `current`.**
+Both the `style.load` backstop timing out and the satellite's imagery failing
+to add report `status: 'failed'` with `current` already pointing at the NEW
+id: by then the old basemap's imagery has been removed and `setStyle()` has
+been given the new document, so the new style is what the map shows. Naming
+the old one there would make the button, the checked row and the next pick of
+either style all wrong.
 
 `PORTOLAN_BASEMAPS` is frozen, and holds five descriptors: Positron, Paper,
 Bright, Dark and Satellite. Each is

@@ -42,11 +42,10 @@ export const STYLE_LOAD_SAFETY_MS = 60_000;
 /**
  * The id every basemap's imagery layer is added under. Fixed, not derived
  * per descriptor, because at most one basemap entry ever exists at once --
- * see the re-select guard in `select()` below. It exists BECAUSE this id
- * never changes: `LayerManager.add()`'s duplicate-id guard runs before its
- * own "a second `role: 'basemap'` add replaces the first" logic, so adding
- * this id a second time while it is already in the stack throws
- * `LAYER_INVALID` (duplicate) rather than replacing anything.
+ * see the re-select guard in `select()` below. It is also what makes the
+ * model's own imagery identifiable: `select()` and `destroy()` remove THIS
+ * id, not "whatever holds `role: 'basemap'`", so a basemap a host added
+ * itself is left alone.
  */
 export const BASEMAP_IMAGERY_ID = 'cng-basemap-imagery';
 
@@ -99,9 +98,12 @@ function imagerySpecFor(descriptor) {
 export function basemapStatusOf(state) {
   if (state.status === 'failed') return { tone: 'error', line: state.error?.message ?? 'That basemap could not be loaded.' };
   if (state.status === 'loading') return { tone: 'info', line: 'Loading the basemap…' };
-  // 'ready' carries `state.note` when the current pick is annotated (the
-  // satellite's permanent zoom-9 note); 'idle' and a bare 'ready' have none.
-  if (state.status === 'ready') return { tone: 'info', line: state.note ?? '' };
+  // 'ready' and 'idle' both carry `state.note` when the current pick is
+  // annotated (the satellite's permanent zoom-9 note). 'idle' is included
+  // because `initial` sets that note at construction: returning '' for it
+  // meant the note of the style already on the map was never shown until
+  // the first pick, which is the one moment it has nothing to say.
+  if (state.status === 'ready' || state.status === 'idle') return { tone: 'info', line: state.note ?? '' };
   return { tone: 'info', line: '' };
 }
 
@@ -117,7 +119,11 @@ export function basemapStatusOf(state) {
  *   any subset, or its own descriptors in the same shape.
  * @param {string|null} [options.initial] The style already on the map when the model is built.
  *   Recorded, never applied: the host is assumed to have set it itself, so the model never calls
- *   `setStyle()` or adds imagery on construction.
+ *   `setStyle()` or adds imagery on construction. A descriptor that carries `imagery` is therefore
+ *   NOT a valid `initial` unless the host added that imagery itself (as `BASEMAP_IMAGERY_ID`, with
+ *   `{ role: 'basemap' }`): the model would report it as current over a map with no COG on it.
+ *   Adding it here instead is not an option -- `createBasemapModel` is synchronous, and
+ *   `manager.add()` is not.
  * @param {{ setBasemapStyleUrl?: (url: string) => void }} [options.layerControl] Kept in step with
  *   the picked style, once it loads, so its vendored panel collapses the right basemap layers into
  *   one row (recipe/design doc §4).
@@ -236,10 +242,17 @@ export function createBasemapModel(options = {}) {
 
       // The outgoing imagery (if any) is removed BEFORE the style swap, not
       // after: `setStyle()` drops every source and layer the manager did not
-      // itself just re-add, and the new descriptor's imagery -- when it has
-      // any -- carries the SAME fixed id, which `add()` would otherwise
-      // refuse as a duplicate the moment this model tried to add it back.
-      const outgoing = manager.list().find((entry) => entry.role === 'basemap');
+      // itself just re-add, so an imagery layer left in the stack across the
+      // swap would be re-added by `_rebuild()` and then removed again a
+      // moment later -- a visible flash of the old quarter's mosaic under
+      // the new style, plus a wasted read of it.
+      //
+      // Only the entry whose id is `BASEMAP_IMAGERY_ID` -- the one THIS
+      // model added -- is removed, never "whatever currently holds
+      // `role: 'basemap'`". A host is invited to add a basemap of its own
+      // with that role (see `LayerManager.add`'s docs), and the broader
+      // match silently deleted it on the first pick, with nothing put back.
+      const outgoing = manager.list().find((entry) => entry.id === BASEMAP_IMAGERY_ID);
       if (outgoing) manager.remove(outgoing.id);
 
       // `setStyle()` fires `style.load` once the style is applied. It can
@@ -282,6 +295,18 @@ export function createBasemapModel(options = {}) {
       });
       if (stale()) return modelState();
       if (!loaded) {
+        // `current` moves to `id` here for the SAME reason the imagery-add
+        // `catch` below moves it (read that comment for the whole of it):
+        // by the time this branch is reached the old basemap is definitively
+        // gone -- its imagery was removed a few lines above and `setStyle()`
+        // has already been handed this descriptor's style document. Leaving
+        // `current` pointed at the old one would make the next pick of
+        // either one wrong, and would have the button and the checked row
+        // name a basemap that is no longer on the map. Only the WAIT failed;
+        // the swap itself was committed. `note` follows `current` for the
+        // same reason.
+        state.current = id;
+        state.note = descriptor.imagery?.note ?? null;
         state.status = 'failed';
         state.error = new CngError(`${descriptor.title} could not be applied.`, 'LAYER_LOAD_FAILED', { retryable: true, context: { url: descriptor.styleUrl } });
         emit();
@@ -310,7 +335,9 @@ export function createBasemapModel(options = {}) {
           // no-op (nothing to do, it says, when the map shows something
           // else entirely), and re-picking THIS one again would never get
           // past the `status === 'ready'` guard either way since the status
-          // here is `'failed'`.
+          // here is `'failed'`. The style-load timeout above advances
+          // `current` for exactly this reason too: both are "the old basemap
+          // is gone, only the thing after the swap failed".
           state.current = id;
           state.status = 'failed';
           state.error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'LAYER_LOAD_FAILED', { cause, retryable: false });
@@ -342,9 +369,28 @@ export function createBasemapModel(options = {}) {
       return modelState();
     },
 
+    /**
+     * Stop the model: drop its listeners, abandon any `style.load` wait, and
+     * take the imagery layer the model owns (`BASEMAP_IMAGERY_ID`) off the
+     * host's `LayerManager`. That last part is not housekeeping: the adapter
+     * keeps a `role: 'basemap'` entry out of the layer panel's rows, so a
+     * satellite layer left behind by a destroyed model is on the map, in no
+     * panel row, and with no model left to remove it -- in an SPA that
+     * unmounts the chooser but keeps the map, it goes on reading tiles on
+     * every pan. The style itself is left where it is: the host's map, the
+     * host's business.
+     */
     destroy() {
       destroyed = true;
       listeners.clear();
+      // The manager may already be destroyed (a host tearing the map down
+      // in either order), and `remove()` on a destroyed one is a no-op --
+      // but `list()` still has to be reachable, hence the guard.
+      try {
+        if (manager.list().some((entry) => entry.id === BASEMAP_IMAGERY_ID)) manager.remove(BASEMAP_IMAGERY_ID);
+      } catch {
+        /* a manager already gone takes its layers with it */
+      }
       // Drops the `style.load` listener and the safety timer a switch in
       // flight still holds. The wait resolves `false`, which the `stale()`
       // check right after it swallows -- nothing is written either way.

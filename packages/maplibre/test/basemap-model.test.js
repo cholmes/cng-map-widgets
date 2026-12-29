@@ -174,8 +174,49 @@ test('a style accepted by setStyle but for which style.load (and no error) ever 
     mock.timers.tick(STYLE_LOAD_SAFETY_MS);
     const state = await pending;
     assert.equal(state.status, 'failed');
-    assert.equal(state.current, 'portolan-positron');
+    // `current` is the NEW id, not the old one: `setStyle()` was already
+    // called with Dark's document, so Dark is what the map is showing. Only
+    // the WAIT failed. See the next test for what the old behaviour cost.
+    assert.equal(state.current, 'portolan-dark');
     assert.ok(state.error instanceof CngError);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a style-load timeout names the basemap now on the map, not the one it replaced", async () => {
+  // REVIEW FINDING 1. By the time the timeout fires, `select()` has removed
+  // the outgoing satellite imagery AND handed Dark's style to `setStyle()`.
+  // Reporting `current: 'satellite'` there left the button and the checked
+  // row naming a basemap with no imagery under it and no style of its own on
+  // the map -- and made the next pick of either style wrong. Before the fix
+  // this asserted `'satellite'`: the first assertion below failed, the
+  // imagery one passed (the removal was always unconditional).
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const { map, manager, model } = setup({ initial: 'portolan-positron' });
+    globalThis.fetch = async (url) => okResponse(url);
+
+    const first = model.select('satellite');
+    await flush();
+    map.simulateSetStyle();
+    await first;
+    assert.ok(manager.list().some((e) => e.id === 'cng-basemap-imagery'), 'satellite imagery is on the map');
+
+    // Now Dark, whose `style.load` never arrives.
+    const pending = model.select('portolan-dark');
+    await flush();
+    assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'), 'Dark is what setStyle was given');
+    mock.timers.tick(STYLE_LOAD_SAFETY_MS);
+    const state = await pending;
+
+    assert.equal(state.status, 'failed');
+    assert.equal(state.current, 'portolan-dark', 'the chooser names what is on the map, not what it replaced');
+    assert.equal(state.note, null, "and Dark's note, not the satellite's");
+    assert.ok(
+      !manager.list().some((e) => e.id === 'cng-basemap-imagery'),
+      'the satellite imagery really is gone -- which is why leaving `current` on it was a lie',
+    );
   } finally {
     mock.timers.reset();
   }
@@ -225,6 +266,58 @@ test('picking a style with no imagery removes the previous imagery layer', async
     !manager.list().some((e) => e.role === 'basemap'),
     'the outgoing imagery was removed',
   );
+});
+
+test("a pick leaves a basemap the HOST added alone: only the model's own imagery id is removed", async () => {
+  // REVIEW FINDING 4. `LayerManager.add`'s docs invite a host to add a
+  // basemap of its own with `{ role: 'basemap' }`. `select()` used to remove
+  // "whatever holds role: 'basemap'", so the first pick of a style with no
+  // imagery deleted it and put nothing back. Before the fix the last
+  // assertion failed.
+  const { map, manager, model } = setup({ initial: 'portolan-positron' });
+  globalThis.fetch = async (url) => okResponse(url);
+  await manager.add({ spec: 'cng-layer/1.0', id: 'house-basemap', title: "the host's own", kind: 'cog', source: { url: 'https://example.org/base.tif' }, attribution: [] }, { role: 'basemap' });
+
+  const pending = model.select('portolan-dark');
+  await flush();
+  map.simulateSetStyle();
+  await pending;
+
+  assert.ok(manager.list().some((e) => e.id === 'house-basemap'), "the host's own basemap is still on the map");
+});
+
+test("destroy() takes the model's own imagery off the map, not just its listeners", async () => {
+  // REVIEW FINDING 8. The adapter keeps a `role: 'basemap'` entry out of the
+  // panel's rows, so a satellite COG left behind by a destroyed model is on
+  // the map, in no row, with no model left to remove it -- and goes on
+  // reading tiles on every pan. Before the fix this assertion failed.
+  const { map, manager, model } = setup({ initial: 'portolan-positron' });
+  globalThis.fetch = async (url) => okResponse(url);
+  const pending = model.select('satellite');
+  await flush();
+  map.simulateSetStyle();
+  await pending;
+  assert.ok(manager.list().some((e) => e.id === 'cng-basemap-imagery'));
+
+  model.destroy();
+  assert.ok(!manager.list().some((e) => e.id === 'cng-basemap-imagery'), 'the imagery went with the model');
+});
+
+test('destroy() after the manager is already gone does not throw', () => {
+  const { manager, model } = setup({ initial: 'satellite' });
+  manager.destroy();
+  assert.doesNotThrow(() => model.destroy());
+});
+
+test('an idle model shows the note of the style it was told is already on the map', () => {
+  // REVIEW FINDING 5, the documented half: `basemapStatusOf` returned '' for
+  // 'idle', so a note set at construction was never shown until a pick.
+  // `initial: 'satellite'` is itself documented as valid only where the HOST
+  // added that imagery -- the model never adds it from the constructor.
+  const { model } = setup({ initial: 'satellite' });
+  assert.equal(model.state.status, 'idle');
+  assert.match(basemapStatusOf(model.state).line, /zoom 9/);
+  assert.equal(basemapStatusOf({ status: 'idle', note: null, error: null }).line, '');
 });
 
 test('the satellite note is on the descriptor, readable before it is picked', () => {
