@@ -65,7 +65,7 @@ const verifying = params.has('verify');
 // The registry's index, or any other `collections.parquet` (or a catalog.json
 // that links to one): `?index=<url>`.
 const INDEX_URL = params.get('index') ?? 'https://registry.portolan-sdi.org/v0.1/collections.parquet';
-const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const STYLE_URL = 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json';
 
 const map = new maplibregl.Map({
   container: 'map',

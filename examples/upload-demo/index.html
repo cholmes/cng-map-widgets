@@ -39,6 +39,21 @@
   cng one -- pulled pre-bundled (its own `quickselect` dependency
   included) via jsdelivr's `+esm` endpoint, same technique
   @cngeo/geocoder-core's cdn.js already uses for hyparquet-compressors.
+
+  Portolan's vector style is drawn through ol-mapbox-style's apply()
+  instead of a raster OSM TileLayer. Its own src/ imports `ol/...` by bare
+  specifier, so it is mapped to its RAW jsdelivr source -- not the `+esm`
+  bundle -- so those imports resolve through the SAME "ol/" entry above
+  instead of pulling a second copy of `ol` under a different URL. Its
+  util.js also imports the bare `ol` package root (for an `instanceof
+  VectorTile` check), which needs its own exact-match entry alongside the
+  "ol/" prefix one. `@maplibre/maplibre-gl-style-spec` and
+  `mapbox-to-css-font` are ol-mapbox-style's own two dependencies, with no
+  `ol` import of their own, so each is pulled pre-bundled via jsdelivr's
+  `+esm` endpoint, same as `rbush` above. `pbf` is `ol`'s OWN transitive
+  dependency, not ol-mapbox-style's -- ol/format/MVT.js (the vector tile
+  decoder apply()'s VectorTileLayer pulls in) imports it by bare
+  specifier, which the raster-only version of this page never reached.
 -->
 <script type="importmap">
 {
@@ -47,7 +62,12 @@
     "@cngeo/geocoder-core": "../../packages/geocoder-core/src/index.js",
     "@cngeo/upload-core": "../../packages/upload-core/src/index.js",
     "@cngeo/openlayers": "../../packages/openlayers/src/index.js",
+    "ol": "https://cdn.jsdelivr.net/npm/ol@10.11.0/index.js",
     "ol/": "https://cdn.jsdelivr.net/npm/ol@10.11.0/",
+    "ol-mapbox-style": "https://cdn.jsdelivr.net/npm/ol-mapbox-style@13.12.1/src/index.js",
+    "@maplibre/maplibre-gl-style-spec": "https://cdn.jsdelivr.net/npm/@maplibre/maplibre-gl-style-spec@27.7.0/+esm",
+    "mapbox-to-css-font": "https://cdn.jsdelivr.net/npm/mapbox-to-css-font@3.3.0/+esm",
+    "pbf": "https://cdn.jsdelivr.net/npm/pbf@5.1.2/+esm",
     "rbush": "https://cdn.jsdelivr.net/npm/rbush@4.0.1/+esm"
   }
 }
@@ -70,8 +90,7 @@ import { GeocoderControl, addAreaLayer } from '@cngeo/openlayers';
 
 import Map from 'ol/Map.js';
 import View from 'ol/View.js';
-import TileLayer from 'ol/layer/Tile.js';
-import OSM from 'ol/source/OSM.js';
+import { apply } from 'ol-mapbox-style';
 import { fromLonLat } from 'ol/proj.js';
 
 const statusEl = document.getElementById('status');
@@ -108,8 +127,13 @@ function renderWarnings(label, warnings) {
 
 const map = new Map({
   target: 'map',
-  layers: [new TileLayer({ source: new OSM() })],
   view: new View({ center: fromLonLat([-121.9, 37.9]), zoom: 7 }),
+});
+// apply() only takes a style's own center/zoom when the map has no View
+// yet -- ours is already set above, so this demo keeps its Bay Area
+// framing instead of whatever portolan-positron declares.
+apply(map, 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json').catch((err) => {
+  setStatus(`Basemap failed to load: ${err.message}`);
 });
 
 // -- Geocoder (search) half: proves @cngeo/openlayers' GeocoderControl +

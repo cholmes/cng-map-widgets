@@ -119,7 +119,7 @@ const status = (text) => (el('status').textContent = text);
 
 const map = new maplibregl.Map({
   container: 'map',
-  style: 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+  style: 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json',
   center: [Number(params.get('lng') ?? 8.5), Number(params.get('lat') ?? 47.4)],
   zoom: Number(params.get('zoom') ?? 4),
   attributionControl: { compact: false },
