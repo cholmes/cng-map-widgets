@@ -942,7 +942,7 @@ records the assumption), `UPLOAD_TOO_LARGE`, `UPLOAD_UNSUPPORTED_FORMAT`,
 
 ## The map widgets (recipes 6–10)
 
-Five widgets, each a headless half you can run anywhere and a MapLibre
+Six widgets, each a headless half you can run anywhere and a MapLibre
 control that drives it. The headless halves below are executed by
 `node docs/verify-snippets.mjs widgets` (and, for recipe 10,
 `… verify-snippets.mjs iceberg`); a control needs a browser, and is
@@ -950,8 +950,10 @@ driven by the `examples/*/verify.mjs` named beside it (the manager methods
 shown with it are covered by `@cngeo/maplibre`'s unit tests, on a stand-in
 map).
 
-The basemap chooser is a sixth such pair, and recipe 6 documents it beside
-the layer stack it draws under.
+The sixth is the **basemap chooser**, which recipe 6 documents beside the
+layer stack it draws under. It is the one pair with no snippet here: both its
+halves are covered by `@cngeo/maplibre`'s unit tests and by
+`examples/layers-demo/verify.mjs`.
 
 **Add every control after the map's `load` event**, and give them all the
 **same `LayerManager`**: it is the one list of what is on the map.
@@ -962,7 +964,9 @@ A `LayerSpec` is plain JSON: `{ spec: 'cng-layer/1.0', id, title, kind,
 source, style?, bbox?, attribution[], group? }` (`group` is carried on the
 spec for a host's own use; the shipped layer panel does not group by it).
 `kind` is one of
-`pmtiles-vector`, `cog`, `geojson`, `iceberg`, `timeline` (drawable), `scenes` (a
+`pmtiles-vector`, `raster-tiles` (a server-rendered XYZ tileset, which a tiles
+service's mosaic resolves to — recipe 7's `preferServerTiles`), `cog`,
+`geojson`, `iceberg`, `timeline` (drawable), `scenes` (a
 collection of imagery: not one picture, so it is *searched* — recipe 7 — and
 each scene found becomes a `cog`), `table` and `unsupported` (nothing to
 draw). `add()` rejects the last three with `LAYER_UNSUPPORTED`.
