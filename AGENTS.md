@@ -1305,7 +1305,7 @@ chunks.length;   // 27 -- one request per item
 skipped;         // [{ href, reason }] for an item that is gone or has no tiles
 ```
 
-In a browser (`examples/timeline-firms/verify.mjs`, 26 checks):
+In a browser (`examples/timeline-firms/verify.mjs`, 27 checks):
 
 ```js
 import { LayerManager, LayerControl, TimelineControl, describePmtilesChunk } from '@cngeo/maplibre';
