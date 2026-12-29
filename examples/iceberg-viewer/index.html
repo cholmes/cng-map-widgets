@@ -136,11 +136,18 @@ import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLA
 // data layer is doing, and counting those would bury the number this is
 // about. Nor is icebird, which is code, fetched once.
 const NOT_DATA = /^https:\/\/(tiles\.portolan-sdi\.org|[a-z0-9.-]*esm\.sh|unpkg\.com|fonts\.|demotiles\.maplibre\.org)/;
+// The chooser's Satellite basemap is a COG on `data.source.coop` -- the very
+// host this counter exists to measure -- so the host cannot be excluded, only
+// those exact files. They are read from `PORTOLAN_BASEMAPS` rather than spelt
+// out again, so bumping the pinned quarter cannot leave a stale copy here
+// quietly counting basemap reads as data reads. Prefix-matched: a COG is read
+// by range request, and a renderer may append to the url.
+const BASEMAP_IMAGERY = PORTOLAN_BASEMAPS.filter((b) => b.imagery).map((b) => b.imagery.url);
 let requests = 0;
 const realFetch = window.fetch.bind(window);
 window.fetch = (...args) => {
-  const url = typeof args[0] === 'string' ? args[0] : args[0]?.url ?? '';
-  if (!NOT_DATA.test(String(url))) requests += 1;
+  const url = String(typeof args[0] === 'string' ? args[0] : args[0]?.url ?? '');
+  if (!NOT_DATA.test(url) && !BASEMAP_IMAGERY.some((prefix) => url.startsWith(prefix))) requests += 1;
   return realFetch(...args);
 };
 

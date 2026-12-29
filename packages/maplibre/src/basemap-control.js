@@ -48,7 +48,13 @@ const CSS = `
 .cng-basemap-row {
   display: flex; flex-direction: column; gap: 1px; padding: 4px 6px; border-radius: 3px; cursor: pointer;
 }
-.cng-basemap-row:hover, .cng-basemap-row:focus-visible { background: var(--cng-selected-bg); outline: none; }
+/* outline:none is for HOVER only. A row is reached by arrow key as often as
+   by mouse -- this control implements that navigation by hand -- and the
+   selected-row background alone is about 1.1:1 against the panel, far under
+   the 3:1 bar for a non-text indicator. So the :focus-visible ring declared
+   above is left to stand. */
+.cng-basemap-row:hover { background: var(--cng-selected-bg); outline: none; }
+.cng-basemap-row:focus-visible { background: var(--cng-selected-bg); }
 .cng-basemap-row[aria-checked="true"] .cng-basemap-title::before { content: '✓ '; }
 .cng-basemap-note { color: var(--cng-meta); font-size: 11px; }
 .cng-basemap-status { color: var(--cng-meta); padding: 0 6px 4px; }
@@ -64,6 +70,9 @@ function injectCss(doc) {
   doc.head.appendChild(style);
 }
 
+/** The no-op `_undismiss` stands in while no menu is open, so every caller can call it unguarded. */
+const NO_DISMISS = () => {};
+
 export class BasemapControl {
   /**
    * @param {Object} options
@@ -75,6 +84,8 @@ export class BasemapControl {
     this._options = options;
     this._model = options.model;
     this._off = [];
+    /** Removes the open menu's document-level dismissal listeners. Replaced while one is open. */
+    this._undismiss = NO_DISMISS;
   }
 
   onAdd(map) {
@@ -126,6 +137,12 @@ export class BasemapControl {
   onRemove() {
     for (const off of this._off) off();
     this._off = [];
+    // Before the root goes: the dismissal listeners live on the DOCUMENT, so
+    // nothing about removing this element detaches them. A control removed
+    // with its menu open would otherwise leave two listeners on the page
+    // closing a menu that no longer exists -- the same family of defect as
+    // the `_menuKey` reset below, in a different coat.
+    this._undismiss();
     this._root?.remove();
     this._root = null;
     // Without this, a re-add's fresh <ul> never gets rebuilt: `state.basemaps`
@@ -147,11 +164,34 @@ export class BasemapControl {
   _open() {
     this._menu.hidden = false;
     this._button.setAttribute('aria-expanded', 'true');
+    // Clicking the map to pan is the ordinary way out of a menu somebody
+    // opened and changed their mind about, and the root stops `mousedown`
+    // on ITSELF (the map-gesture guard in `onAdd`), so nothing else here
+    // would hear it. `pointerdown` on the document covers mouse, touch and
+    // pen alike; `focusin` covers the keyboard reaching something outside
+    // the control by a route `keydown`'s Tab branch does not see (a click
+    // into another control's text field, a programmatic focus). Both are
+    // registered only while the menu is open, and both come off in
+    // `_close()` and in `onRemove()`.
+    this._undismiss();
+    const outside = (event) => {
+      const target = event.target;
+      if (this._root && target && this._root.contains(target)) return;
+      this._close();
+    };
+    this._doc.addEventListener('pointerdown', outside, true);
+    this._doc.addEventListener('focusin', outside, true);
+    this._undismiss = () => {
+      this._doc.removeEventListener('pointerdown', outside, true);
+      this._doc.removeEventListener('focusin', outside, true);
+      this._undismiss = NO_DISMISS;
+    };
     const checked = this._menu.querySelector('[aria-checked="true"]');
     (checked ?? this._menu.querySelector('[role="menuitemradio"]'))?.focus();
   }
 
   _close({ focusButton = false } = {}) {
+    this._undismiss();
     if (this._menu.hidden) return;
     this._menu.hidden = true;
     this._button.setAttribute('aria-expanded', 'false');

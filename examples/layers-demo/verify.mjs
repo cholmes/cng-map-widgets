@@ -421,7 +421,11 @@ const openChooser = async () => {
 const pickBasemap = async (title) => {
   await openChooser();
   const titles = (await basemapRows()).map((r) => r.title);
-  await page.locator('.cng-basemap li[role="menuitemradio"]').nth(titles.indexOf(title)).click();
+  const at = titles.indexOf(title);
+  // `.nth(-1)` is the LAST row, not an error: a renamed descriptor would
+  // otherwise make every check below silently assert about Satellite.
+  if (at < 0) throw new Error(`no basemap row titled "${title}" — the chooser lists ${JSON.stringify(titles)}`);
+  await page.locator('.cng-basemap li[role="menuitemradio"]').nth(at).click();
   await page.waitForFunction(() => ['ready', 'failed'].includes(window.DEMO.basemapState().status), undefined, { timeout: 120_000 });
   await page.evaluate(() => window.DEMO.manager.settled?.());
   await settle();
@@ -510,6 +514,40 @@ const mapErrors = () => page.evaluate(() => window.__mapErrors.slice());
     controls === 1 && same(rows.map((r) => r.title), BASEMAP_TITLES) && rows.filter((r) => r.note !== null).length === 1,
     `${controls} chooser(s), rows ${JSON.stringify(rows.map((r) => r.title))}`);
   await page.keyboard.press('Escape');
+}
+
+// --- A keyboard-focused row keeps its ring, and a click outside closes the menu ---------
+// Both are things only a real browser can answer. The ring matters more than
+// it looks: the control implements arrow-key navigation by hand, and the
+// selected-row background alone is about 1.1:1 against the panel -- under the
+// 3:1 bar for a non-text indicator -- so a row whose outline is cancelled is
+// a keyboard user with nothing to follow.
+{
+  await openChooser();
+  await page.keyboard.press('ArrowDown');
+  const focused = await page.evaluate(() => {
+    const row = document.activeElement;
+    const style = getComputedStyle(row);
+    return {
+      isRow: row?.getAttribute('role') === 'menuitemradio',
+      outlineStyle: style.outlineStyle,
+      outlineWidth: style.outlineWidth,
+      outlineColor: style.outlineColor,
+    };
+  });
+  // Clicking the map to pan: the ordinary way out of a menu opened by
+  // mistake, and the one route neither Escape, Tab nor the button covers.
+  await page.mouse.click(400, 300);
+  await settle();
+  const dismissed = await page.evaluate(() => ({
+    hidden: document.querySelector('.cng-basemap-menu')?.hidden,
+    expanded: document.querySelector('.cng-basemap-btn')?.getAttribute('aria-expanded'),
+  }));
+  check('an arrow-key focused row shows a focus ring, and a click on the map closes the menu',
+    focused.isRow && focused.outlineStyle !== 'none' && parseFloat(focused.outlineWidth) > 0
+      && dismissed.hidden === true && dismissed.expanded === 'false',
+    `focused ${focused.isRow ? 'a row' : 'something that is NOT a row'}: outline ${focused.outlineStyle} ${focused.outlineWidth} ${focused.outlineColor}; ` +
+      `after a click on the map: hidden=${dismissed.hidden}, aria-expanded=${dismissed.expanded}`);
 }
 
 // --- Picking satellite draws its imagery beneath every layer of the hybrid style --------
