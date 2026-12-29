@@ -762,6 +762,35 @@ test('adding a second basemap replaces the first', async () => {
   assert.equal(manager.list()[0].role, 'basemap');
 });
 
+test('re-adding a basemap under the id it already has replaces it, rather than being refused as a duplicate', async () => {
+  // REVIEW FINDING 3. `add()`'s own docs say a `role: 'basemap'` add
+  // "replaces whatever basemap entry was already there" -- but the
+  // duplicate-id guard ran first, so the SAME id (what a chooser's fixed
+  // imagery id always is) threw `LAYER_INVALID` instead. Before the fix this
+  // rejected.
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat']);
+  assert.equal(manager.list()[0].role, 'basemap');
+  // And an ordinary add of an id in the stack is still a duplicate.
+  await assert.rejects(manager.add(raster('sat')), (e) => e.code === 'LAYER_INVALID' && e.context.reason === 'duplicate');
+});
+
+test('a basemap of a kind nothing can draw is refused without taking the working basemap down with it', async () => {
+  // The flip side of the reorder above: the replace must not happen before
+  // the kind/renderer check, or a refused add would leave the map bare.
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await assert.rejects(
+    manager.add({ spec: 'cng-layer/1.0', id: 'nope', title: 'A table', kind: 'table', source: { url: 'https://example.org/t.parquet' }, attribution: [] }, { role: 'basemap' }),
+    (e) => e.code === 'LAYER_UNSUPPORTED',
+  );
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat']);
+});
+
 test('a cog or timeline layer is refused where the browser has no WebGL2', async () => {
   clearDeckModules();
   const had = Object.prototype.hasOwnProperty.call(globalThis, 'document');

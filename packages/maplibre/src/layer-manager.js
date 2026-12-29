@@ -295,24 +295,6 @@ export class LayerManager {
       throw new CngError('This LayerManager has been destroyed', 'LAYER_INVALID', { retryable: false, context: { reason: 'destroyed' } });
     }
     const spec = validateLayerSpec(input);
-    if (this._find(spec.id)) {
-      throw new CngError(`A layer with id "${spec.id}" is already in the stack`, 'LAYER_INVALID', {
-        retryable: false,
-        context: { reason: 'duplicate', id: spec.id },
-      });
-    }
-    // MapLibre ids are built from the SLUG, and different ids can share one
-    // ("a b" and "a/b"). Two such layers would be one set of map layers that
-    // both entries believed they owned.
-    const slug = layerSlug(spec.id);
-    const clash = this._entries.find((e) => e.slug === slug);
-    if (clash) {
-      throw new CngError(
-        `The layer id "${spec.id}" is too close to "${clash.id}", which is already in the stack: both become "${slug}" on the map`,
-        'LAYER_INVALID',
-        { retryable: false, context: { reason: 'duplicate', id: spec.id, clashesWith: clash.id } },
-      );
-    }
     const factory = this._renderers[spec.kind] ?? REGISTRY.get(spec.kind);
     if (!RENDERABLE_KINDS.includes(spec.kind) || !factory) {
       const why =
@@ -330,9 +312,36 @@ export class LayerManager {
     const role = options.role === 'basemap' ? 'basemap' : undefined;
     // Only one basemap at a time: a second `role: 'basemap'` add replaces the
     // first rather than stacking under it.
+    //
+    // This runs BEFORE the duplicate-id and slug guards, which is what makes
+    // "replaces whatever basemap entry was there before" true of the SAME id
+    // too -- re-adding a basemap under the id it already has (a chooser
+    // re-picking the style it is on, whose imagery carries one fixed id) met
+    // the duplicate guard and threw instead of replacing, contradicting this
+    // method's own documented contract. It still runs AFTER the
+    // kind/renderer check above, so a basemap that was never addable at all
+    // cannot take the working one down with it.
     if (role === 'basemap') {
       const existing = this._basemapEntry();
       if (existing) this.remove(existing.id);
+    }
+    if (this._find(spec.id)) {
+      throw new CngError(`A layer with id "${spec.id}" is already in the stack`, 'LAYER_INVALID', {
+        retryable: false,
+        context: { reason: 'duplicate', id: spec.id },
+      });
+    }
+    // MapLibre ids are built from the SLUG, and different ids can share one
+    // ("a b" and "a/b"). Two such layers would be one set of map layers that
+    // both entries believed they owned.
+    const slug = layerSlug(spec.id);
+    const clash = this._entries.find((e) => e.slug === slug);
+    if (clash) {
+      throw new CngError(
+        `The layer id "${spec.id}" is too close to "${clash.id}", which is already in the stack: both become "${slug}" on the map`,
+        'LAYER_INVALID',
+        { retryable: false, context: { reason: 'duplicate', id: spec.id, clashesWith: clash.id } },
+      );
     }
     const entry = {
       id: spec.id,
