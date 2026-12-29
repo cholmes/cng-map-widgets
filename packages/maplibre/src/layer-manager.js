@@ -617,8 +617,19 @@ export class LayerManager {
       // The basemap sits under the whole style, not under the running slot,
       // and -- unlike everything else here -- never moves the slot: it is
       // always the bottommost thing, so it has nothing left to hand down.
+      // Both branches below exist for the same reason the main walk has
+      // both: a style-layer basemap (pmtiles-vector, raster-tiles) has no
+      // `beforeId` prop to set at all -- `moveLayer` is the ONLY thing that
+      // ever orders it, same as any other style entry, just anchored at the
+      // floor instead of the slot. Skipping that branch left such a basemap
+      // exactly where its renderer's own `addLayer` put it: on top of
+      // everything, the inversion this slot exists to prevent.
       if (entry.role === 'basemap') {
-        if (entry.status === 'ready' && entry.renderer.deckLayers) entry.beforeId = this._basemapFloor();
+        if (entry.status === 'ready') {
+          const floor = this._basemapFloor();
+          if (entry.renderer.deckLayers) entry.beforeId = floor;
+          else for (const id of (entry.renderer.styleLayerIds?.() ?? []).filter((i) => this._map.getLayer(i))) this._map.moveLayer(id, floor);
+        }
         continue;
       }
       if (entry.status !== 'ready') continue;

@@ -741,6 +741,18 @@ test("a basemap entry's deck layer is anchored beneath the whole style", async (
   assert.equal(scene.beforeId, 'labels');     // the usual anchor, under the labels
 });
 
+// A style-layer-backed basemap (pmtiles-vector, raster-tiles) has no
+// `beforeId` prop to set -- `_applyOrder()`'s `moveLayer` loop is the only
+// thing that ever orders it, same as any other style entry, just anchored
+// at the floor instead of the running slot.
+test('a style-backed basemap is ordered under the whole style too, not just the deck case', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('base'), { role: 'basemap' });
+  await manager.add(vector('data'));
+  assert.equal(map.order()[0], 'cng-layer-base');
+});
+
 test('adding a second basemap replaces the first', async () => {
   const map = createFakeMap();
   const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
