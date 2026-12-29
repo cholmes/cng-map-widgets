@@ -13,10 +13,29 @@
 // OWN `LayerManager`, as an ordinary `cog` LayerSpec added with
 // `{ role: 'basemap' }`, so it is removed and re-added around the style
 // swap exactly like any other layer would be.
+//
+// `select()` fetches and parses the style document itself, rather than
+// handing `setStyle()` a bare URL: that is what turns a 200-status HTML
+// error page (a proxy or a misconfigured host in front of
+// `tiles.portolan-sdi.org`) into an ordinary failure instead of a
+// `style.load` that would never fire -- and it saves MapLibre a second
+// download of the same document. The wait for `style.load` afterwards is
+// raced against `error` and a backstop timeout, so a style that is accepted
+// here but still fails to apply can never leave `select()` unsettled.
 
 import { CngError, LAYER_SPEC } from '@cngeo/spec';
 
 const STYLE_BASE = 'https://tiles.portolan-sdi.org/basemaps/styles';
+
+/**
+ * How long `select()` waits for `style.load` (or `error`) after calling
+ * `map.setStyle()` before giving up on its own. MapLibre fires one of the
+ * two in every version this has been checked against, so this is a
+ * backstop for the unobserved case, not the primary signal -- which is why
+ * it is minutes, not seconds: a slow tile host should not turn into a
+ * reported failure while the real load is still in flight.
+ */
+const STYLE_LOAD_SAFETY_MS = 60_000;
 
 /**
  * The id every basemap's imagery layer is added under. Fixed, not derived
@@ -151,14 +170,21 @@ export function createBasemapModel(options = {}) {
     /**
      * Switch basemaps. Safe to call again before the last one finishes --
      * the superseded one never writes to `state` or touches the map or the
-     * manager. Re-selecting the id already current is a no-op (see
-     * `BASEMAP_IMAGERY_ID`'s comment for why that collision would otherwise
-     * be real, not hypothetical).
+     * manager.
+     *
+     * Re-selecting the id already current, and already `'ready'`, is a
+     * no-op (see `BASEMAP_IMAGERY_ID`'s comment for why that collision
+     * would otherwise be real, not hypothetical). The `status === 'ready'`
+     * half of that check matters: if the current pick's imagery failed to
+     * add, `current` has already moved to `id` (below) even though the pick
+     * as a whole is `'failed'` -- and picking it again must retry, not
+     * silently no-op forever.
      * @param {string} id
      * @returns {Promise<any>} the model's state once settled
      */
     async select(id) {
-      if (destroyed || id === state.current) return modelState();
+      if (destroyed) return modelState();
+      if (id === state.current && state.status === 'ready') return modelState();
       const descriptor = byId(id);
       if (!descriptor) return modelState();
 
@@ -170,28 +196,31 @@ export function createBasemapModel(options = {}) {
       state.error = null;
       emit();
 
-      let response;
+      let style;
       try {
-        response = await fetch(descriptor.styleUrl, { method: 'GET' });
+        const response = await fetch(descriptor.styleUrl, { method: 'GET' });
+        if (!response.ok) {
+          // A 404 (or any non-OK response) RESOLVES rather than throws, so
+          // it is turned into a throw here to join the same `catch` below --
+          // which is what leaves the previous basemap in place: nothing
+          // past this point runs, in particular `setStyle()` never does.
+          throw new CngError(`${descriptor.title} could not be loaded (HTTP ${response.status})`, 'LAYER_LOAD_FAILED', {
+            retryable: true,
+            context: { status: response.status, url: descriptor.styleUrl },
+          });
+        }
+        // `response.ok` says nothing about the BODY: a proxy or a
+        // misconfigured host in front of `tiles.portolan-sdi.org` can
+        // answer 200 with an HTML error page. Parsing it here, rather than
+        // handing the URL straight to `map.setStyle()` and trusting it,
+        // turns that case into the same `LAYER_LOAD_FAILED` (a JSON parse
+        // failure) instead of a `style.load` that would never arrive.
+        style = await response.json();
       } catch (cause) {
         if (stale()) return modelState();
         state.status = 'failed';
         state.error =
           cause instanceof CngError ? cause : new CngError(`${descriptor.title} could not be loaded: ${cause?.message ?? cause}`, 'LAYER_LOAD_FAILED', { cause, retryable: true });
-        emit();
-        return modelState();
-      }
-      // A 404 (or any non-OK response) RESOLVES rather than throws -- so this
-      // is checked separately, before `setStyle()` is ever reached. That is
-      // what leaves the previous basemap on the map: nothing downstream of
-      // this check runs.
-      if (!response.ok) {
-        if (stale()) return modelState();
-        state.status = 'failed';
-        state.error = new CngError(`${descriptor.title} could not be loaded (HTTP ${response.status})`, 'LAYER_LOAD_FAILED', {
-          retryable: true,
-          context: { status: response.status, url: descriptor.styleUrl },
-        });
         emit();
         return modelState();
       }
@@ -205,11 +234,38 @@ export function createBasemapModel(options = {}) {
       const outgoing = manager.list().find((entry) => entry.role === 'basemap');
       if (outgoing) manager.remove(outgoing.id);
 
-      await new Promise((resolve) => {
-        map.once('style.load', resolve);
-        map.setStyle(descriptor.styleUrl);
+      // `setStyle()` fires `style.load` on success or `error` if the parsed
+      // document still cannot be applied (a field MapLibre requires but the
+      // JSON parse above cannot catch). Either settles this wait; the
+      // timeout is a backstop for the case where MapLibre fires neither --
+      // without it, and without the `error` listener, this promise could be
+      // left unsettled for the life of the page, pinning `status` at
+      // `'loading'` forever.
+      const loaded = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          map.off('style.load', onLoad);
+          map.off('error', onError);
+          resolve(ok);
+        };
+        const onLoad = () => finish(true);
+        const onError = () => finish(false);
+        const timer = setTimeout(() => finish(false), STYLE_LOAD_SAFETY_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        map.on('style.load', onLoad);
+        map.on('error', onError);
+        map.setStyle(style);
       });
       if (stale()) return modelState();
+      if (!loaded) {
+        state.status = 'failed';
+        state.error = new CngError(`${descriptor.title} could not be applied.`, 'LAYER_LOAD_FAILED', { retryable: true, context: { url: descriptor.styleUrl } });
+        emit();
+        return modelState();
+      }
 
       // The panel's row-collapsing needs the style url the moment it is on
       // the map, independent of whether the satellite's imagery goes on to
@@ -226,7 +282,15 @@ export function createBasemapModel(options = {}) {
           // The style itself DID load -- the map is not blank -- but with no
           // imagery under it, satellite would silently become a blank hybrid
           // overlay. Reporting `failed` here, rather than `ready` with a
-          // layer missing, is what makes that visible instead.
+          // layer missing, is what makes that visible instead. `current`
+          // still moves to `id`, because the style really is what is on the
+          // map now: leaving it pointed at the OLD basemap would make the
+          // next pick of either one wrong -- re-picking the old one would
+          // no-op (nothing to do, it says, when the map shows something
+          // else entirely), and re-picking THIS one again would never get
+          // past the `status === 'ready'` guard either way since the status
+          // here is `'failed'`.
+          state.current = id;
           state.status = 'failed';
           state.error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'LAYER_LOAD_FAILED', { cause, retryable: false });
           state.note = `${descriptor.title}'s imagery could not be drawn on this browser: ${state.error.message}`;

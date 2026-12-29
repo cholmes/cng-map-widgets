@@ -44,12 +44,24 @@ function setup(options = {}) {
   return { map, manager, model };
 }
 
-/** Resolve pending microtasks -- enough hops for an `await fetch(...)` continuation to run and reach the next `await`. */
+/** Resolve pending microtasks -- enough hops for an `await fetch(...)` / `await response.json()` chain to run and reach the next `await`. */
 const flush = async () => {
   for (let i = 0; i < 10; i++) await Promise.resolve();
 };
 
 const urlFor = (id) => PORTOLAN_BASEMAPS.find((b) => b.id === id).styleUrl;
+
+/**
+ * A minimal, valid-looking style document, tagged with the url it was
+ * "fetched" from. `basemap-model.js` now reads and parses the body itself
+ * and hands the parsed OBJECT to `map.setStyle()`, not the URL -- so this
+ * tag, read back off `map.styleDoc._fetchedFrom`, is how a test still pins
+ * which style ended up applied.
+ */
+const styleDocFor = (url) => ({ version: 8, sources: {}, layers: [], _fetchedFrom: String(url) });
+
+/** `ok: true` with a JSON body, the shape `response.json()` expects. */
+const okResponse = (url = '') => ({ ok: true, status: 200, async json() { return styleDocFor(url); } });
 
 test('a model with no map or no manager is refused, not built', () => {
   const map = createFakeMap();
@@ -76,26 +88,85 @@ test('the initial pick is reported without touching the map', () => {
 test('picking a style calls setStyle and reaches ready', async () => {
   const { map, model } = setup({ initial: 'portolan-positron' });
   let resolveFetch;
-  globalThis.fetch = () =>
+  globalThis.fetch = (url) =>
     new Promise((r) => {
-      resolveFetch = r;
+      resolveFetch = () => r(okResponse(url));
     });
   const pending = model.select('portolan-dark');
   assert.equal(model.state.status, 'loading');
-  resolveFetch({ ok: true, status: 200 });
+  resolveFetch();
   await flush();
-  assert.equal(map.styleUrl, urlFor('portolan-dark'));
+  // `setStyle()` is fire-and-forget: the model has already called it, with
+  // the fetched-and-parsed style document, WITHOUT waiting for
+  // `style.load`. Asserting that here, before firing the event below, is
+  // what pins "fire-and-forget" -- asserting it only after `pending`
+  // settles would pass even if the model waited on some promise from
+  // `setStyle()` itself, which real MapLibre has none to give.
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'));
   map.simulateSetStyle();
   const state = await pending;
   assert.equal(state.status, 'ready');
   assert.equal(state.current, 'portolan-dark');
 });
 
+test('a style that answers 200 with an HTML error page is treated as a failure, not a hang', async () => {
+  // REVIEW FOCUS 1 (fix round 1): a host serving an HTML error page under a
+  // 200 status -- GitHub Pages and most proxies do this -- passes
+  // `response.ok` with no indication anything is wrong. Reading the body as
+  // JSON here is what turns it into an ordinary failure instead of a
+  // `setStyle()` whose `style.load` would never arrive.
+  const { map, model } = setup({ initial: 'portolan-positron' });
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      throw new SyntaxError('Unexpected token < in JSON at position 0');
+    },
+  });
+  const state = await model.select('portolan-dark');
+  assert.equal(state.status, 'failed');
+  assert.equal(state.current, 'portolan-positron');
+  assert.ok(state.error instanceof CngError);
+  assert.equal(
+    map.calls.some(([name]) => name === 'setStyle'),
+    false,
+    'an unparseable body never reaches setStyle, which is what leaves the previous basemap in place',
+  );
+});
+
+test('a style that is accepted but fires error instead of style.load reports failed, not a hang', async () => {
+  // REVIEW FOCUS 1 (fix round 1): a syntactically valid style document that
+  // MapLibre still cannot apply (a missing required field, for instance)
+  // fires `error`, never `style.load`. Without a listener for it, the
+  // promise `select()` awaits after `setStyle()` would never settle, and
+  // `status` would stay 'loading' for the life of the page.
+  const { map, model } = setup({ initial: 'portolan-positron' });
+  globalThis.fetch = async (url) => okResponse(url);
+  const pending = model.select('portolan-dark');
+  await flush();
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'), 'setStyle was reached -- the failure is in applying it, not fetching it');
+  map.fire('error', { error: new Error('style failed to apply') });
+  const state = await pending;
+  assert.equal(state.status, 'failed');
+  assert.equal(state.current, 'portolan-positron');
+  assert.ok(state.error instanceof CngError);
+});
+
 test('picking satellite adds its imagery with role basemap, and the credit is exact', async () => {
   const { map, manager, model } = setup({ initial: 'portolan-positron' });
-  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.fetch = async (url) => okResponse(url);
   const pending = model.select('satellite');
   await flush();
+  // Pinning the ORDER, not just the end state (fix round 1, item 3): the
+  // imagery must not appear on the manager until AFTER `style.load` fires,
+  // since `setStyle()` would otherwise drop it along with everything else
+  // the manager did not just re-add. Asserting only after `pending` settles
+  // would pass under the wrong order too, since the manager entry would be
+  // there either way by then.
+  assert.ok(
+    !manager.list().some((e) => e.role === 'basemap'),
+    'no imagery yet -- the style has not loaded',
+  );
   map.simulateSetStyle();
   const state = await pending;
   assert.equal(state.status, 'ready');
@@ -108,7 +179,7 @@ test('picking satellite adds its imagery with role basemap, and the credit is ex
 
 test('picking a style with no imagery removes the previous imagery layer', async () => {
   const { map, manager, model } = setup({ initial: 'portolan-positron' });
-  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.fetch = async (url) => okResponse(url);
 
   const first = model.select('satellite');
   await flush();
@@ -152,25 +223,25 @@ test('a superseded select never writes to the state', async () => {
   const resolvers = new Map();
   globalThis.fetch = (url) =>
     new Promise((resolve) => {
-      resolvers.set(String(url), resolve);
+      resolvers.set(String(url), () => resolve(okResponse(url)));
     });
 
   const a = model.select('portolan-dark'); // no imagery
   const b = model.select('satellite'); // has imagery -- and supersedes `a`
 
-  resolvers.get(urlFor('satellite'))({ ok: true, status: 200 });
+  resolvers.get(urlFor('satellite'))();
   await flush();
-  assert.equal(map.styleUrl, urlFor('satellite'));
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('satellite'));
   map.simulateSetStyle();
   await b;
 
   // `a`'s fetch resolves only now, long after `b` has already landed.
-  resolvers.get(urlFor('portolan-dark'))({ ok: true, status: 200 });
+  resolvers.get(urlFor('portolan-dark'))();
   await flush();
   await a;
 
   assert.equal(model.state.current, 'satellite');
-  assert.equal(map.styleUrl, urlFor('satellite'), "the late 'a' resolution never called setStyle again");
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('satellite'), "the late 'a' resolution never called setStyle again");
   assert.equal(manager.list().filter((e) => e.role === 'basemap').length, 1, "'a' added no imagery layer of its own");
 });
 
@@ -180,9 +251,9 @@ test('re-selecting the already-current basemap is a no-op', async () => {
   // runs before its own role-replace logic -- so a second `select('satellite')`
   // that actually re-ran the add would throw `LAYER_INVALID` (duplicate),
   // not replace anything. A no-op is the fix: re-picking what is already
-  // current touches neither the map nor the manager.
+  // current, and already `'ready'`, touches neither the map nor the manager.
   const { map, manager, model } = setup({ initial: 'portolan-positron' });
-  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.fetch = async (url) => okResponse(url);
   const first = model.select('satellite');
   await flush();
   map.simulateSetStyle();
@@ -196,35 +267,75 @@ test('re-selecting the already-current basemap is a no-op', async () => {
   assert.equal(manager.list().length, entriesBefore, 'no duplicate-id crash, and no duplicate entry');
 });
 
-test('satellite on a browser that cannot draw a COG reports failed, not a blank hybrid', async () => {
-  const map = createFakeMap();
-  clearDeckModules();
+function withNoWebgl2(fn) {
   const had = Object.prototype.hasOwnProperty.call(globalThis, 'document');
   const before = globalThis.document;
   // A browser with no WebGL2 at all: deck.gl would draw nothing, silently.
   globalThis.document = { createElement: () => ({ getContext: () => null }) };
-  try {
+  return (async () => {
+    try {
+      return await fn();
+    } finally {
+      if (had) globalThis.document = before;
+      else delete globalThis.document;
+      clearDeckModules();
+    }
+  })();
+}
+
+test('satellite on a browser that cannot draw a COG reports failed, not a blank hybrid', () =>
+  withNoWebgl2(async () => {
+    clearDeckModules();
+    const map = createFakeMap();
     const manager = new LayerManager(map, { renderers: { cog: deckRenderer() }, loadDeck: async () => fakeDeckModules(DECK_REQUIRED_EXPORTS) });
     const model = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron' });
-    globalThis.fetch = async () => ({ ok: true, status: 200 });
+    globalThis.fetch = async (url) => okResponse(url);
     const pending = model.select('satellite');
     await flush();
     map.simulateSetStyle();
     const state = await pending;
     assert.equal(state.status, 'failed');
+    assert.equal(state.current, 'satellite', 'the style DID load -- current must say so even though the imagery failed');
     assert.match(state.note ?? '', /imagery/i);
     assert.ok(state.error instanceof CngError);
-  } finally {
-    if (had) globalThis.document = before;
-    else delete globalThis.document;
+  }));
+
+test('after an imagery failure, picking a different basemap is not blocked', () =>
+  withNoWebgl2(async () => {
+    // REVIEW FOCUS 2 (fix round 1): `current` moving to the failed pick's id
+    // (pinned above) is only half the fix -- the other half is that
+    // recovery must still work. Before this fix, `current` stayed on the
+    // OLD basemap after an imagery failure, so re-picking that old basemap
+    // hit the `id === state.current` no-op guard and did nothing: the user
+    // was stuck looking at a blank hybrid overlay with no way back.
     clearDeckModules();
-  }
-});
+    const map = createFakeMap();
+    const manager = new LayerManager(map, { renderers: { cog: deckRenderer() }, loadDeck: async () => fakeDeckModules(DECK_REQUIRED_EXPORTS) });
+    const model = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron' });
+    globalThis.fetch = async (url) => okResponse(url);
+
+    const first = model.select('satellite');
+    await flush();
+    map.simulateSetStyle();
+    const failedState = await first;
+    assert.equal(failedState.status, 'failed');
+    assert.equal(failedState.current, 'satellite');
+
+    const callsBefore = map.calls.filter(([name]) => name === 'setStyle').length;
+    const second = model.select('portolan-positron');
+    await flush();
+    map.simulateSetStyle();
+    const state = await second;
+    const callsAfter = map.calls.filter(([name]) => name === 'setStyle').length;
+    assert.equal(state.status, 'ready');
+    assert.equal(state.current, 'portolan-positron');
+    assert.ok(callsAfter > callsBefore, 'select(previousId) must call setStyle again, not no-op');
+  }));
 
 test('a layerControl is kept in step with the picked style', async () => {
   const layerControl = { lastUrl: null, setBasemapStyleUrl(url) { this.lastUrl = url; } };
   const { map, model } = setup({ initial: 'portolan-positron', layerControl });
-  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.fetch = async (url) => okResponse(url);
   const pending = model.select('portolan-dark');
   await flush();
   map.simulateSetStyle();
