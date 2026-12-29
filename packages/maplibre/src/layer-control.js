@@ -87,6 +87,31 @@ export class LayerControl {
     this._map = null;
   }
 
+  /**
+   * Change which basemap style the panel groups into one "Background" row.
+   * Needed because a basemap switch (`BasemapControl`, the model's
+   * `select()`) happens long after the panel was built with the OLD
+   * style's url at construction (see `_init`, and line ~110 above) -- it
+   * has no way to learn of a new one by itself. `createBasemapModel` calls
+   * this when it was handed a `layerControl`.
+   *
+   * opengeos' own docs describe `basemapStyleUrl` as a constructor-only
+   * option with no setter and no reactive update path ("create a new
+   * LayerControl instance" is the documented way to change it) -- so this
+   * is a best-effort live update, not a guaranteed one: a future version's
+   * own setter is used if it has one, otherwise the same property
+   * construction would have passed is assigned directly. Neither path
+   * rebuilds the panel.
+   * @param {string} url
+   */
+  setBasemapStyleUrl(url) {
+    this._basemapStyleUrl = url;
+    const inner = this._inner;
+    if (!inner) return; // not built yet; the next `_init()` reads `this._basemapStyleUrl`
+    if (typeof inner.setBasemapStyleUrl === 'function') inner.setBasemapStyleUrl(url);
+    else inner.basemapStyleUrl = url;
+  }
+
   // --- internals -----------------------------------------------------------
 
   async _init(map, doc, generation) {
