@@ -142,11 +142,12 @@ test('setBasemapStyleUrl replaces the url the panel was built with', async () =>
 
   // Over the minimal stub layer-control-loader.test.js uses for "the panel":
   // no DOM, just an object standing in for what `_init()` would have built.
-  // 0.18.3 has no setter of its own: `basemapStyleUrl` and
-  // `basemapLayerIds` are its own public fields, read by its own
-  // `fetchBasemapStyle()` -- which only runs again because this calls it
-  // by hand, and only reads the NEW url because the ids from the OLD
-  // style (what its own `onAdd` guard checks) were cleared first.
+  // 0.18.3 has no setter of its own: `basemapStyleUrl` is its own public
+  // field, read by its own `fetchBasemapStyle()` at call time -- which only
+  // runs again because this calls it by hand. `basemapLayerIds` is left
+  // ALONE (review finding 2): the `!basemapLayerIds` guard that once made
+  // clearing look necessary is in the panel's `onAdd`, long since run, and
+  // `fetchBasemapStyle()` replaces the ids itself on success.
   const fetches = [];
   control._inner = {
     basemapStyleUrl: 'https://example.org/old.json',
@@ -158,7 +159,7 @@ test('setBasemapStyleUrl replaces the url the panel was built with', async () =>
   };
   control.setBasemapStyleUrl('https://example.org/newer.json');
   assert.equal(control._inner.basemapStyleUrl, 'https://example.org/newer.json');
-  assert.equal(control._inner.basemapLayerIds, null);
+  assert.deepEqual(control._inner.basemapLayerIds, ['layer-a', 'layer-b'], 'the working ids are not thrown away before the replacement is known good');
   assert.deepEqual(fetches, ['https://example.org/newer.json']);
 
   // A version that DOES offer its own setter is used instead -- trusted to
@@ -182,9 +183,27 @@ test('setBasemapStyleUrl does not let a rejected refetch escape as an unhandled 
     basemapLayerIds: ['layer-a'],
     fetchBasemapStyle: () => Promise.reject(new Error('404')),
   };
-  assert.doesNotThrow(() => control.setBasemapStyleUrl('https://example.org/broken.json'));
-  // Let the rejected promise actually settle before the test ends -- an
-  // uncaught one here would otherwise surface as a process-level
-  // unhandledRejection, not a thrown error this assertion could catch.
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  const warnings = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    assert.doesNotThrow(() => control.setBasemapStyleUrl('https://example.org/broken.json'));
+    // Let the rejected promise actually settle before the test ends -- an
+    // uncaught one here would otherwise surface as a process-level
+    // unhandledRejection, not a thrown error this assertion could catch.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    console.warn = realWarn;
+  }
+
+  // REVIEW FINDING 2: the failure must leave the panel WORKING and must be
+  // reported. Before the fix, `basemapLayerIds` had already been set to
+  // `null` and stayed there for the life of the page -- so the panel's
+  // "Background" row stopped collapsing and every layer of the basemap style
+  // (71 for Positron) could be listed as its own row -- and the rejection
+  // was swallowed by a bare `.catch(() => {})`, so nothing said why.
+  assert.deepEqual(control._inner.basemapLayerIds, ['layer-a'], 'the ids that still describe the style on the map are kept');
+  assert.equal(control._inner.basemapStyleUrl, 'https://example.org/old.json', 'and the url is put back beside them, so the pair stays consistent');
+  assert.equal(warnings.length, 1);
+  assert.match(String(warnings[0][0]), /broken\.json/);
 });
