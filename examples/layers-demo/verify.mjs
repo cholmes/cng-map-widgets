@@ -427,11 +427,24 @@ const pickBasemap = async (title) => {
   await settle();
   return page.evaluate(() => window.DEMO.basemapState());
 };
-// MapLibre's own `error` event, which the model races against `style.load`.
-// Collected only so a failure below can say WHAT the map complained about.
+// MapLibre's own `error` event, so a failure below can say WHAT the map
+// complained about -- and, below, so check 22 can assert on it.
+//
+// It MUST re-log. maplibre-gl only `console.error`s an error event when
+// nothing is listening for it, and nothing in @cngeo/maplibre listens
+// (`grep -rn "on('error'" packages/maplibre/src/` is empty). So merely
+// attaching this listener silences every MapLibre error from here to the end
+// of the run, and check 22 -- the one that caught them before -- goes blind
+// from this line on. That is the worst place to lose the detector: the defect
+// this file's basemap checks exist to guard was itself a MapLibre error event
+// raised during a style swap.
 await page.evaluate(() => {
   window.__mapErrors = [];
-  window.DEMO.map.on('error', (e) => window.__mapErrors.push(e.error?.message ?? String(e.error)));
+  window.DEMO.map.on('error', (e) => {
+    const message = e.error?.message ?? String(e.error);
+    window.__mapErrors.push(message);
+    console.error(`maplibre error: ${message}`);
+  });
 });
 const mapErrors = () => page.evaluate(() => window.__mapErrors.slice());
 
@@ -454,8 +467,11 @@ const mapErrors = () => page.evaluate(() => window.__mapErrors.slice());
       menuLabel: menu?.getAttribute('aria-label'),
       // The popover opens UPWARD, and the map container clips: a chooser in a
       // TOP corner would open off the top edge and never be seen. This is the
-      // check that the corner it was placed in actually works.
-      onScreen: !!box && box.top >= map.top && box.bottom <= map.bottom && box.width > 0,
+      // check that the corner it was placed in actually works. Both axes, so
+      // the claim in the detail string ("inside the map") is the claim the
+      // code makes -- `overflow: hidden` clips the PAINT and leaves the layout
+      // rect where it is, which is exactly why this is readable at all.
+      onScreen: !!box && box.top >= map.top && box.bottom <= map.bottom && box.left >= map.left && box.right <= map.right && box.width > 0,
     };
   });
   const checkedTitles = rows.filter((r) => r.checked === 'true').map((r) => r.title);
@@ -526,7 +542,11 @@ let satelliteDrew = false;
 {
   const rows = (await rowIds()).filter((r) => r !== 'Background');
   const inManager = (await state()).list.some((e) => e.role === 'basemap');
-  check('the satellite layer is not a removable row in the layer panel', inManager === satelliteDrew && !rows.includes('cng-basemap-imagery'),
+  // `satelliteDrew &&` first, not `inManager === satelliteDrew`: that earlier
+  // form was satisfied by `false === false`, so deleting the `role: 'basemap'`
+  // add outright left this green -- a check that passes because the thing it
+  // is about never happened.
+  check('the satellite layer is not a removable row in the layer panel', satelliteDrew && inManager && !rows.includes('cng-basemap-imagery'),
     `panel rows ${JSON.stringify(rows)}; the manager ${inManager ? 'does' : 'does not'} hold a role:'basemap' entry`);
 }
 
@@ -546,27 +566,33 @@ let satelliteDrew = false;
       `${data.length} data layers, ${data.filter((e) => e.status === 'ready').length} ready; real order ${s.orderMatches ? 'ok' : s.orderWhy}`);
 }
 
-// --- The panel regroups the new style's layers into its one Background row ----------------
-// Task 3 wired `setBasemapStyleUrl` and verified the four directed steps
-// against the pinned panel bundle; whether the PANEL then re-renders its rows
-// could only be answered here. What this discriminates: a propagated url whose
-// rows are never rebuilt. Positron has 16 layers hybrid does not (`background`,
-// `buildings`, `earth`, `landuse_*`, `water`), so a panel still grouping by the
-// hybrid id list would show each of them as its own row. What it canNOT
-// discriminate, and no check on this page can: `setBasemapStyleUrl` never
-// propagating at all -- hybrid's ids are a strict SUBSET of positron's, and the
-// panel was built with positron's url, so a stale list is the right answer for
-// the state this check runs in.
+// --- Two basemap switches leave the panel's rows exactly the stack, plus one --------------
+//
+// Read what this does NOT cover before trusting it. It does not cover whether
+// `LayerControl.setBasemapStyleUrl` reaches the vendored panel, and **nothing
+// on this page can**: the panel is constructed with Positron's url, and every
+// Portolan style's layer ids are either identical to Positron's (Paper, Bright,
+// Dark: all 71, same set) or a strict subset of them (hybrid: 55, with no id of
+// its own). So a panel that never updates its id list holds a list that is
+// correct for every style this page can reach, and a stale list and a fresh one
+// produce byte-identical rows in every state. Answering that question needs a
+// page whose starting style is the SUBSET one -- see the task 6 report, where
+// this is carried as open rather than covered.
+//
+// What it does cover, which checks 3/6/8 do not, is the state AFTER two style
+// swaps have torn the map's layers down and put them back: no orphan row for a
+// style layer, no duplicate, no row lost, and still exactly one Background row
+// standing in for the basemap's 77.
 {
   const rows = await rowIds();
   // Compared with `manager.list()`, not with a written-down order: check 10
   // moved a layer to the top, so the stack is no longer the one the page set up.
   const matches = await rowsMatchList();
   const styleLayers = await page.evaluate(() => window.DEMO.map.getStyle().layers.length);
-  check('after a round trip through satellite the panel still groups the basemap into one row',
+  check('after two basemap switches the panel still lists the stack and one Background row',
     satelliteDrew && matches.ok && rows.length === matches.list.length + 1 && rows.includes('Background'),
     `${styleLayers} style layers on the map, panel rows ${JSON.stringify(rows)}, layers ${JSON.stringify(matches.list)}` +
-      (satelliteDrew ? '' : ' — the satellite pick above never reached ready, so nothing put the hybrid id list in the panel to begin with'));
+      (satelliteDrew ? '' : ' — but the satellite pick above never reached ready, so only one of the two switches happened'));
 }
 
 // --- Remove and re-add the control quickly: still one panel --------------------------
@@ -608,7 +634,21 @@ let satelliteDrew = false;
     `${left.layers.length} layers (deck.gl groups included), ${left.sources.length} sources, ${left.dom} panel or credit elements left`);
 }
 
-check('no console errors', errors.length === 0, errors.length ? errors.join(' | ') : 'none');
+// One MapLibre error is known, benign and NOT this library's to fix, so it is
+// named and counted rather than failed on -- and rather than being hidden,
+// which is what simply not listening would do. While `setStyle()` tears the
+// old style down, deck.gl's overlay re-adds its custom layer group before a
+// `cng-layer-*` layer the manager has not put back yet, and MapLibre says so.
+// The rebuild recovers; measured on 2026-12-29 it fires on about five cold
+// basemap picks in six. It mattered once: `basemap-model.js` used to race
+// `style.load` against ANY map error and so reported a perfectly good
+// satellite pick as failed (fixed in 5ce59af). Every OTHER map error still
+// fails this check, which is the point of re-logging them at all.
+const DECK_SWAP_ERROR = /^maplibre error: Cannot add layer "deck-maplibre-layer-group-before:.*" before non-existing layer "cng-layer-/;
+const benign = errors.filter((e) => DECK_SWAP_ERROR.test(e));
+const real = errors.filter((e) => !DECK_SWAP_ERROR.test(e));
+check('no console errors', real.length === 0,
+  `${real.length ? real.join(' | ') : 'none'}${benign.length ? `; ${benign.length} known deck.gl style-swap warning(s): ${benign[0]}` : ''}`);
 
 await page.close();
 await browser.close();
