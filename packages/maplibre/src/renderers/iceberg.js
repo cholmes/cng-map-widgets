@@ -21,19 +21,38 @@
 //      which the layer panel and the Iceberg control both show. A feature
 //      count that is really a limit is the one bug this widget could ship
 //      that nobody would notice.
+//   4. A WORKING COPY, when `source.copy` asks for one. Then (1)-(3) still
+//      hold, but the reading happens ONCE: `fillWorkingCopy` holds the rows
+//      in memory, and every later move, filter, sort and extent change is
+//      answered from them -- synchronously, with no network, and with exact
+//      counts, because the copy is the denominator. The cost is paid up
+//      front, which is why it is opt-in: `copy` absent or false leaves the
+//      layer on the read-per-view path above, unchanged.
 
 import { CngError } from '@cngeo/spec';
 import { defaultGeojsonLayers } from './style-plan.js';
 import { addPlan, removePlan, setPlanOpacity, setPlanVisible } from './style-layers.js';
 import { creditSources } from '../layer-attribution.js';
-import { loadIcebergReader } from '../iceberg-loader.js';
+import { loadIcebergReader, loadIcebergCopy } from '../iceberg-loader.js';
 import { utmDefinition, KNOWN_UTM_CODES } from '../projections.js';
+import { areaFromBounds } from '../imagery-search-model.js';
 
 /** Features one read draws when the spec names no `maxFeatures`. */
 export const DEFAULT_MAX_FEATURES = 5000;
 
 /** How long panning must stop before the view is re-read. */
 export const VIEW_DEBOUNCE_MS = 400;
+
+/**
+ * `working-copy.js`'s scope words. Repeated here rather than imported,
+ * because the copy engine arrives lazily (see `iceberg-loader.js`) and these
+ * are the values that come back ON the provenance object -- so a note can be
+ * written, and tested, with no engine loaded at all.
+ */
+export const COPY_SCOPES = Object.freeze({ ENTIRE: 'entire', SUBSET: 'subset', SAMPLE: 'sample' });
+
+/** Likewise `coversBbox`'s three answers. */
+export const COPY_COVERAGE = Object.freeze({ INSIDE: 'inside', PARTIAL: 'partial', OUTSIDE: 'outside' });
 
 const EMPTY = { type: 'FeatureCollection', features: [] };
 
@@ -144,11 +163,87 @@ export function sampleNote(result) {
   return `Showing the first ${counts.features.toLocaleString()} features${of} — a sample, not the whole table`;
 }
 
+/**
+ * What `source.copy` asks for, or null when the layer takes the ordinary
+ * read-per-view path. `true` means "a copy, with the engine's own rails";
+ * an object may narrow either rail.
+ *
+ * Opt-in on purpose. A copy pays for every row it holds up front, which is
+ * the right trade for a table a reader is going to interrogate and the wrong
+ * one for a glance at a 58-million-row table, so the spec has to say.
+ * @param {Record<string, any>} source
+ * @returns {{ budget?: number, maxRows?: number }|null}
+ */
+export function copyOptionsFrom(source) {
+  const asked = source?.copy;
+  if (asked !== true && (!asked || typeof asked !== 'object')) return null;
+  const given = asked === true ? {} : asked;
+  const positive = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
+  const budget = positive(given.budget);
+  const maxRows = positive(given.maxRows);
+  return {
+    ...(budget === undefined ? {} : { budget }),
+    ...(maxRows === undefined ? {} : { maxRows: Math.trunc(maxRows) }),
+  };
+}
+
+/**
+ * One GeoJSON feature from a copy's row and geometry. The row a `CopySource`
+ * hands over already has the geometry taken out of it, so it IS the
+ * properties object.
+ */
+export function featureFromCopyRow(row, geometry) {
+  return { type: 'Feature', geometry: geometry ?? null, properties: row ?? {} };
+}
+
+/**
+ * The sentence a copy-backed layer carries. It states the SCOPE of what is
+ * held -- the whole table, the rows a filter selects, or a sample -- and then
+ * what of that is in view.
+ *
+ * Scope first, counts second, because the counts alone cannot be read: "1,204
+ * features" is the whole truth about a complete copy and a dangerous half of
+ * it about a sample. And the two numbers are different KINDS of number: the
+ * one from the copy is exact (the copy is the denominator), the table's own
+ * total is whatever the snapshot summary reported, so it is never spelt as
+ * though the copy had counted it.
+ *
+ * @param {{ complete: boolean, scope: string, rows: number, totalRows: number|null,
+ *   totalRowsExact: boolean, reason: string|null }|null} provenance
+ * @param {{ count: number, bounds: unknown }|null} [view]
+ * @param {string|null} [coverage]
+ */
+export function copyNote(provenance, view, coverage) {
+  if (!provenance) return null;
+  const held = provenance.rows.toLocaleString();
+  const shown = view ? `${view.count.toLocaleString()} of them in this view` : null;
+  const tail = shown ? `. ${shown}` : '';
+
+  if (coverage === COPY_COVERAGE.OUTSIDE) {
+    return `This view is outside the ${held} rows that were read — move back, or refresh to read here.`;
+  }
+  if (provenance.scope === COPY_SCOPES.SAMPLE) {
+    const reason = provenance.reason ?? `the first ${held} rows`;
+    return `${reason} — a sample, not the whole table${tail}.`;
+  }
+  if (!provenance.complete) {
+    // Bounded by an area AND cut short: the boundary is on the map, but what
+    // is inside it is still not all of it.
+    const reason = provenance.reason ?? `${held} rows`;
+    return `${reason} — not everything in this area was read${tail}.`;
+  }
+  if (provenance.scope === COPY_SCOPES.ENTIRE) {
+    return `The whole table: ${held} rows, held locally${tail}.`;
+  }
+  return `Every row the filter selects: ${held}, held locally${tail}.`;
+}
+
 /** @param {import('../layer-manager.js').RendererContext} ctx */
 export function icebergRenderer(ctx) {
   const sourceId = `cng-layer-${ctx.slug}--data`;
   const spec = ctx.spec;
   const read = readOptionsFrom(spec.source);
+  const copyOptions = copyOptionsFrom(spec.source);
   const followView = spec.source.followView !== false;
   /** Set for a dropped table: the page owns it, so this renderer must not close it. */
   const localRef = spec.source.local === true ? spec.source.ref : null;
@@ -167,6 +262,10 @@ export function icebergRenderer(ctx) {
   let onMoveEnd = null;
   /** Has a read ever landed? What makes a basemap change free. */
   let loaded = false;
+  /** The copy engine + `icebergCopySource`, once loaded. Only on the copy path. */
+  let copyMod = null;
+  /** The copy itself, once a fill has landed. Null while one is running: the rows of a definition that is no longer current are not an answer to anything. */
+  let held = null;
   const listeners = new Set();
 
   const state = {
@@ -191,6 +290,27 @@ export function icebergRenderer(ctx) {
     extent: Array.isArray(spec.bbox) ? [...spec.bbox] : null,
     tableId: typeof spec.source.tableId === 'string' ? spec.source.tableId : null,
     limit: read.limit,
+
+    // --- the working copy. All null on the read-per-view path, so a panel
+    // can read `state.copy` without knowing which path a layer took.
+    /** True when `source.copy` asked for one. */
+    copying: Boolean(copyOptions),
+    /** The copy's provenance: what is held, and what it does and does not claim. */
+    copy: null,
+    /** What the copy is a copy OF: `{ area, conditions }`, frozen. */
+    definition: null,
+    /** What is DRAWN, counted off the copy itself: `{ count, bounds }`. Exact. */
+    view: null,
+    /** 'inside' | 'partial' | 'outside': the map's view against the copy. */
+    coverage: null,
+    /** The LOCAL filter, applied at query time over the copy. Not the definition. */
+    conditions: [],
+    /** @type {{ column: string, direction?: 'asc'|'desc' }|null} */
+    sort: null,
+    /** Columns a local condition names that the copy does not hold: those rows match NOTHING. */
+    missingColumns: [],
+    /** Local conditions the predicate model cannot express; they match nothing too. */
+    unsupportedConditions: [],
   };
 
   const emit = () => {
@@ -217,11 +337,25 @@ export function icebergRenderer(ctx) {
     if (source?.setData) source.setData(data);
   };
 
-  /** Re-read when panning stops. Shared by `add()` and `setFollowView(true)`. */
+  /**
+   * Re-read when panning stops. Shared by `add()` and `setFollowView(true)`.
+   *
+   * With a copy in hand this is where the whole thing pays off: the move is
+   * answered from memory, synchronously, with NO network at all -- no
+   * debounce either, because there is nothing to debounce. Only a layer with
+   * no copy (or one whose first fill has not landed yet) falls through to the
+   * debounced re-read.
+   */
   const wireMoveEnd = () => {
     if (onMoveEnd || destroyed) return;
     onMoveEnd = () => {
       if (destroyed) return;
+      if (held) {
+        redraw();
+        emit();
+        return;
+      }
+      if (copyOptions) return; // a fill is running; it will draw
       clearTimeout(timer);
       timer = setTimeout(() => load(), VIEW_DEBOUNCE_MS);
     };
@@ -330,6 +464,207 @@ export function icebergRenderer(ctx) {
     }
   }
 
+  /* ---------------------------------------------------------------- *
+   * The working copy: one read, then everything is local.
+   * ---------------------------------------------------------------- */
+
+  /**
+   * Draw the copy, as the local filter and the view select it, and say
+   * exactly what that is.
+   *
+   * Everything here is synchronous and exact. `queryCopy` is the one
+   * evaluator -- the null rules a reader sees in this filter are the ones a
+   * download would apply -- and `count` is a real count, because the copy is
+   * the denominator. `coverage` is the honesty rail beside it: a copy that
+   * was cut short answers PARTIAL for a view its boundary geometrically
+   * contains, so a reader is never told "this is everything" when it is not.
+   */
+  function redraw() {
+    if (!held || !copyMod) return;
+    const viewed = viewBbox(ctx.map);
+    const query = copyMod.queryCopy(held, {
+      // The view narrows what is DRAWN only when the layer follows it; the
+      // coverage question below is asked either way, because "has the view
+      // left what I hold" is worth answering whether or not it is filtering.
+      ...(state.followView && viewed ? { bbox: viewed } : {}),
+      conditions: state.conditions,
+      ...(state.sort ? { sort: state.sort } : {}),
+    });
+    setData(query.indexes.map((i) => featureFromCopyRow(copyMod.copyRowAt(held, i), copyMod.copyGeometryAt(held, i))));
+    state.view = { count: query.count, bounds: query.bounds };
+    state.missingColumns = query.missingColumns ?? [];
+    state.unsupportedConditions = query.unsupported ?? [];
+    state.copy = held.provenance;
+    state.coverage = copyMod.coversBbox(held, viewed ?? [-180, -90, 180, 90]);
+    ctx.note(copyNote(held.provenance, state.view, state.coverage) ?? '');
+  }
+
+  /**
+   * Fill the copy: the one network action on this path, and after `add()`
+   * only a new definition or a new snapshot asks for another.
+   *
+   * Batches are drawn as they arrive, through a wrapper around the source's
+   * `read` rather than a second reader: the engine's own `onBatch` is called
+   * with every batch exactly as it would have been, and the wrapper draws the
+   * same rows beside it under the same row rail the engine clamps to.
+   */
+  async function fillCopy({ first = false, definition: asked = null } = {}) {
+    reading?.abort();
+    const controller = new AbortController();
+    reading = controller;
+    const stale = () => controller.signal.aborted || destroyed;
+    state.status = 'loading';
+    state.error = null;
+    emit();
+    try {
+      if (!copyMod) copyMod = await loadIcebergCopy();
+      await open();
+      if (stale()) return;
+      state.schema = table.schema({ snapshotId: state.snapshotId, geometryColumn: read.geometryColumn });
+      if (!state.extent) {
+        try {
+          state.extent = await table.extent({ snapshotId: state.snapshotId, geometryColumn: read.geometryColumn });
+        } catch {
+          /* bounds are a convenience; a failure here must not fail the layer */
+        }
+      }
+      if (stale()) return;
+
+      // `createCopyDefinition` is the only thing that may call a definition
+      // valid, so every path -- the first fill, a refill under a new
+      // definition, a snapshot change that re-takes the current one -- goes
+      // through it here, once the engine is in hand.
+      //
+      // The FIRST fill of a table nobody has narrowed is sized to the table.
+      // A table that fits under the row rail is taken whole, and then every
+      // view is free and every count is the table's own. A table that does
+      // not fit is taken for the VIEW instead: copying the whole of a
+      // 58-million-row table would spend both rails on an arbitrary first
+      // slice and hand back a `sample` of unknown position, where the same
+      // read bounded by a box prunes files by their manifest bounds and row
+      // groups by their own, and comes back a `subset` the reader can see the
+      // edge of. Nothing is invented either way -- `rowCount` is the
+      // snapshot summary's own number, and when the table does not state one
+      // the view is the safer assumption.
+      const definition = copyMod.createCopyDefinition(asked ?? state.definition ?? firstDefinition());
+      // Another definition -- or another snapshot, which is another table --
+      // is not what the rows in hand are a copy of. Drop them BEFORE the read
+      // rather than mixing the two, and leave what is on the map alone until
+      // the first batch of the new fill replaces it.
+      held = null;
+      state.view = null;
+      state.coverage = null;
+      const maxRows = copyOptions.maxRows ?? Infinity;
+      /** @type {object[]} */
+      const drawn = [];
+      state.progress = { features: 0, rows: 0, bytes: 0 };
+
+      const base = copyMod.icebergCopySource(table, {
+        snapshotId: state.snapshotId,
+        // OMITTED when the spec names none, never passed as `[]`: the source
+        // reads a given `fields` as the projection, and an empty array is a
+        // projection of nothing -- a copy with no attribute columns, which
+        // every local filter and sort would then find missing. Absent means
+        // "every scalar column", which is what a copy is for.
+        ...(read.fields.length ? { fields: read.fields } : {}),
+        ...(read.geometryColumn ? { geometryColumn: read.geometryColumn } : {}),
+        ...(read.maxBytes ? { maxBytes: read.maxBytes } : {}),
+      });
+      /** The underlying read's own facts, captured on the way back. */
+      let tableFacts = null;
+      const streaming = {
+        id: base.id,
+        describe: () => base.describe(),
+        read: async (request) => {
+          const outcome = await base.read({
+            ...request,
+            onBatch: async (batch) => {
+              if (!stale()) {
+                const rows = batch?.rows ?? [];
+                const geometries = batch?.geometries ?? [];
+                // The same clamp `fillWorkingCopy` applies, so what is drawn
+                // mid-read is never more than the copy will hold.
+                const allowance = Math.max(0, maxRows - drawn.length);
+                for (let i = 0; i < Math.min(rows.length, allowance); i++) {
+                  drawn.push(featureFromCopyRow(rows[i], geometries[i] ?? null));
+                }
+                setData(drawn);
+              }
+              return request.onBatch(batch);
+            },
+          });
+          tableFacts = outcome?.table ?? null;
+          return outcome;
+        },
+      };
+
+      const filled = await copyMod.fillWorkingCopy(streaming, definition, {
+        ...(copyOptions.budget === undefined ? {} : { budget: copyOptions.budget }),
+        ...(copyOptions.maxRows === undefined ? {} : { maxRows: copyOptions.maxRows }),
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (stale()) return;
+          state.progress = { features: drawn.length, rows: progress.rows, bytes: progress.bytes };
+          emit();
+        },
+      });
+      if (stale()) return;
+
+      held = filled.copy;
+      // A copy is still a read of a table, and what that read cost and
+      // pruned belongs on the same field a read-per-view layer reports it on:
+      // a panel should not have to ask which path a layer took to find out
+      // how many files were skipped.
+      state.result = tableFacts;
+      state.definition = definition;
+      state.progress = null;
+      state.rowCount = held.provenance.totalRows ?? state.rowCount;
+      loaded = true;
+      state.status = 'ready';
+      // The authority on what is drawn is the copy, not the batches: the
+      // query applies the local filter and the sort the batches know nothing
+      // about, and it is where the exact counts come from.
+      redraw();
+      emit();
+    } catch (cause) {
+      if (stale()) return;
+      const error =
+        cause instanceof CngError
+          ? cause
+          : new CngError(`The Iceberg table "${spec.title}" could not be copied: ${cause?.message ?? cause}`, 'ICEBERG_READ_FAILED', { cause, context: { id: spec.id, url: spec.source.url } });
+      state.status = 'error';
+      state.error = error;
+      state.progress = null;
+      emit();
+      if (first) throw error;
+    } finally {
+      if (reading === controller) reading = null;
+    }
+  }
+
+  /**
+   * What the first fill of this layer is a copy OF: the whole table when it
+   * fits under the row rail, otherwise the view the map is looking at.
+   *
+   * `source.rowCount` (or the snapshot summary, once the table is open) is
+   * the only input, and an absent one means "assume it is big". The byte rail
+   * still bounds whichever is chosen -- a table of 45 rows in 554 MB fits the
+   * row rail and will still stop on bytes, and say so.
+   */
+  function firstDefinition() {
+    const maxRows = copyOptions.maxRows ?? Infinity;
+    const rows = Number.isFinite(read.rowCount) ? read.rowCount : table?.rowCount?.(state.snapshotId) ?? null;
+    if (rows !== null && rows <= maxRows) return {};
+    // `viewBbox` and not the raw bounds: a world-wrapping or antimeridian
+    // view is no narrowing at all, and a box with w > e would prune every
+    // file in the table.
+    const box = viewBbox(ctx.map);
+    return box ? { area: areaFromBounds(box) } : {};
+  }
+
+  /** One read of whichever kind this layer is. */
+  const reload = (options = {}) => (copyOptions ? fillCopy(options) : load(options));
+
   /**
    * The session a control drives this layer with: `manager.handle(id)`.
    * Everything on it is safe to call at any time; a read in flight is
@@ -354,25 +689,96 @@ export function icebergRenderer(ctx) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    /** Time travel. An id the table does not have reads the current snapshot. */
+    /** The copy itself, for a panel that wants to read rows out of it. Null until a fill lands. */
+    get copy() {
+      return held;
+    },
+    /**
+     * Time travel. An id the table does not have reads the current snapshot.
+     * On the copy path this refills: another snapshot is another table, and
+     * its rows are not the ones in hand.
+     */
     setSnapshot(id) {
       const next = id === null || id === undefined ? null : String(id);
       if (next === state.snapshotId) return Promise.resolve();
       state.snapshotId = table ? table.resolveSnapshotId(next) : next;
-      return load().catch(() => {});
+      return reload().catch(() => {});
     },
-    /** Follow the map's view, or read from everywhere (bounded by the limit). */
+    /**
+     * Follow the map's view, or show everything held. With a copy this costs
+     * nothing: it is which rows are drawn, not which rows were read.
+     */
     setFollowView(on) {
       const next = Boolean(on);
       if (next === state.followView) return Promise.resolve();
       state.followView = next;
-      if (next) wireMoveEnd();
+      // A copy keeps listening either way: see `add()`.
+      if (next || copyOptions) wireMoveEnd();
       else unwireMoveEnd();
-      return load().catch(() => {});
+      if (held) {
+        redraw();
+        emit();
+        return Promise.resolve();
+      }
+      return reload().catch(() => {});
+    },
+    /**
+     * The local filter over the copy: a `Condition[]` from `@cngeo/spec`.
+     * Synchronous, exact, and no network -- which is the point of holding the
+     * rows at all. It is NOT the copy's definition: narrowing what was READ
+     * is `updateCopy`.
+     *
+     * Refused with no copy, rather than recorded and quietly not applied: a
+     * filter a reader set and cannot see the effect of is the failure this
+     * whole model exists to avoid.
+     * @param {readonly object[]} conditions
+     */
+    setConditions(conditions) {
+      if (!copyOptions) {
+        throw new CngError(
+          `"${spec.title}" has no working copy, so conditions cannot be filtered locally. Add \`copy: true\` to its source, or narrow the read with updateCopy().`,
+          'COPY_INVALID',
+          { retryable: false, context: { id: spec.id, field: 'source.copy' } },
+        );
+      }
+      state.conditions = [...(conditions ?? [])];
+      redraw();
+      emit();
+    },
+    /**
+     * Sort what is drawn, by a column of the copy. Local, like the filter. A
+     * sort on a column the copy does not hold is read order, unchanged --
+     * unlike a filter, an unapplied sort hides no row it should have shown.
+     * @param {{ column: string, direction?: 'asc'|'desc' }|null} sort
+     */
+    setSort(sort) {
+      state.sort = sort?.column ? { column: sort.column, direction: sort.direction === 'desc' ? 'desc' : 'asc' } : null;
+      if (held) {
+        redraw();
+        emit();
+      }
+    },
+    /**
+     * Take the copy again under a new definition: the ONE network action
+     * after the first fill. The old rows are dropped rather than mixed in --
+     * they are a copy of a different question.
+     * @param {{ area?: object|null, conditions?: readonly object[] }} [definition]
+     */
+    updateCopy(definition = {}) {
+      if (!copyOptions) {
+        throw new CngError(
+          `"${spec.title}" has no working copy to update. Add \`copy: true\` to its source.`,
+          'COPY_INVALID',
+          { retryable: false, context: { id: spec.id, field: 'source.copy' } },
+        );
+      }
+      return fillCopy({
+        definition: { area: definition.area ?? null, conditions: definition.conditions ?? [] },
+      }).catch(() => {});
     },
     /** Read again: after a failure, or to pick up a new view. */
-    refresh: () => load().catch(() => {}),
-    retry: () => load().catch(() => {}),
+    refresh: () => reload().catch(() => {}),
+    retry: () => reload().catch(() => {}),
   };
 
   return {
@@ -381,8 +787,12 @@ export function icebergRenderer(ctx) {
       // A basemap change brings us back here with the features already in
       // hand (see `setData`): re-adding the plan has redrawn them, and
       // reading the table again over the network would buy nothing.
-      if (!loaded) await load({ first: true });
-      if (state.followView) wireMoveEnd();
+      if (!loaded) await reload({ first: true });
+      // A copy-backed layer listens for movement even when it does not FOLLOW
+      // the view: coverage is a question about where the map is looking, and
+      // a reader who has panned off the copy needs to be told so whether or
+      // not the view is also filtering.
+      if (state.followView || copyOptions) wireMoveEnd();
     },
     remove() {
       destroyed = true;
@@ -391,6 +801,7 @@ export function icebergRenderer(ctx) {
       unwireMoveEnd();
       if (!localRef) table?.close?.();
       table = null;
+      held = null;
       listeners.clear();
       removePlan(ctx.map, plan);
     },
@@ -403,6 +814,7 @@ export function icebergRenderer(ctx) {
       unwireMoveEnd();
       if (!localRef) table?.close?.();
       table = null;
+      held = null;
     },
     setVisible: (visible) => setPlanVisible(ctx.map, plan, visible),
     setOpacity: (opacity) => setPlanOpacity(ctx.map, plan, opacity),

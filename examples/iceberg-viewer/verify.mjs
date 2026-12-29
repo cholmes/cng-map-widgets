@@ -124,7 +124,11 @@ try {
     // A budget, not a contract: metadata.json, the manifest list and its
     // manifests, each selected file's footer (the panel follows the view, so
     // the read is narrowed by one), and the row groups the box can touch.
-    check('the first draw costs a handful of range requests against the table itself', cost.length <= 16 && bytes < 4_000_000,
+    // Checking the table OUT costs more than reading one view of it did: every
+    // data file's footer and every row group, not the one file a box touched.
+    // Measured at 17 requests / 490 KB for this table's 20,000 points, which
+    // is the trade the model makes -- pay once, then pay nothing.
+    check('checking the table out costs a handful of range requests against the table itself', cost.length <= 24 && bytes < 4_000_000,
       `${cost.length} requests to data.source.coop, ${kb(bytes)}, ${ms(Date.now() - t1)} (metadata.json, the manifests, a file footer, then its row groups)`);
 
     // --- 2. The snapshot picker, and time travel --------------------------
@@ -142,19 +146,68 @@ try {
     check('the older snapshot holds fewer rows than the newest', after.session.snapshots.at(-1).rows < after.session.snapshots[0].rows,
       `${after.session.snapshots.at(-1).rows} then, ${after.session.snapshots[0].rows} now`);
 
-    // --- 3. Honesty about a sample ----------------------------------------
+    // --- 3. The working copy: what it holds, and what it costs to ask ------
     const back = await page.evaluate((args) => {
       window.DEMO.pickSnapshot(args.snap);
       return true;
     }, { snap: picker.value });
     await until(() => window.DEMO.session(window.DEMO.layers()[0].id)?.status === 'ready', { what: 'the current snapshot to draw again' });
-    const sampled = await page.evaluate((layerId) => ({ session: window.DEMO.session(layerId), layer: window.DEMO.layers().find((l) => l.id === layerId), status: window.DEMO.panelStatus() }), id);
-    check('a table bigger than the row limit says what it is showing',
-      back && sampled.session.complete === false && /sample/i.test(sampled.layer.note ?? '') && /sample/i.test(sampled.status),
-      `note: "${sampled.layer.note}"; panel: "${sampled.status}"`);
-    check('the counts say how much of the table was touched',
-      sampled.session.counts?.rowsAvailable === 20000 && sampled.session.counts.features === 2000 && sampled.session.counts.filesRead >= 1,
-      JSON.stringify(sampled.session.counts));
+
+    const copy = await page.evaluate((layerId) => ({ copy: window.DEMO.copy(layerId), panel: window.DEMO.copyPanel(), requests: window.DEMO.requests() }), id);
+    // 20,000 points fit under the row rail, so the table is taken WHOLE --
+    // and a count from the copy is then the table's own count, not a sample's.
+    check('a table that fits the rail is checked out whole, and says so',
+      back && copy.copy?.scope === 'entire' && copy.copy.complete === true && copy.copy.rows === 20000 && copy.copy.totalRowsExact === true,
+      `${copy.copy?.scope}: ${copy.copy?.rows} rows held of ${copy.copy?.totalRows}; "${copy.copy?.sentence}"`);
+    check('the copy answers for every view, so no re-read is offered',
+      copy.panel.open === true && copy.panel.update.disabled === true,
+      `panel: "${copy.panel.scope}"; the update button is ${copy.panel.update.disabled ? 'offered as disabled' : 'live'}`);
+
+    // THE claim. Pan the map across the world, filter, and sort -- and the
+    // request counter must not move by one.
+    const local = await page.evaluate(async (layerId) => {
+      const before = window.DEMO.requests();
+      window.DEMO.map.jumpTo({ center: [8, 47], zoom: 5 });
+      await window.DEMO.settle();
+      const panned = window.DEMO.copy(layerId).view.count;
+      window.DEMO.map.jumpTo({ center: [-98, 39.5], zoom: 3.2 });
+      await window.DEMO.settle();
+      const home = window.DEMO.copy(layerId).view.count;
+      const filter = window.DEMO.setFilter({ column: 'id', op: 'contains', value: '107' });
+      const filtered = window.DEMO.copy(layerId).view.count;
+      window.DEMO.setSort('id', 'desc');
+      const descending = window.DEMO.drawnIds(layerId).slice(0, 3);
+      window.DEMO.setSort('id', 'asc');
+      const ascending = window.DEMO.drawnIds(layerId).slice(0, 3);
+      window.DEMO.clearQuery();
+      return { before, after: window.DEMO.requests(), panned, home, filter, filtered, descending, ascending, cleared: window.DEMO.copy(layerId).view.count, note: window.DEMO.copyPanel().note };
+    }, id);
+
+    check('panning, filtering and sorting a checked-out table costs NOTHING',
+      local.after === local.before,
+      `${local.before} requests before, ${local.after} after two pans, a filter and two sorts — "${local.note}"`);
+    check('every one of those answers is exact, taken from the copy itself',
+      local.panned < local.home && local.filtered > 0 && local.filtered < local.home && local.cleared === local.home,
+      `${local.home} in view at home, ${local.panned} over Switzerland, ${local.filtered} matching id contains "107", ${local.cleared} again once cleared`);
+    // Two panels, one number. The layer panel re-renders its note on a
+    // manager `note` event, which a locally filtered copy is the only thing
+    // that emits on its own -- without that it showed the count from before
+    // the filter beside a panel showing the one after it.
+    const notes = await page.evaluate(async (layerId) => {
+      window.DEMO.setFilter({ column: 'id', op: 'contains', value: '107' });
+      await new Promise((r) => setTimeout(r, 200));
+      const view = window.DEMO.copy(layerId).view.count;
+      const panel = window.DEMO.panelNote();
+      window.DEMO.clearQuery();
+      return { view, panel };
+    }, id);
+    check('the layer panel\'s note follows a local filter, with the same number',
+      notes.panel.some((n) => n.includes(notes.view.toLocaleString())),
+      `${notes.view.toLocaleString()} in view; the panel says "${notes.panel.join(' | ')}"`);
+
+    check('a sort really reorders what is drawn, locally',
+      local.descending.length === 3 && local.ascending.length === 3 && String(local.descending[0]) > String(local.ascending[0]),
+      `descending starts ${local.descending.join(', ')}; ascending starts ${local.ascending.join(', ')}`);
 
     await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
   }
@@ -228,8 +281,11 @@ try {
     // correctly and has nothing to draw. A bare "0 features" would read as
     // an empty table, so the note has to say which it is.
     const empty = drawn.find((l) => l.features === 0);
+    // A bare "0 features" would read as an empty table. With a working copy
+    // the honest sentence is sharper than it was: the rows ARE held, and none
+    // of them is in this view -- two facts, both exact.
     check('a table with nothing in the current view says so, rather than reporting a bare zero',
-      !empty || /Nothing in this view/.test(empty.note ?? ''), empty ? `"${empty.note}"` : 'both tables had features in view');
+      !empty || /in this view/.test(empty.note ?? ''), empty ? `"${empty.note}"` : 'both tables had features in view');
     let zoomed = null;
     if (empty) {
       const moved = await page.evaluate((id) => {
@@ -249,6 +305,54 @@ try {
       empty ? `moved: ${zoomed.moved}; ${zoomed.features} features after zooming to ${empty.id.split('/').pop()}` : 'not needed');
     check('the two layers have different ids', new Set(drawn.map((l) => l.id)).size === 2, drawn.map((l) => l.id).join(', '));
     for (const l of drawn) await page.evaluate((id) => window.DEMO.manager.remove(id), l.id);
+  }
+
+  // --- 5c. An Iceberg REST catalog, served as static files -----------------
+  // Not STAC at all: the testbed's hydrography group is also reachable
+  // through a tree of JSON files answering the REST protocol's read
+  // endpoints. No service runs, and no credentials are sent.
+  {
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/hydrography/iceberg-rest/v1/config`);
+    const state = await until(() => {
+      const s = window.DEMO.model();
+      return s.status === 'resolved' || s.status === 'error' ? s : null;
+    }, { what: 'the REST catalog', timeout: 120_000 });
+    check('a static Iceberg REST catalog lists its tables', state.status === 'resolved' && state.kind === 'rest-catalog' && state.tables.length >= 15,
+      `${state.tables.length} tables, ${state.skipped.length} skipped (${state.error?.message ?? 'no error'})`);
+    const [first] = state.tables;
+    check('a REST table is named for its identifier and opens at its metadata-location',
+      Boolean(first) && /^nhdplus_hr\./.test(first.title) && /\.metadata\.json$/.test(first.url) && first.rowCount > 0,
+      first ? `${first.title}: ${first.rowCount} rows, ${first.url.split('/').slice(-3).join('/')}` : 'no tables');
+
+    // And one of them draws. nhdplus_sink is 29,270 points in EPSG:4269.
+    const sink = state.tables.find((t) => t.title.includes('nhdplus_sink'));
+    await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-120, 37.5], zoom: 5 }));
+    await page.evaluate(async (url) => {
+      window.DEMO.iceberg.model.toggle(url);
+      await window.DEMO.iceberg.model.add();
+    }, sink.url);
+    const drew = await until(() => {
+      const [layer] = window.DEMO.layers();
+      if (!layer || layer.status === 'loading') return null;
+      return { layer, features: window.DEMO.sourceData(layer.id)?.features ?? 0 };
+    }, { what: 'the REST table to draw', timeout: 120_000 });
+    check('a table found through REST draws like any other', drew.layer.status === 'ready' && drew.features > 0,
+      `${drew.layer.id}: ${drew.features} features, "${drew.layer.note}"`);
+    await page.evaluate((id) => window.DEMO.manager.remove(id), drew.layer.id);
+  }
+
+  // --- 5d. The two panels do not overlap -----------------------------------
+  // A page-level check, because it is page CSS: the control grows with the
+  // catalog it opened, and before it was capped it reached down over the
+  // page's own panel and hid the copy's sentence.
+  {
+    const boxes = await page.evaluate(() => {
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
+      return { control: rect(document.querySelector('.cng-iceberg')), info: rect(document.getElementById('info')) };
+    });
+    const apart = boxes.control.bottom <= boxes.info.top || boxes.control.right <= boxes.info.left || boxes.info.right <= boxes.control.left;
+    check('the Iceberg panel and the page\'s own panel do not overlap', apart,
+      `control ends at ${Math.round(boxes.control.bottom)}px, the page panel starts at ${Math.round(boxes.info.top)}px`);
   }
 
   // --- 5b. A projected CRS: State Plane, in US survey feet ------------------
@@ -276,12 +380,45 @@ try {
 
     check(`${name} (${session?.crs}) draws, reprojected to lon/lat`, layers[0].status === 'ready' && box !== null && session?.reprojectedFrom === session?.crs,
       `${session?.counts?.features} features of ${session?.counts?.rowsAvailable} rows, reprojected from ${session?.reprojectedFrom}`);
-    check(`${name} lands where it belongs on the ground`, Boolean(box) && within(inside, [box[0] - 0.02, box[1] - 0.02, box[2] + 0.02, box[3] + 0.02]) && within([box[0], box[1]], declared) && within([box[2], box[3]], declared),
+    // A 0.01-degree tolerance against the DECLARED extent, not against the
+    // data: these two tables are now drawn whole rather than per view, and
+    // sandy-parcels then reaches about 0.0003 degrees past the eastern edge
+    // its collection declares. The reprojection is not what is off by a
+    // thousandth of a degree -- the declared extent is slightly tight. A
+    // check that rides on someone else's metadata to four decimal places
+    // would be testing their catalog, not this reader.
+    const slack = 0.01;
+    const loose = [declared[0] - slack, declared[1] - slack, declared[2] + slack, declared[3] + slack];
+    check(`${name} lands where it belongs on the ground`, Boolean(box) && within(inside, [box[0] - 0.02, box[1] - 0.02, box[2] + 0.02, box[3] + 0.02]) && within([box[0], box[1]], loose) && within([box[2], box[3]], loose),
       `drawn ${box?.map((n) => n.toFixed(4)).join(', ')}; the collection declares ${declared.map((n) => n.toFixed(4)).join(', ')}`);
-    // The manifest and row-group bounds are in FEET, so the view box has to
-    // be projected into the table's CRS before any of them can be compared.
-    check(`${name} prunes in its own CRS rather than reading everything`, session?.counts?.rowGroupsTotal > 0 && session.counts.rowGroupsRead < session.counts.rowGroupsTotal,
-      `${session?.counts?.rowGroupsRead} of ${session?.counts?.rowGroupsTotal} row groups read; ${session?.counts?.rowsScanned} rows scanned of ${session?.counts?.rowsAvailable}`);
+
+    // Pruning is a property of a BOUNDED read, and a copy of a whole table is
+    // not one -- so ask for one, through the panel's own button, the way a
+    // reader does when the view leaves what was read. The manifest and
+    // row-group bounds are in FEET, so the view box has to be projected into
+    // the table's CRS before any of them can be compared.
+    const narrowed = await page.evaluate(async (args) => {
+      const [layerId, lon, lat] = args;
+      window.DEMO.map.jumpTo({ center: [lon, lat], zoom: 15 });
+      await window.DEMO.settle();
+      // Through the session, not the panel's button: a copy of a whole table
+      // answers every view, so the button is (rightly) not offered for one.
+      await window.DEMO.updateCopyToView(layerId);
+      return layerId;
+    }, [id, inside[0], inside[1]]);
+    await until(
+      // eslint-disable-next-line no-new-func -- the predicate runs in the page, which cannot see this scope
+      new Function(`const id = ${JSON.stringify(narrowed)}; return window.DEMO.session(id)?.status === 'ready' && window.DEMO.copy(id)?.definition?.area === true;`),
+      { what: `${name} to be re-read for one view`, timeout: 150_000 },
+    );
+    const bounded = await page.evaluate((layerId) => ({ session: window.DEMO.session(layerId), copy: window.DEMO.copy(layerId) }), narrowed);
+
+    check(`${name} prunes in its own CRS rather than reading everything`,
+      bounded.session?.counts?.rowGroupsTotal > 0 && bounded.session.counts.rowGroupsRead < bounded.session.counts.rowGroupsTotal,
+      `${bounded.session?.counts?.rowGroupsRead} of ${bounded.session?.counts?.rowGroupsTotal} row groups read; ${bounded.session?.counts?.rowsScanned} rows scanned of ${bounded.session?.counts?.rowsAvailable}`);
+    check(`${name}'s bounded copy is a subset with an edge, not a sample`,
+      bounded.copy?.scope === 'subset' && bounded.copy.rows < 100000,
+      `${bounded.copy?.scope}: ${bounded.copy?.rows} rows for one view — "${bounded.copy?.sentence}"`);
     await page.evaluate((layerId) => window.DEMO.manager.remove(layerId), id);
   }
   await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-98, 39.5], zoom: 3.2 }));

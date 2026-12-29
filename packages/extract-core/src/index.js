@@ -78,6 +78,39 @@ export { createPlanCache, partListingKey, PLAN_CACHE_MAX_ENTRIES } from './plan-
 // package wires the format in, not part of it.
 export { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, indexCovers, ParquetIndexError } from './parquet-index.js';
 export { queryRows, describeDataset } from './query.js';
+// The working copy: rows already paid for, held in memory, so that
+// filtering, sorting and narrowing the extent are local, instant and exact.
+// A format fills one by providing a `CopySource`; on the GeoParquet path
+// that is `queryRows`' existing `onRows`, and on the Iceberg path it is
+// `@cngeo/stac`'s `icebergCopySource`.
+export {
+  COPY_BYTES,
+  COPY_MAX_BYTES,
+  COPY_MAX_ROWS,
+  SCOPE_ENTIRE,
+  SCOPE_SUBSET,
+  SCOPE_SAMPLE,
+  COVERS_INSIDE,
+  COVERS_PARTIAL,
+  COVERS_OUTSIDE,
+  createCopyDefinition,
+  definitionIsEmpty,
+  definitionBbox,
+  createWorkingCopy,
+  appendToWorkingCopy,
+  copyRowAt,
+  copyGeometryAt,
+  copyBboxAt,
+  createProvenance,
+  copyScope,
+  queryCopy,
+  sortIndexes,
+  compareValues,
+  coversBbox,
+  coversArea,
+  decodedBytesOf,
+  fillWorkingCopy,
+} from './working-copy.js';
 export { warmParts } from './estimate.js';
 export { remoteByteLength } from './parquet-io.js';
 export { COALESCE_DEFAULTS, resolveCoalescePolicy, coalesceRanges, plannedRequestCount, plannedWasteBytes } from './coalesce.js';

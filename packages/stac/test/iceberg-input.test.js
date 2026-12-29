@@ -232,11 +232,17 @@ test('a URL that is nothing we know lists everything that was tried', async () =
     (err) => {
       assert.equal(err.code, 'ICEBERG_METADATA_NOT_FOUND');
       assert.equal(err.retryable, false);
-      assert.match(err.message, /is not an Iceberg table, a STAC collection or a STAC catalog/);
+      assert.match(err.message, /is not an Iceberg table, a STAC collection, a STAC catalog or an Iceberg REST catalog/);
       assert.match(err.message, /no metadata\/version-hint\.text/);
-      assert.deepEqual(err.context.tried.map((t) => t.url), ['https://data.invalid/nope.json', 'https://data.invalid/nope.json/metadata/version-hint.text']);
+      assert.deepEqual(err.context.tried.map((t) => t.url), [
+        'https://data.invalid/nope.json',
+        'https://data.invalid/nope.json/metadata/version-hint.text',
+        // The last thing a folder-shaped URL can be: a REST catalog root.
+        'https://data.invalid/nope.json/v1/config',
+      ]);
       assert.equal(err.context.tried[0].outcome, 'JSON of no known shape');
       assert.equal(err.context.tried[1].outcome, 'not found');
+      assert.equal(err.context.tried[2].outcome, 'HTTP 404');
       return true;
     },
   );
@@ -249,8 +255,8 @@ test('a hint that points at a metadata file that is not one is reported with the
     (err) => {
       assert.equal(err.code, 'ICEBERG_METADATA_NOT_FOUND');
       assert.match(err.message, /version-hint\.text says "10"/);
-      assert.equal(err.context.tried.length, 5, 'the root, the hint, and all three name forms of version 10');
-      assert.deepEqual(err.context.tried.slice(2).map((t) => t.url.split('/').pop()), ['v10.metadata.json', 'v10.gz.metadata.json', '10.metadata.json']);
+      assert.equal(err.context.tried.length, 6, 'the root, the hint, all three name forms of version 10, and /v1/config');
+      assert.deepEqual(err.context.tried.slice(2, 5).map((t) => t.url.split('/').pop()), ['v10.metadata.json', 'v10.gz.metadata.json', '10.metadata.json']);
       return true;
     },
   );
@@ -462,4 +468,105 @@ test('live: the fixtures catalog walks to its 7 Iceberg tables, and a table root
   assert.equal(root.tables[0].source, 'root');
   assert.equal(root.tables[0].geometryColumn, 'geometry');
   assert.equal(root.tables[0].rowCount, 20000);
+});
+
+// --- an Iceberg REST catalog ------------------------------------------------
+//
+// Shaped like the testbed's static one (measured 2026-12-29):
+// data.source.coop/portolan-mirrors/iceberg-testbed/hydrography/iceberg-rest
+// is a tree of JSON files answering the protocol's four read endpoints, and
+// 15 tables come back from it in about 3.6 s.
+
+const REST = 'https://data.invalid/hydrography/iceberg-rest';
+const CONFIG = `${REST}/v1/config`;
+const restRoutes = (overrides = {}) => ({
+  [CONFIG]: { defaults: {}, overrides: {}, endpoints: ['GET /v1/{prefix}/namespaces'] },
+  [`${REST}/v1/namespaces`]: { namespaces: [['nhdplus_hr']] },
+  [`${REST}/v1/namespaces/nhdplus_hr/tables`]: {
+    identifiers: [{ namespace: ['nhdplus_hr'], name: 'nhd_flowline' }, { namespace: ['nhdplus_hr'], name: 'nhd_area' }],
+  },
+  [`${REST}/v1/namespaces/nhdplus_hr/tables/nhd_flowline`]: { 'metadata-location': META, metadata: tableDoc() },
+  [`${REST}/v1/namespaces/nhdplus_hr/tables/nhd_area`]: { 'metadata-location': `${ROOT}/metadata/v11.metadata.json`, metadata: tableDoc() },
+  ...overrides,
+});
+
+test('a /v1/config document is a REST catalog, told by `defaults` and `overrides` alone', () => {
+  assert.equal(classifyIcebergDocument({ defaults: {}, overrides: {} }), 'rest-config');
+  assert.equal(classifyIcebergDocument({ defaults: {}, overrides: {}, endpoints: [] }), 'rest-config');
+  // And nothing else in the family is mistaken for one.
+  assert.equal(classifyIcebergDocument(tableDoc()), 'table');
+  assert.equal(classifyIcebergDocument(collectionDoc({ defaults: {}, overrides: {} })), 'collection');
+  assert.equal(classifyIcebergDocument({ defaults: {} }), null, 'both members are required');
+});
+
+test('a REST catalog: its tables, named for the identifier, read over the three GETs', async () => {
+  const { fetch, log } = host(restRoutes());
+  const got = await resolveIcebergInput(CONFIG, { fetch });
+  assert.equal(got.kind, 'rest-catalog');
+  assert.equal(got.tables.length, 2);
+  const [first] = got.tables;
+  assert.equal(first.title, 'nhdplus_hr.nhd_flowline', 'the namespace and the name, not the folder the files happen to sit in');
+  assert.equal(first.url, META, 'the metadata-location is what gets opened');
+  assert.equal(first.source, 'rest');
+  assert.equal(first.catalogType, 'rest');
+  // The loadTable answer carries the metadata, so the listing is as rich as a
+  // STAC one without a second read.
+  assert.equal(first.rowCount, 20000);
+  assert.equal(first.geometryColumn, 'geometry');
+  assert.equal(got.tables[0].url !== got.tables[1].url, true, 'two tables, two metadata files');
+  // Four reads for two tables: config, namespaces, the table list, two loads.
+  assert.equal(log.length, 5);
+  assert.equal(log.filter((u) => u.endsWith('/v1/namespaces')).length, 1);
+});
+
+test('a bare REST root resolves too: it is asked for /v1/config when nothing else works', async () => {
+  const { fetch, log } = host(restRoutes());
+  const got = await resolveIcebergInput(REST, { fetch });
+  assert.equal(got.kind, 'rest-catalog');
+  assert.equal(got.url, CONFIG);
+  assert.equal(got.tables.length, 2);
+  // The table-root attempt comes FIRST and costs one 404: a root with a
+  // version-hint is a table, and that must not change.
+  assert.ok(log.includes(`${REST}/metadata/version-hint.text`));
+});
+
+test('a REST table a browser cannot open is skipped, with the reason, not offered', async () => {
+  const { fetch } = host(restRoutes({
+    [`${REST}/v1/namespaces/nhdplus_hr/tables/nhd_area`]: { 'metadata-location': 's3://warehouse/nhd_area/metadata/v1.metadata.json', metadata: tableDoc() },
+  }));
+  const got = await resolveIcebergInput(CONFIG, { fetch });
+  assert.equal(got.tables.length, 1);
+  assert.equal(got.skipped.length, 1);
+  assert.match(got.skipped[0].reason, /not an http\(s\) URL/);
+  assert.match(got.skipped[0].reason, /s3:\/\/warehouse/);
+});
+
+test('a REST catalog whose namespaces cannot be read says so, naming the status', async () => {
+  const { fetch } = host({ [CONFIG]: { defaults: {}, overrides: {} }, [`${REST}/v1/namespaces`]: 401 });
+  await assert.rejects(resolveIcebergInput(CONFIG, { fetch }), (err) => {
+    assert.equal(err.code, 'ICEBERG_METADATA_NOT_FOUND');
+    assert.match(err.message, /HTTP 401/);
+    assert.match(err.message, /credentials/);
+    return true;
+  });
+});
+
+test('a REST catalog that routes under a prefix is followed there', async () => {
+  const { fetch, log } = host({
+    [CONFIG]: { defaults: {}, overrides: { prefix: 'ws' } },
+    [`${REST}/v1/ws/namespaces`]: { namespaces: [['a', 'b']] },
+    [`${REST}/v1/ws/namespaces/a%1Fb/tables`]: { identifiers: [{ namespace: ['a', 'b'], name: 't' }] },
+    [`${REST}/v1/ws/namespaces/a%1Fb/tables/t`]: { 'metadata-location': META, metadata: tableDoc() },
+  });
+  const got = await resolveIcebergInput(CONFIG, { fetch });
+  assert.equal(got.tables.length, 1);
+  assert.equal(got.tables[0].title, 'a.b.t', 'a multi-level namespace, joined with the unit separator in the URL');
+  assert.ok(log.some((u) => u.includes('/v1/ws/namespaces/a%1Fb/tables')));
+});
+
+test('more REST tables than asked for is truncation, not silence', async () => {
+  const { fetch } = host(restRoutes());
+  const got = await resolveIcebergInput(CONFIG, { fetch, maxCollections: 1 });
+  assert.equal(got.tables.length, 1);
+  assert.equal(got.truncated, true);
 });

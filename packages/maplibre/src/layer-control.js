@@ -168,7 +168,12 @@ export class LayerControl {
     this._cleanup.push(
       manager.on('change', (event) => {
         if (event.type === 'move' && !this._fromPanel) this._syncPanelOrder();
-        if (event.type === 'ready' || event.type === 'error' || event.type === 'add') {
+        // `note` belongs here as much as the other three: a layer that
+        // recounts what it is showing WITHOUT reading anything (a working
+        // copy filtered locally) changes nothing but its note, and leaving
+        // that out left the panel showing a count from before the filter,
+        // beside a panel showing the one after it.
+        if (event.type === 'ready' || event.type === 'error' || event.type === 'add' || event.type === 'note') {
           this._renderNotes(root);
           this._ensureZoomButtons(root, doc);
         }

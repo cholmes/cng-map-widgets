@@ -892,6 +892,80 @@ and `CANCELLED` for an aborted `signal`.
 `close()` drops the cached manifests. Re-open the table to pick up a new
 commit.
 
+### `icebergCopySource(table, { snapshotId?, fields?, geometryColumn?, maxBytes? })`
+
+A `CopySource` for `@cngeo/extract-core`'s **working copy**: one read of the
+table, and then every filter, sort and extent question is local and exact.
+What a copy is and what it promises is documented
+[there](../extract-core/README.md#the-working-copy); this is the half that
+knows about Iceberg.
+
+```js
+import { openIcebergTable, icebergCopySource } from '@cngeo/stac';
+import { fillWorkingCopy, createCopyDefinition, queryCopy, coversBbox, COPY_BYTES } from '@cngeo/extract-core';
+
+const table = await openIcebergTable(METADATA_URL);
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { budget: COPY_BYTES });
+
+copy.provenance.scope;      // 'entire' -- it fit, so this IS the table
+copy.provenance.complete;   // true
+queryCopy(copy, { bbox: [-180, -90, 0, 90] }).count;   // exact, and free
+coversBbox(copy, [-10, -10, 10, 10]);                  // 'inside'
+```
+
+A copy that was cut short says so, and never claims to cover a view it merely
+contains:
+
+```js
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({}), { maxRows: 500 });
+copy.provenance.complete;   // false
+copy.provenance.rowLimited; // true -- which rail stopped it
+copy.provenance.scope;      // 'sample': nothing bounds it, so there is nothing to promise
+coversBbox(copy, [-10, -10, 10, 10]);   // 'partial', however the geometry works out
+```
+
+Conditions are applied **as the copy fills**, so a count taken from it is the
+real count:
+
+```js
+const conditions = [{ id: 1, column: 'id', kind: 'text', op: 'contains', value: '107' }];
+const { copy } = await fillWorkingCopy(icebergCopySource(table), createCopyDefinition({ conditions }), { budget: COPY_BYTES });
+copy.rows.length;   // 2108 of 20,000 -- the same number filtering a copy of
+                    // everything afterwards gives. Verified live, both ways.
+```
+
+What this source decides, and why:
+
+- **No attribute pushdown exists.** `features()` takes a bbox, a limit, a byte
+  budget and a projection — there is no `where`, no sort, no offset. So
+  conditions are evaluated after decode, with `evaluateWhere` (the one
+  evaluator, never a second). The bytes were paid either way; filtering here
+  makes the copy's claims true and saves memory, not requests. To pay less,
+  narrow the **area** — that is the only thing manifests and row groups prune
+  by.
+- **The snapshot is part of the copy's identity**, resolved once at
+  construction so "current" cannot drift mid-read. A cursor naming another
+  snapshot is refused (`COPY_INVALID`): another snapshot is another table.
+- **Resuming re-reads.** The cursor is `{ snapshotId, featuresRead, rows }` —
+  a count, because there is no position to name. Handing it back re-runs the
+  read with a bigger limit and discards what it already has. A snapshot is
+  immutable and scan order is deterministic, so it is correct; it is not
+  cheap, and the doc comment says so rather than implying a resume.
+- **Two currencies.** The copy's budget is *decoded* bytes; `maxBytes` is
+  *compressed bytes planned*, summed from footers before a byte moves. Neither
+  bounds the other, and `byteLimited` reports whichever actually stopped the
+  read.
+- **`complete` is earned**: nothing truncated it, neither byte rail stopped it,
+  every selected file was read, no row was dropped, no condition went
+  unapplied, and the caller never asked it to stop.
+- **`result.table`** carries the underlying read's own facts (files pruned,
+  row groups narrowed, the CRS it was reprojected from, unusable columns) —
+  a copy is still a read, and those are not re-derivable from the rows.
+
+**`features()`' `onFeatures` is awaited, and `false` stops the read.** That is
+what makes the back-pressure real: a caller charging a budget for what it has
+been handed decides before the next data file is fetched, not after.
+
 ### CRS
 
 An Iceberg `geometry`/`geography` type carries a CRS as a bare string and
@@ -959,7 +1033,7 @@ alternative is a table drawn in a tight cluster near 0/0 with no error.
 
 ### `resolveIcebergInput(input, options?)`
 
-One URL, four shapes — told apart by what comes back, never by how the URL is
+One URL, five shapes — told apart by what comes back, never by how the URL is
 spelt.
 
 ```js
@@ -979,6 +1053,7 @@ tables[0];    // { url, title, id, snapshotId, geometryColumn, fields, rowCount,
 | a table **root** | `table` | `metadata/version-hint.text`, then the file it names. A Hadoop writer puts `10` there and the file is `v10.metadata.json`; DuckDB puts a UUID and the file is `<uuid>.metadata.json`. Both are handled |
 | a STAC Collection | `collection` | the Iceberg asset, through `icebergAssetOf` |
 | a STAC Catalog | `catalog` | its `child` links, breadth-first: `maxDepth` 2, `maxCollections` 200, `concurrency` 6, cancellable |
+| an Iceberg **REST** catalog (`…/v1/config`, or the catalog root) | `rest-catalog` | the protocol's read endpoints: `/v1/namespaces`, `/v1/{ns}/tables`, then one `loadTable` per table (`maxCollections` 200, `concurrency` 6) |
 
 A child may be on another host; hrefs resolve against the document they came
 from, and nothing assumes one origin. A child that 404s, is not JSON, or is a
@@ -999,9 +1074,28 @@ offline). An HTTP error status is **not** fatal: a table root on
 data.source.coop answers 404 with XML, so a status falls through to the
 root fallback instead.
 
+A **REST catalog** is read, never talked to: no credentials, no token
+endpoint, nothing written. The three GETs above are what a *static* catalog —
+a tree of JSON files on object storage, as the Iceberg testbed's
+`hydrography/iceberg-rest` is — can answer with no service running, and a
+service that is open to the browser answers them the same way. Each
+`loadTable` answer carries both the `metadata-location` to open and the
+metadata document itself, so a table's row count, snapshot count and geometry
+column are known without a second read; the entry's `title` is
+`namespace.table` and its `source` is `'rest'`. A `prefix` in the config's
+`defaults`/`overrides` is honoured, and a multi-level namespace is joined with
+the unit separator (0x1F) the spec prescribes. A table whose
+`metadata-location` is not an http(s) URL — an `s3://` URI — goes to
+`skipped`, with that reason, rather than being offered as a table the browser
+cannot open. `/v1/namespaces` that cannot be read is
+`ICEBERG_METADATA_NOT_FOUND` naming the status, because a catalog with no
+table list has nothing to show. `walkIcebergRest(config, { baseUrl, fetch,
+signal, maxCollections, concurrency })` is that walk on its own.
+
 `classifyIcebergDocument(doc)` is the synchronous shape test behind all of
-this: `'table' | 'collection' | 'catalog' | null`, from the document, with no
-fetch.
+this: `'table' | 'collection' | 'catalog' | 'rest-config' | null`, from the
+document, with no fetch. A `/v1/config` answer is told by the two members the
+REST spec makes required, `defaults` and `overrides`, and by nothing else.
 
 ### A dropped table, read with no upload
 
@@ -1108,11 +1202,11 @@ the injection seam:
 import * as icebird from 'icebird';
 import { readDataFile } from 'icebird/src/read.js';
 import { splitManifestEntries } from 'icebird/src/manifest.js';
-import { fetchDeleteMaps } from 'icebird/src/fetch.js';
+import { fetchDeleteMaps, readParquetMetadata } from 'icebird/src/fetch.js';
 import { parseIcebergJson } from 'icebird/src/json.js';
 import { setIcebirdModules } from '@cngeo/stac';
 
-setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, parseIcebergJson });
+setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
 ```
 
 Call it once, before the first `openIcebergTable()`. It is also how Node runs

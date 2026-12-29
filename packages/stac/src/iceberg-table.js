@@ -750,7 +750,10 @@ export class IcebergTable {
    * @param {string[]} [options.fields] Attribute columns to carry as feature properties. A name the
    *   snapshot does not have is reported in `missingFields`, not an error: a schema can evolve.
    * @param {AbortSignal} [options.signal]
-   * @param {(features: any[]) => void} [options.onFeatures] Called with each file's features as they arrive.
+   * @param {(features: any[]) => void|boolean|Promise<void|boolean>} [options.onFeatures]
+   *   Called with each file's features as they arrive, and AWAITED: resolve
+   *   `false` to stop the read there, which makes `complete` false and says so
+   *   in `reason`.
    */
   async features(options = {}) {
     // Taken HERE, before the manifests: a first read's cost IS the manifest
@@ -828,6 +831,8 @@ export class IcebergTable {
     /** Compressed bytes of the row groups this read has planned to fetch. */
     let bytesPlanned = 0;
     let budgetStopped = false;
+    /** Set when `onFeatures` resolved `false`: the caller has what it wants. */
+    let stoppedByCaller = false;
 
     for (const file of selected) {
       if (features.length >= limit) break;
@@ -878,7 +883,7 @@ export class IcebergTable {
             // clipped to how many are still needed: a row group of 200 rows
             // is fetched either way, but only the rows asked for are decoded.
             // With a bbox, matching rows can be anywhere in the group.
-            ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, remaining);
+            ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, limit - features.length);
           }
         } catch {
           /* a footer this cannot read is a file read whole, not a failure */
@@ -970,7 +975,16 @@ export class IcebergTable {
         // whole read's columns to one type.
         const batch = features.slice(batchStart);
         settleIntegers(batch, attributes, unsafeColumns);
-        options.onFeatures(batch);
+        // AWAITED, and `false` stops the read. Awaiting is what makes the
+        // back-pressure real: a caller accounting for what it has been given
+        // (a working copy charging its byte budget) gets to decide before the
+        // next file is fetched, not after. A callback that returns nothing --
+        // every caller before this -- resolves `undefined` and continues.
+        const keep = await options.onFeatures(batch);
+        if (keep === false) {
+          stoppedByCaller = true;
+          break;
+        }
       }
     }
 
@@ -979,7 +993,9 @@ export class IcebergTable {
     const truncated =
       (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) ||
       (budgetStopped && features.length > 0);
-    const reason = budgetStopped && features.length > 0
+    const reason = stoppedByCaller
+      ? `${features.length} features, and the caller stopped the read`
+      : budgetStopped && features.length > 0
       ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${(bytesPlanned / 1024 / 1024).toFixed(0)} MB of this table holds — the rest was not read`
       : bboxUnusable
       ? `the view could not be expressed in the table's own CRS (${geometry.crs}), so the whole table was read up to the limit`
@@ -993,7 +1009,7 @@ export class IcebergTable {
       type: 'FeatureCollection',
       features,
       /** False when this is a sample rather than everything that matches. */
-      complete: !truncated && !bboxUnusable,
+      complete: !truncated && !bboxUnusable && !stoppedByCaller,
       truncated,
       /** True when a bbox was asked for and could not be used; `reason` says so. */
       bboxUnusable,
@@ -1002,6 +1018,8 @@ export class IcebergTable {
       maxBytes,
       /** True when the byte budget, not the row limit, is what stopped the read. */
       budgetStopped,
+      /** True when `onFeatures` resolved `false` rather than a rail being hit. */
+      stoppedByCaller,
       counts: {
         features: features.length,
         rowsScanned,

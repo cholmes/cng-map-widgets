@@ -43,6 +43,11 @@ const CSS = `
   color-scheme: light dark; font: 12px/1.4 system-ui, sans-serif; color: var(--cng-ink); background: var(--cng-bg);
   border-radius: 4px; box-shadow: 0 0 0 1px var(--cng-border), 0 2px 10px var(--cng-shadow);
   box-sizing: border-box; padding: 8px; display: flex; flex-direction: column; gap: 6px; width: 320px; max-width: 92vw;
+  /* A catalog of 28 tables makes this panel taller than the window, and a
+     control that runs off the bottom takes its own snapshot picker with
+     it. Cap it to the viewport and scroll inside instead; a host that
+     wants a smaller share can set its own max-height. */
+  max-height: calc(100vh - 80px); overflow-y: auto; overscroll-behavior: contain;
 }
 .cng-iceberg.is-light {${TOKENS_LIGHT} color-scheme: light; }
 .cng-iceberg.is-dark {${TOKENS_DARK} color-scheme: dark; }
@@ -94,6 +99,9 @@ export class IcebergControl {
    * @param {number} [options.maxFeatures] Features one read draws. Carried into every layer this control adds.
    * @param {number} [options.maxBytes] Compressed bytes one read may pull before it stops and says so.
    *   A row limit is no protection on a table whose rows are megabytes each.
+   * @param {true|{ budget?: number, maxRows?: number }} [options.copy] Open every
+   *   table into a working copy: one read, then filtering, sorting and panning
+   *   are local and exact. Absent, a layer re-reads on every view change.
    * @param {(err: CngError) => void} [options.onError] Also told about every failure. The panel always shows it.
    * @param {'auto'|'dark'|'light'} [options.theme]
    * @param {object} [options.model] A model made by `createIcebergModel` (a test, or a shared one).
@@ -111,7 +119,7 @@ export class IcebergControl {
     injectCss(doc);
     this._model =
       this._options.model ??
-      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures });
+      createIcebergModel({ manager: this._manager, map, maxFeatures: this._options.maxFeatures, maxBytes: this._options.maxBytes, copy: this._options.copy });
 
     const root = (this._root = this._el('div', 'maplibregl-ctrl cng-iceberg'));
     if (this._options.theme === 'dark') root.classList.add('is-dark');

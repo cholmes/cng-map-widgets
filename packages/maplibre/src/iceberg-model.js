@@ -71,6 +71,7 @@ export function icebergSpecFromTable(entry, options = {}) {
         ...(Number.isFinite(entry.rowCount) ? { rowCount: entry.rowCount } : {}),
         ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
         ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
+        ...(copyOf(options) ? { copy: copyOf(options) } : {}),
         ...(options.followView === false ? { followView: false } : {}),
       },
       attribution: Array.isArray(entry.attribution) ? entry.attribution : [],
@@ -100,10 +101,80 @@ export function icebergSpecFromTable(entry, options = {}) {
       ...(entry?.tableId ? { tableId: entry.tableId } : {}),
       ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
       ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
+      ...(copyOf(options) ? { copy: copyOf(options) } : {}),
       ...(options.followView === false ? { followView: false } : {}),
     },
     attribution: Array.isArray(entry?.attribution) ? entry.attribution : [],
   };
+}
+
+/**
+ * The `copy` a spec should carry, or null for the read-per-view path.
+ *
+ * `true` and `{ budget, maxRows }` both mean "hold a working copy"; anything
+ * else means the layer reads per view, which is still the default. A panel
+ * that cannot pass this on is a panel through which a reader can never get a
+ * copy -- and the panel is how tables are opened.
+ */
+function copyOf(options) {
+  const copy = options?.copy;
+  if (copy === true) return true;
+  if (copy && typeof copy === 'object') {
+    const budget = Number.isFinite(copy.budget) ? { budget: copy.budget } : {};
+    const maxRows = Number.isFinite(copy.maxRows) ? { maxRows: copy.maxRows } : {};
+    return { ...budget, ...maxRows };
+  }
+  return null;
+}
+
+/**
+ * What a layer with a working copy is showing, in one sentence.
+ *
+ * The SCOPE comes first, and it is the whole reason this is not just a count:
+ * "1,204 features" is the complete truth about a copy of a whole table and a
+ * dangerous half of it about a sample. Three sentences, three claims --
+ * the whole table, the rows a filter or an area selects, or a sample of
+ * unknown position.
+ *
+ * The count of what is drawn is EXACT: it was taken from the copy, which is
+ * its own denominator. The table's own total is not that kind of number --
+ * it is whatever the snapshot summary reported -- so it is never set beside
+ * the exact one as though the copy had counted it too. `totalRowsExact: false`
+ * is spelt "about".
+ *
+ * @param {{ copy: any, view: any, coverage: string|null, title: string }} layer
+ * @returns {string|null} null when the layer has no copy.
+ */
+export function copyStatusOf(layer) {
+  const copy = layer?.copy;
+  if (!copy) return null;
+  const held = copy.rows.toLocaleString();
+  const shown = layer.view ? `${layer.view.count.toLocaleString()} drawn` : null;
+  const total =
+    copy.totalRows === null || copy.totalRows === undefined
+      ? null
+      : `${copy.totalRowsExact ? '' : 'about '}${copy.totalRows.toLocaleString()}`;
+
+  // A subset is whatever the DEFINITION narrowed, which is not always an
+  // area: a complete read under conditions alone is a subset too, and calling
+  // that "this area" names a boundary the copy does not have.
+  const definition = layer?.definition ?? copy.definition ?? null;
+  const narrowedBy = definition?.area
+    ? (definition.conditions?.length ? 'This area, filtered' : 'This area')
+    : 'The rows the filter selects';
+
+  let scope;
+  if (copy.scope === 'entire') scope = `The whole table: ${held} rows held`;
+  else if (copy.scope === 'subset') {
+    scope = copy.complete
+      ? `${narrowedBy}: ${held} rows held, all of them`
+      : `${narrowedBy}: ${held} rows held, and not all of them`;
+  } else scope = `The first ${held} rows — a sample${total ? ` of ${total}` : ''}, not the whole table`;
+
+  const parts = [`${scope}${shown ? `, ${shown}` : ''}.`];
+  if (layer.coverage === 'outside') parts.push('This view is outside what was read.');
+  else if (layer.coverage === 'partial') parts.push('The view reaches past what was read — refresh to read it.');
+  return parts.join(' ');
 }
 
 /**
@@ -124,12 +195,21 @@ export function icebergStatusOf(state) {
   const layer = state.layers.find((l) => l.id === state.activeId);
   if (!layer) return 'Paste the URL of an Iceberg table, a STAC collection or a catalog — or drop one on the map.';
   if (layer.status === 'loading') {
+    // A fill reports BYTES as well as rows: a read stopped by the byte rail
+    // reads as a bug until you know what those rows cost (pitfall 18), and a
+    // reader watching one fill wants to see the number that will stop it.
+    if (layer.progress?.rows) {
+      const mb = (layer.progress.bytes / (1024 * 1024)).toFixed(1);
+      return `Copying ${layer.title}… ${layer.progress.rows.toLocaleString()} rows, ${mb} MB so far`;
+    }
     return layer.progress?.features
       ? `Reading ${layer.title}… ${layer.progress.features.toLocaleString()} features so far`
       : `Reading ${layer.title}…`;
   }
   if (layer.status === 'error') return layer.error?.message ?? 'That table could not be read.';
   if (layer.status === 'ready') {
+    const copied = copyStatusOf(layer);
+    if (copied) return copied;
     const counts = layer.result?.counts;
     if (!counts) return layer.title;
     const drawn = `${counts.features.toLocaleString()} feature${counts.features === 1 ? '' : 's'}`;
@@ -200,6 +280,9 @@ export async function entriesFromDataTransfer(dataTransfer) {
  * @param {(source: any) => Promise<any>} [options.openTableWith] `openIcebergTableWith`, for a dropped
  *   table. Default: lazy. Supply this one with `classifyLocal` and `openLocal` and a drop fetches nothing.
  * @param {number} [options.maxFeatures] Carried into every spec this model adds.
+ * @param {number} [options.maxBytes] Carried into every spec this model adds.
+ * @param {true|{ budget?: number, maxRows?: number }} [options.copy] Hold a working copy
+ *   of every table this model adds, instead of reading per view.
  */
 export function createIcebergModel(options = {}) {
   const { manager } = options;
@@ -293,6 +376,17 @@ export function createIcebergModel(options = {}) {
         extent: session.extent ?? null,
         url: session.url ?? entry.spec?.source?.url ?? null,
         limit: session.limit ?? null,
+        // The working copy, when the layer has one. All null otherwise, so a
+        // panel reads these without first asking which path the layer took.
+        copying: session.copying ?? false,
+        copy: session.copy ?? null,
+        definition: session.definition ?? null,
+        view: session.view ?? null,
+        coverage: session.coverage ?? null,
+        conditions: session.conditions ?? [],
+        sort: session.sort ?? null,
+        missingColumns: session.missingColumns ?? [],
+        unsupportedConditions: session.unsupportedConditions ?? [],
       };
     });
     if (!state.activeId || !ids.has(state.activeId)) state.activeId = state.layers.at(-1)?.id ?? null;
@@ -459,7 +553,7 @@ export function createIcebergModel(options = {}) {
       const added = [];
       const skipped = [];
       for (const entry of chosen) {
-        const spec = icebergSpecFromTable(entry, { maxFeatures: options.maxFeatures, maxBytes: options.maxBytes });
+        const spec = icebergSpecFromTable(entry, { maxFeatures: options.maxFeatures, maxBytes: options.maxBytes, copy: options.copy });
         try {
           // A dropped table reads from Files this model holds, which no spec
           // can carry: the already-open table is handed to the renderer under
@@ -508,6 +602,26 @@ export function createIcebergModel(options = {}) {
     },
     refresh(layerId = state.activeId) {
       return manager.handle(layerId)?.refresh() ?? Promise.resolve();
+    },
+    /**
+     * The local filter over a copy-backed layer: instant, exact, no network.
+     * Throws `COPY_INVALID` on a layer with no copy rather than recording a
+     * filter it cannot apply.
+     */
+    setConditions(conditions, layerId = state.activeId) {
+      manager.handle(layerId)?.setConditions(conditions);
+    },
+    /** Sort what a copy-backed layer draws. Local. */
+    setSort(sort, layerId = state.activeId) {
+      manager.handle(layerId)?.setSort(sort);
+    },
+    /**
+     * Take the copy again under a new definition -- the one network action a
+     * copy-backed layer has after its first fill.
+     * @param {{ area?: object|null, conditions?: readonly object[] }} definition
+     */
+    updateCopy(definition, layerId = state.activeId) {
+      return manager.handle(layerId)?.updateCopy(definition) ?? Promise.resolve();
     },
     /**
      * Frame the map on a layer's whole table, from the bounds its manifests
