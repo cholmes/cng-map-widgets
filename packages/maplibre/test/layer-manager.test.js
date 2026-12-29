@@ -696,6 +696,60 @@ test('an owner that lets go of its top layers keeps its place in the order', asy
   assert.deepEqual(order(), ['first', 'second'], 'declared first, still drawn first');
 });
 
+// --- the `role: 'basemap'` slot --------------------------------------------
+
+test('a basemap entry is pinned to index 0 and reported with its role', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('data'));
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'data']);
+  assert.equal(manager.list()[0].role, 'basemap');
+  assert.ok(!('role' in manager.list()[1]));
+});
+
+test('nothing can displace the basemap from index 0', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(vector('a'));
+  await manager.add(vector('b'));
+  manager.move('sat', 2);                       // the basemap's own move
+  assert.equal(manager.list()[0].id, 'sat');
+  manager.move('b', 0);                         // another entry claiming the bottom
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'b', 'a']);
+  await manager.add(vector('c'), { index: 0 }); // an add claiming the bottom
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'c', 'b', 'a']);
+});
+
+test('a basemap added under existing layers goes beneath them', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('a'));
+  await manager.add(vector('b'));
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'a', 'b']);
+});
+
+test("a basemap entry's deck layer is anchored beneath the whole style", async () => {
+  const map = createFakeMap();                  // basemap layers: background, water, labels
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('scene'));
+  const [sat, scene] = manager.deckLayers();
+  assert.equal(sat.beforeId, 'background');   // the style's FIRST layer
+  assert.equal(scene.beforeId, 'labels');     // the usual anchor, under the labels
+});
+
+test('adding a second basemap replaces the first', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('other'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['other']);
+  assert.equal(manager.list()[0].role, 'basemap');
+});
+
 test('a cog or timeline layer is refused where the browser has no WebGL2', async () => {
   clearDeckModules();
   const had = Object.prototype.hasOwnProperty.call(globalThis, 'document');
