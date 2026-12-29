@@ -65,7 +65,7 @@
 
 <script type="module">
 import { imageryProfile, ImagerySearch, layersFromCollection, preferServerTiles } from '@cngeo/stac';
-import { LayerManager, LayerControl, ImagerySearchControl } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, ImagerySearchControl } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
@@ -147,7 +147,13 @@ try {
   const search = new ImagerySearch(profile);
 
   const manager = new LayerManager(map);
-  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL }), 'top-right');
+  const layers = new LayerControl({ manager, basemapStyleUrl: STYLE_URL });
+  map.addControl(layers, 'top-right');
+  // Bottom-right, not under the panel: the chooser's popover opens upward
+  // (`bottom: 100%`) and the map container clips, so a top-anchored one
+  // would open off the top edge and never be seen.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: layers });
+  map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
   manager.on('error', ({ id, error }) => setStatus(`error: ${error.code} — ${id}: ${error.message}`));
 
   const control = new ImagerySearchControl({ search, manager, time: preset.time });

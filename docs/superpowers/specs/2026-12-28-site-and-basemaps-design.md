@@ -256,15 +256,31 @@ second `add()`: the `iceberg` renderer writes its features onto the plan
 builds its plan once; `pmtiles-vector` re-reads tiles from MapLibre's own
 cache. So the data layers come back without paying for their data again.
 
-Deck-backed layers are the open question. `_onStyleLoad` sets `layers: []` on
-the overlay before rebuilding, and `_syncDeck` then constructs fresh `Layer`
-instances, so deck.gl finalizes the old ones and a `cog`'s tile cache goes
-with them. That would mean a basemap pick re-reads COG tiles on
-`imagery-search`, `seamless-raster` and `raster-demo` — and for the satellite
-basemap itself. **This is an inference from the lifecycle, not a measurement:
-the implementation measures it** (count requests to the COG host across a
-switch) and, if it is real, either accepts it in the note on those demos or
-keeps the deck layers in place across the style load.
+Deck-backed layers were the open question, and this was written expecting the
+worst: `_onStyleLoad` sets `layers: []` on the overlay before rebuilding, and
+`_syncDeck` then constructs fresh `Layer` instances, so deck.gl finalizes the
+old ones and a `cog`'s tile cache should go with them — a basemap pick
+re-reading COG tiles on `imagery-search`, `seamless-raster` and `raster-demo`.
+
+**Measured on 2026-12-29, and it does not happen.** Counting requests to the
+COG's host across a switch on `examples/layers-demo` (its OpenAerialMap `cog`
+layer, both Playwright's `request` event and the page's own Resource Timing,
+which also records cache hits):
+
+| | network requests | resource-timing entries |
+|---|---|---|
+| drawing the scene at zoom 11.8 | 1 | 1 |
+| zooming to 15 (control: the counter does see tile reads) | +4 | +4 |
+| panning and zooming to 16 (same control) | +3 | +3 |
+| **basemap switch to Dark, view unchanged** | **+0** | **+0** |
+| **basemap switch to Paper, view unchanged** | **+0** | **+0** |
+
+The satellite's own COG is the same: 9 requests to `data.source.coop` to draw
+it the first time, then **+0** for switching away to Positron and back again —
+even though that pick removes the layer and adds a fresh one. So a basemap
+switch costs the styles' own tiles and nothing else, there is nothing to note
+on the COG demos' cards, and keeping deck layers in place across the style
+load would buy nothing.
 
 `_rebuild` also skips entries whose status is not `ready`, so a layer that had
 already failed does not come back. All of this is existing `setStyle()`

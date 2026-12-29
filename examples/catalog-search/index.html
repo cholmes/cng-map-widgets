@@ -55,7 +55,7 @@
 <script type="module">
 import { layerSlug } from '@cngeo/spec';
 import { CatalogIndex, layersFromCollection } from '@cngeo/stac';
-import { LayerManager, LayerControl, CatalogSearchControl, catalogAddProvider, urlAddProvider } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, CatalogSearchControl, catalogAddProvider, urlAddProvider } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
@@ -86,7 +86,13 @@ try {
   const control = new CatalogSearchControl({ index, manager, title: 'Portolan registry' });
   map.addControl(control, 'top-left');
   // "Add" in the layer panel leads to the catalog, or takes a URL.
-  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [catalogAddProvider(control), urlAddProvider({ layersFromCollection })] }), 'top-right');
+  const layers = new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [catalogAddProvider(control), urlAddProvider({ layersFromCollection })] });
+  map.addControl(layers, 'top-right');
+  // Bottom-right, not under the panel: the chooser's popover opens upward
+  // (`bottom: 100%`) and the map container clips, so a top-anchored one
+  // would open off the top edge and never be seen.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: layers });
+  map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
 
   await control.ready;
   const state = control.model.state;

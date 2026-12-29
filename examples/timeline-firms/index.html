@@ -46,7 +46,7 @@
 
 <script type="module">
 import { chunksFromTemplate } from '@cngeo/timeline';
-import { LayerManager, LayerControl, TimelineControl, describePmtilesChunk } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, TimelineControl, describePmtilesChunk } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
@@ -106,7 +106,15 @@ try {
   manager.on('error', ({ id, error }) => setStatus(`error: ${error.code} — ${id}: ${error.message}`));
   const control = new TimelineControl({ manager, layer: fires, metricLabel: 'detections', autoplay: params.has('autoplay'), theme: 'dark' });
   map.addControl(control, 'bottom-left');
-  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL }), 'top-right');
+  const layers = new LayerControl({ manager, basemapStyleUrl: STYLE_URL });
+  map.addControl(layers, 'top-right');
+  // Bottom-right even though the deck credits box is already there -- MapLibre
+  // stacks a corner's controls in one column, and the chooser's popover opens
+  // UPWARD (`bottom: 100%`) into the map, which only a bottom corner gives it:
+  // the map container clips, so at top-right the popover would open off the
+  // top edge and never be seen. Bottom-LEFT is the timeline's.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-dark', layerControl: layers });
+  map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
 
   await control.ready;
   const entry = manager.get('fires');

@@ -18,6 +18,8 @@
 // holds them. Two earlier versions of checks here passed while the thing they
 // named was broken; the comments on checks 2 and 6 say how.
 
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from 'playwright';
 
 const port = process.argv[2] ?? '8123';
@@ -385,6 +387,186 @@ const setSlider = (id, value) => row(id).locator('.layer-control-opacity').evalu
   });
   await settle();
   check('after map.setStyle() the stack is back in the same order and state, on the map', runs.every((r) => r.ok), runs.map((r) => `${r.label}: ${r.detail}`).join(' | '));
+}
+
+// --- The basemap chooser --------------------------------------------------------------
+//
+// Nothing else checks `BasemapControl` at all: this package forbids a unit
+// test that builds a DOM for a control (see the comment at the top of
+// iceberg-control.test.js), so these are the only verification the chooser
+// has. Each asserts on the thing itself -- the row elements, MapLibre's own
+// `getLayersOrder()`, the manager's entry -- never on a proxy for it. In
+// particular the satellite check reads the DRAW ORDER and the layer's status,
+// not pixels: a basemap drawing over a hidden layer looks exactly like a
+// basemap drawing correctly, which is how a screenshot missed task 5's
+// z-order regression.
+const BASEMAP_TITLES = ['Positron', 'Paper', 'Bright', 'Dark', 'Satellite'];
+const SATELLITE_NOTE = 'Overview mosaic, sharp to about zoom 9.';
+const basemapRows = () =>
+  page.evaluate(() =>
+    [...document.querySelectorAll('.cng-basemap li[role="menuitemradio"]')].map((li) => ({
+      title: li.querySelector('.cng-basemap-title')?.textContent ?? null,
+      // Read off the ROW, as `li[role="menuitemradio"] .cng-basemap-note`:
+      // the model's status line prints the same sentence while satellite is
+      // current, so searching the control for the text would pass with the
+      // row's own note deleted.
+      note: li.querySelector('.cng-basemap-note')?.textContent ?? null,
+      checked: li.getAttribute('aria-checked'),
+    })),
+  );
+const openChooser = async () => {
+  if (await page.evaluate(() => document.querySelector('.cng-basemap-menu')?.hidden !== false)) await page.click('.cng-basemap-btn');
+};
+/** Pick a basemap the way a person does, then wait on the model -- never a sleep. */
+const pickBasemap = async (title) => {
+  await openChooser();
+  const titles = (await basemapRows()).map((r) => r.title);
+  await page.locator('.cng-basemap li[role="menuitemradio"]').nth(titles.indexOf(title)).click();
+  await page.waitForFunction(() => ['ready', 'failed'].includes(window.DEMO.basemapState().status), undefined, { timeout: 120_000 });
+  await page.evaluate(() => window.DEMO.manager.settled?.());
+  await settle();
+  return page.evaluate(() => window.DEMO.basemapState());
+};
+// MapLibre's own `error` event, which the model races against `style.load`.
+// Collected only so a failure below can say WHAT the map complained about.
+await page.evaluate(() => {
+  window.__mapErrors = [];
+  window.DEMO.map.on('error', (e) => window.__mapErrors.push(e.error?.message ?? String(e.error)));
+});
+const mapErrors = () => page.evaluate(() => window.__mapErrors.slice());
+
+// --- Five rows, the satellite's note among them, and the ARIA skeleton ------------------
+{
+  const collapsed = await page.evaluate(() => {
+    const btn = document.querySelector('.cng-basemap-btn');
+    return { label: btn?.getAttribute('aria-label'), haspopup: btn?.getAttribute('aria-haspopup'), expanded: btn?.getAttribute('aria-expanded') };
+  });
+  await openChooser();
+  const rows = await basemapRows();
+  const shape = await page.evaluate(() => {
+    const root = document.querySelector('.cng-basemap');
+    const menu = root?.querySelector('ul');
+    const box = menu?.getBoundingClientRect();
+    const map = document.querySelector('.maplibregl-map').getBoundingClientRect();
+    return {
+      expanded: root?.querySelector('.cng-basemap-btn')?.getAttribute('aria-expanded'),
+      menuRole: menu?.getAttribute('role'),
+      menuLabel: menu?.getAttribute('aria-label'),
+      // The popover opens UPWARD, and the map container clips: a chooser in a
+      // TOP corner would open off the top edge and never be seen. This is the
+      // check that the corner it was placed in actually works.
+      onScreen: !!box && box.top >= map.top && box.bottom <= map.bottom && box.width > 0,
+    };
+  });
+  const checkedTitles = rows.filter((r) => r.checked === 'true').map((r) => r.title);
+  const notes = rows.filter((r) => r.note !== null);
+  check('the chooser lists five basemaps, and the satellite row carries its zoom note unprompted',
+    collapsed.label === 'Basemap: Positron' && collapsed.haspopup === 'menu' && collapsed.expanded === 'false' && shape.expanded === 'true'
+      && shape.menuRole === 'menu' && shape.menuLabel === 'Basemap' && shape.onScreen
+      && same(rows.map((r) => r.title), BASEMAP_TITLES)
+      && same(checkedTitles, ['Positron'])
+      && notes.length === 1 && notes[0].title === 'Satellite' && notes[0].note === SATELLITE_NOTE,
+    `button named "${collapsed.label}" (aria-haspopup=${collapsed.haspopup}, expanded ${collapsed.expanded}→${shape.expanded}); ` +
+      `<ul role=${shape.menuRole} aria-label="${shape.menuLabel}">, popover inside the map=${shape.onScreen}; ` +
+      `rows ${JSON.stringify(rows.map((r) => r.title))}, checked ${JSON.stringify(checkedTitles)}; ` +
+      `${notes.length} row note(s): ${JSON.stringify(notes.map((r) => `${r.title}: ${r.note}`))}`);
+  await page.keyboard.press('Escape');
+}
+
+// --- Remove and re-add the chooser: its rows come back ----------------------------------
+// `onRemove()` nulling its row cache was a real defect found in review: the
+// rebuild key is a frozen constant, so without that reset a re-add's fresh
+// <ul> is never filled and the popover stays permanently empty.
+{
+  await page.evaluate(() => {
+    const D = window.DEMO;
+    // What React's StrictMode does to an effect: mount, unmount, mount.
+    D.map.removeControl(D.basemapControl);
+    D.map.addControl(D.basemapControl, 'bottom-right');
+    D.map.removeControl(D.basemapControl);
+    D.map.addControl(D.basemapControl, 'bottom-right');
+  });
+  await settle();
+  await openChooser();
+  const rows = await basemapRows();
+  const controls = await page.evaluate(() => document.querySelectorAll('.cng-basemap').length);
+  check('removing and re-adding the chooser twice in a row leaves one control that still lists five rows',
+    controls === 1 && same(rows.map((r) => r.title), BASEMAP_TITLES) && rows.filter((r) => r.note !== null).length === 1,
+    `${controls} chooser(s), rows ${JSON.stringify(rows.map((r) => r.title))}`);
+  await page.keyboard.press('Escape');
+}
+
+// --- Picking satellite draws its imagery beneath every layer of the hybrid style --------
+let satelliteDrew = false;
+{
+  const before = (await mapErrors()).length;
+  const model = await pickBasemap('Satellite');
+  const s = await state();
+  const slots = await page.evaluate(() => window.DEMO.deckSlots());
+  const order = await page.evaluate(() => window.DEMO.layersOrder());
+  const entry = s.list.find((e) => e.role === 'basemap');
+  const basemapSlot = slots.find((l) => l.id.includes('cng-basemap-imagery'));
+  const dataSlot = slots.find((l) => l.id === `cng-layer-${ids.imagery}`);
+  // "Beneath the hybrid overlay" is exactly this: its deck group is the FIRST
+  // thing MapLibre draws, directly below the style's own first layer -- and
+  // the demo's own COG still draws above it, where the stack puts it.
+  const beneath = !!basemapSlot && basemapSlot.groupAt === 0 && basemapSlot.beforeAt === 1 && order[0] === `deck-maplibre-layer-group-before:${basemapSlot.beforeId}`;
+  satelliteDrew = model.status === 'ready' && entry?.status === 'ready' && beneath;
+  const newErrors = (await mapErrors()).slice(before);
+  check('picking satellite draws imagery beneath the hybrid overlay', satelliteDrew && !!dataSlot && dataSlot.groupAt > basemapSlot?.groupAt,
+    `model ${model.status}${model.error ? ` (${model.error})` : ''}; entry ${entry ? `${entry.kind}/${entry.status}` : 'MISSING'}; ` +
+      `its deck group at ${basemapSlot?.groupAt ?? '-'} of ${order.length}, directly below "${basemapSlot?.beforeId ?? '-'}" at ${basemapSlot?.beforeAt ?? '-'}; ` +
+      `the demo's own COG at ${dataSlot?.groupAt ?? '-'}; map errors during the switch: ${newErrors.length ? JSON.stringify(newErrors) : 'none'}`);
+  const shot = path.join(os.tmpdir(), 'layers-demo-satellite.png');
+  await page.screenshot({ path: shot });
+  console.log(`      (screenshot of the satellite basemap: ${shot})`);
+}
+
+// --- The satellite is not a row anyone can remove ---------------------------------------
+{
+  const rows = (await rowIds()).filter((r) => r !== 'Background');
+  const inManager = (await state()).list.some((e) => e.role === 'basemap');
+  check('the satellite layer is not a removable row in the layer panel', inManager === satelliteDrew && !rows.includes('cng-basemap-imagery'),
+    `panel rows ${JSON.stringify(rows)}; the manager ${inManager ? 'does' : 'does not'} hold a role:'basemap' entry`);
+}
+
+// --- Switching back to a style with no imagery removes it --------------------------------
+{
+  const model = await pickBasemap('Positron');
+  const s = await state();
+  const order = await page.evaluate(() => window.DEMO.layersOrder());
+  const slots = await page.evaluate(() => window.DEMO.deckSlots());
+  const data = s.list.filter((e) => e.role !== 'basemap');
+  check('switching back to a style with no imagery removes the satellite layer',
+    model.status === 'ready' && model.current === 'portolan-positron' && !s.list.some((e) => e.role === 'basemap')
+      && !slots.some((l) => l.id.includes('cng-basemap-imagery')) && !order[0].startsWith('deck-maplibre-layer-group-before:')
+      && data.length === 3 && data.every((e) => e.status === 'ready') && s.orderMatches,
+    `model ${model.status}/${model.current}; ${s.list.filter((e) => e.role === 'basemap').length} basemap entries left, ` +
+      `${slots.length} deck layer(s) (${slots.map((l) => l.id).join(', ')}); order[0]="${order[0]}"; ` +
+      `${data.length} data layers, ${data.filter((e) => e.status === 'ready').length} ready; real order ${s.orderMatches ? 'ok' : s.orderWhy}`);
+}
+
+// --- The panel regroups the new style's layers into its one Background row ----------------
+// Task 3 wired `setBasemapStyleUrl` and verified the four directed steps
+// against the pinned panel bundle; whether the PANEL then re-renders its rows
+// could only be answered here. What this discriminates: a propagated url whose
+// rows are never rebuilt. Positron has 16 layers hybrid does not (`background`,
+// `buildings`, `earth`, `landuse_*`, `water`), so a panel still grouping by the
+// hybrid id list would show each of them as its own row. What it canNOT
+// discriminate, and no check on this page can: `setBasemapStyleUrl` never
+// propagating at all -- hybrid's ids are a strict SUBSET of positron's, and the
+// panel was built with positron's url, so a stale list is the right answer for
+// the state this check runs in.
+{
+  const rows = await rowIds();
+  // Compared with `manager.list()`, not with a written-down order: check 10
+  // moved a layer to the top, so the stack is no longer the one the page set up.
+  const matches = await rowsMatchList();
+  const styleLayers = await page.evaluate(() => window.DEMO.map.getStyle().layers.length);
+  check('after a round trip through satellite the panel still groups the basemap into one row',
+    satelliteDrew && matches.ok && rows.length === matches.list.length + 1 && rows.includes('Background'),
+    `${styleLayers} style layers on the map, panel rows ${JSON.stringify(rows)}, layers ${JSON.stringify(matches.list)}` +
+      (satelliteDrew ? '' : ' — the satellite pick above never reached ready, so nothing put the hybrid id list in the panel to begin with'));
 }
 
 // --- Remove and re-add the control quickly: still one panel --------------------------

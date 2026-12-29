@@ -58,7 +58,7 @@
 <script type="module">
 import { layerSlug } from '@cngeo/spec';
 import { layersFromCollection } from '@cngeo/stac';
-import { LayerManager, LayerControl, urlAddProvider, addFromUrl } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, urlAddProvider, addFromUrl } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
@@ -111,6 +111,15 @@ try {
   const deps = { layersFromCollection };
   const control = new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [urlAddProvider(deps)] });
   map.addControl(control, 'top-right');
+
+  // The chooser goes bottom-right, not under the panel at top-right: its
+  // popover is anchored `bottom: 100%` (it opens UPWARD), and the map
+  // container is `overflow: hidden`, so a top-anchored chooser would open
+  // off the top edge and be clipped away entirely. The corner already holds
+  // the attribution boxes, which MapLibre stacks in the same column.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: control });
+  const basemapControl = new BasemapControl({ model: basemaps });
+  map.addControl(basemapControl, 'bottom-right');
 
   manager.on('error', ({ id, error }) => setStatus(`error: ${error.code} — ${id}: ${error.message}`));
 
@@ -181,7 +190,13 @@ try {
   const orderCheck = () => {
     const order = map.getLayersOrder();
     const firstLabel = order.find((id) => !id.startsWith('cng-layer-') && !id.startsWith(DECK_GROUP) && map.getLayer(id)?.type === 'symbol');
-    const list = manager.list();
+    // A `role: 'basemap'` entry is deliberately NOT in this walk: the manager
+    // pins it below the whole stack AND below the style's first layer, which
+    // is a different rule from the one every data layer follows (just under
+    // the nearest style layer above it, or under the labels). Checking it
+    // here would report that rule as a violation; verify.mjs asserts the
+    // satellite's own slot directly instead, off `deckSlots()`.
+    const list = manager.list().filter((entry) => entry.role !== 'basemap');
     const ownLayers = (entry) => {
       const prefix = `cng-layer-${layerSlug(entry.id)}`;
       return order.filter((id) => id === prefix || id.startsWith(`${prefix}--`));
@@ -217,7 +232,27 @@ try {
 
   window.DEMO = {
     map, manager, control, settle, grab,
+    basemaps, basemapControl,
     styleUrl: STYLE_URL,
+    /** The chooser's own state, for a check to wait on instead of sleeping. */
+    basemapState: () => ({ ...basemaps.state, error: basemaps.state.error?.message ?? null }),
+    /**
+     * Where each deck.gl layer is drawn, as MapLibre's own `getLayersOrder()`
+     * has it -- the satellite basemap is a deck-drawn COG, so "it is beneath
+     * every layer of the hybrid style" is a statement about this order and
+     * nothing else.
+     */
+    deckSlots: () => {
+      const order = map.getLayersOrder();
+      return manager.deckLayers().map((l) => ({
+        id: l.id,
+        beforeId: l.props.beforeId,
+        groupAt: order.indexOf(`${DECK_GROUP}${l.props.beforeId}`),
+        beforeAt: order.indexOf(l.props.beforeId),
+      }));
+    },
+    /** MapLibre's real order, whole, so a check can name index 0 itself. */
+    layersOrder: () => map.getLayersOrder(),
     ids: { imagery: IMAGERY.id, parishes: parishes.id, aoi: AOI.id },
     bbox: { imagery: IMAGERY.bbox, aoi: AOI.bbox },
     slug: layerSlug,
@@ -247,7 +282,7 @@ try {
     snapshot() {
       const order = orderCheck();
       return {
-        list: manager.list().map((e) => ({ id: e.id, title: e.title, kind: e.kind, status: e.status, visible: e.visible, opacity: e.opacity, note: e.note ?? null, error: e.error?.message ?? null })),
+        list: manager.list().map((e) => ({ id: e.id, title: e.title, kind: e.kind, status: e.status, visible: e.visible, opacity: e.opacity, role: e.role ?? null, note: e.note ?? null, error: e.error?.message ?? null })),
         deck: deckLayers(),
         ours: map.getLayersOrder().filter((id) => id.startsWith('cng-layer-') || id.startsWith(DECK_GROUP)),
         orderMatches: order.ok,

@@ -64,7 +64,7 @@
 <script type="module">
 import { layerSlug } from '@cngeo/spec';
 import { layersFromCollection } from '@cngeo/stac';
-import { LayerManager, LayerControl, IcebergControl, icebergAddProvider, urlAddProvider } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, IcebergControl, icebergAddProvider, urlAddProvider } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text, bad = false) => {
@@ -121,7 +121,13 @@ try {
   map.addControl(iceberg, 'top-left');
   // The layer panel's "Add" button leads to the Iceberg panel, beside the
   // plain URL provider.
-  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [icebergAddProvider(iceberg), urlAddProvider({ layersFromCollection })] }), 'top-right');
+  const layers = new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [icebergAddProvider(iceberg), urlAddProvider({ layersFromCollection })] });
+  map.addControl(layers, 'top-right');
+  // Bottom-right, not under the panel: the chooser's popover opens upward
+  // (`bottom: 100%`) and the map container clips, so a top-anchored one
+  // would open off the top edge and never be seen.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: layers });
+  map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
 
   manager.on('error', ({ id, error }) => {
     errors.push({ code: error.code, message: error.message, id });
