@@ -74,7 +74,7 @@ each runnable as written:
 - 3 — a `DownloadRequest` per dataset kind: one Parquet file, hive-partitioned, STAC-GeoParquet, an explicit file list, raw passthrough
 - 4 — running a download: the estimate, the per-format ceiling, and the override
 - 5 — an uploaded `Area`, interchangeable with a searched one
-- 6 — a layer stack, from STAC or by hand
+- 6 — a layer stack, from STAC or by hand, and the basemap chooser over it
 - 7 — imagery search over STAC-GeoParquet
 - 8 — catalog search over a `collections.parquet`
 - 9 — a timeline over chunks of any size
@@ -130,7 +130,10 @@ Basemaps, keyless and CORS-open. Twelve styles, all at
 https://tiles.portolan-sdi.org/basemaps/ — seven `portolan-*` (`positron`, `light`, `paper`,
 `bright`, `dark`, `hybrid`, `paper-hybrid`) and five `protomaps-*` (`light`, `dark`, `white`,
 `black`, `grayscale`). The two hybrids ship no imagery of their own: they are overlays meant
-to draw over a satellite layer.
+to draw over a satellite layer. `@cngeo/maplibre` offers five of the twelve through
+`createBasemapModel` and `BasemapControl` (`PORTOLAN_BASEMAPS`): Positron, Paper, Bright, Dark,
+and a Satellite that pairs `portolan-hybrid` with a pinned quarter of the Sentinel-2 cloudless
+mosaic. Add a descriptor of your own to offer any of the rest.
 
 - https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json
 

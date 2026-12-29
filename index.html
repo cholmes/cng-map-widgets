@@ -434,8 +434,8 @@
           One stack, three kinds of layer: a satellite image read straight from object storage and
           reprojected in the browser, vector tiles drawn with their collection's own style, and a
           GeoJSON box. The panel toggles, fades, reorders and removes them, and takes a pasted URL.
-          <strong>This is also where the basemap chooser is shown</strong> — pick Positron, Paper,
-          Bright, Dark or Satellite, the last of those drawn from a published Sentinel-2 mosaic.
+          The basemap chooser is here too: pick Positron, Paper, Bright, Dark or Satellite, the
+          last of those drawn from a published Sentinel-2 mosaic.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/maplibre</span>
@@ -623,10 +623,10 @@
   <div class="panel agents">
     <h3>Point it at these two files</h3>
     <p>
-      <a href="llms.txt"><code>llms.txt</code></a> is the map: what each package is, the import
-      map, which live catalogs and tables you can read today, and where every recipe lives.
+      <a href="llms.txt"><code>llms.txt</code></a> says what is here: what each package is, the
+      import map, which live catalogs and tables you can read today, and where every recipe lives.
       <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
-      is the territory: ten executable recipes, the manifest contract, and a list of pitfalls
+      is the long version: ten executable recipes, the manifest contract, and a list of pitfalls
       ordered by how badly they bite. Every snippet in it is run against live data by
       <code>docs/verify-snippets.mjs</code>, so it does not drift.
     </p>
