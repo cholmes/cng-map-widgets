@@ -198,8 +198,8 @@ a timeline needs its line and fails *then*, not at load, without it.
 Do **not** add `hyparquet` to that map. The packages `import()` it themselves
 from pinned, exact-version CDN URLs (`src/cdn.js` in each).
 
-[The landing page](https://cholmes.github.io/cng-map-widgets/) has a complete
-single-file example built on exactly this.
+[The developer setup page](https://cholmes.github.io/cng-map-widgets/developers.html)
+has a complete single-file example built on exactly this.
 
 ### 2. Pinned, via jsDelivr
 
@@ -360,8 +360,10 @@ under `packages/` is work in flight and gets a row here once it has one.
 ## Examples
 
 Fifteen working demos, every one driven by a Playwright script against live
-data. Open [`examples/index.html`](examples/index.html) for the gallery with
-screenshots and readable source.
+data. [The site's landing page](https://cholmes.github.io/cng-map-widgets/)
+is the catalogue: the same demos grouped by what the widget does, each with a
+screenshot. Every demo is a single static HTML file, so opening one and
+reading it is the source tour.
 
 | demo | what it shows |
 |---|---|
@@ -374,7 +376,7 @@ screenshots and readable source.
 | [`raster-demo`](examples/raster-demo/) | The same `Area`, pointed at pixels: open a remote Sentinel-2 COG or STAC item, see its size/dtype/CRS/overviews/bands from one header read, pick bands, and save a clipped GeoTIFF. |
 | [`layers-demo`](examples/layers-demo/) | The layer stack: a STAC collection drawn with its own style, a COG and a GeoJSON layer in one ordered list, with a panel to toggle, fade, reorder, remove and add by URL. |
 | [`imagery-search`](examples/imagery-search/) | One search panel over three collections that agree on almost nothing — Sentinel-2, NAIP, OpenAerialMap — with footprints, thumbnails and "Add to map". |
-| [`catalog-search`](examples/catalog-search/) | The Portolan registry's 6,941 collections, searched as you type by text, map area and licence; a result becomes a layer. |
+| [`catalog-search`](examples/catalog-search/) | A registry's collections, searched as you type by text, map area and licence; a result becomes a layer. The Portolan registry's `v0.1/collections.parquet` returns 404 as of 2026-12-29, so the demo needs `?index=<url of another collections.parquet>` until that is republished. |
 | [`timeline-firms`](examples/timeline-firms/) | Twenty-six years of fire detections as 29 chunks (yearly, a rolling week, a monthly overview): a histogram, a selection, play / pause. |
 | [`parquet-query`](examples/parquet-query/) | Build a query over a published GeoParquet or stac-geoparquet file and run it with no query server: conditions compile to the one structured predicate model, prune row groups from the file's own statistics, and land in a table and on the map. |
 | [`seamless-raster`](examples/seamless-raster/) | A whole raster collection as one map: an overview COG at low zoom, footprints read from the item mirror's bbox covering, the items' own GeoTIFFs at full resolution with a link to each scene — or, where the tile service publishes a mosaic for the collection, one XYZ source that is already seamless. |

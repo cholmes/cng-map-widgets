@@ -25,7 +25,7 @@
  * attachDropTarget, the File System Access sinks, the layer, imagery, catalog
  * and timeline controls) cannot run here. Those
  * are verified by the Playwright scripts under examples/: see
- * examples/index.html's "Verifying them yourself" table.
+ * developers.html's "Verifying the demos" table.
  *
  * Why `setHyparquetModules` appears at the top of every group: in a browser
  * the @cngeo packages load hyparquet by `import()`-ing a pinned absolute CDN

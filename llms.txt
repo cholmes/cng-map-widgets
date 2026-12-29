@@ -125,9 +125,14 @@ Iceberg tables (format version 3, seven of them under one catalog):
 
 - https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json
 
-Basemaps, keyless and CORS-open, twelve styles:
+Basemaps, keyless and CORS-open. Twelve styles, all at
+`https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, listed at
+https://tiles.portolan-sdi.org/basemaps/ — seven `portolan-*` (`positron`, `light`, `paper`,
+`bright`, `dark`, `hybrid`, `paper-hybrid`) and five `protomaps-*` (`light`, `dark`, `white`,
+`black`, `grayscale`). The two hybrids ship no imagery of their own: they are overlays meant
+to draw over a satellite layer.
 
-- https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json (and `-paper`, `-bright`, `-dark`, `-hybrid`, plus five `protomaps-*`)
+- https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json
 
 ## Also worth reading
 

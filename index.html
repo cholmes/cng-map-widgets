@@ -95,6 +95,11 @@
   }
   main section + section { margin-top: 44px; }
   .group-note { color: var(--muted); margin: 0 0 18px; font-size: 14px; max-width: 72ch; }
+  .source-hint {
+    margin: 0 0 30px; padding: 10px 14px; font-size: 13.5px; color: var(--muted);
+    background: var(--tint); border: 1px solid var(--tint-line); border-radius: 7px;
+    max-width: none;
+  }
   p { max-width: 74ch; }
 
   /* ---- cards ---------------------------------------------------------- */
@@ -191,7 +196,10 @@
          and the same Portolan basemap every demo now draws on. -->
     <div class="hero">
       <div id="hero-map"></div>
-      <div id="hero-status">Loading the map…</div>
+      <!-- A live region: this line is rewritten from script as the index
+           loads and as a result is selected, so a screen reader has to be
+           told, the way the demos' own status lines are. -->
+      <div id="hero-status" role="status" aria-live="polite">Loading the map…</div>
     </div>
 
     <div class="status-note">
@@ -255,6 +263,15 @@
 
 <main>
 
+<!-- This replaces the "View source" dialog the old gallery carried. The
+     demos are plain static files, so the browser's own view-source is the
+     whole feature; what a reader needs is to be told that, once, where the
+     cards are. -->
+<p class="source-hint">
+  Fifteen demos, each one static HTML file you can read. Open a demo, then view source in
+  your browser — nothing is bundled or minified, and the comments explain the choices.
+</p>
+
 <section id="find-an-area">
   <h2>Find an area</h2>
   <p class="group-note">
@@ -269,7 +286,7 @@
       <div class="body">
         <h3><a href="examples/quickstart/index.html">quickstart</a></h3>
         <p>
-          The whole idea in one 90-line file: an import map, one <code>Geocoder</code> over the
+          The whole idea in one file: an import map, one <code>Geocoder</code> over the
           live geoBoundaries gazetteer of 52,398 names, one <code>GeocoderControl</code>. Type
           “contra costa”, get an outline.
         </p>
@@ -616,8 +633,9 @@
     <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
 points to, then build me a page that &lt;what you want&gt;.</code></pre>
     <p style="margin-top:14px">
-      Each demo is one static HTML file with its own comments, so fetching a demo's URL gives
-      your agent a working page to copy. <code>examples/quickstart/index.html</code> is the
+      Each demo is one static HTML file with its own comments: view source in your browser to
+      read one, or fetch its URL to hand your agent a working page to copy.
+      <code>examples/quickstart/index.html</code> is the
       smallest; <code>examples/layers-demo/index.html</code> is the one that shows the layer
       stack, the panel and the basemap chooser together.
     </p>
