@@ -339,6 +339,27 @@ test('a select superseded while its IMAGERY is still adding never writes to the 
   await retry;
 });
 
+test('destroy() mid-switch drops the style.load listener, not just the writes', async () => {
+  // `destroyed = true` already made every `stale()` check true, so nothing
+  // was ever written after a `destroy()`. What stayed behind was the wait
+  // itself: the `style.load` listener and the `STYLE_LOAD_SAFETY_MS` timer
+  // were torn down only inside the promise's own `finish()`, so a model
+  // destroyed during a pick held both for up to a minute. `timer.unref()`
+  // covers Node; a browser has no equivalent.
+  const { map, model } = setup({ initial: 'portolan-positron' });
+  globalThis.fetch = async (url) => okResponse(url);
+  // The manager keeps a `style.load` listener of its own, so what this
+  // measures is the model's one: the delta either side of the pick.
+  const base = map.listenerCount('style.load');
+  const pending = model.select('portolan-dark');
+  await flush();
+  assert.equal(map.listenerCount('style.load'), base + 1, 'the wait is attached');
+  model.destroy();
+  assert.equal(map.listenerCount('style.load'), base, 'and destroy() drops it');
+  const state = await pending;
+  assert.equal(state.current, 'portolan-positron', 'the abandoned pick still wrote nothing');
+});
+
 test('re-selecting the already-current basemap is a no-op', async () => {
   // The imagery layer this model adds always carries the same fixed id
   // (`cng-basemap-imagery`), and `LayerManager.add()`'s duplicate-id guard

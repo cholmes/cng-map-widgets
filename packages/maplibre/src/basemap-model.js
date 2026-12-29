@@ -133,6 +133,12 @@ export function createBasemapModel(options = {}) {
    *  drops instead of writing to `state` -- the same pattern `createIcebergModel.resolve()` uses
    *  with its `AbortController`, except there is no fetch here to abort, only stale writes to stop. */
   let token = 0;
+  /** Tears down the in-flight `style.load` wait, if there is one: set while that promise is
+   *  pending, cleared when it settles. `destroy()` calls it, because `destroyed = true` only
+   *  stops the WRITES -- the listener and the safety timer would otherwise stay attached for up
+   *  to `STYLE_LOAD_SAFETY_MS` on a model destroyed mid-switch (`timer.unref()` covers Node; a
+   *  browser has no equivalent). */
+  let abandonStyleWait = null;
 
   const byId = (id) => basemaps.find((b) => b.id === id);
   const initial = options.initial ?? null;
@@ -264,11 +270,13 @@ export function createBasemapModel(options = {}) {
           settled = true;
           clearTimeout(timer);
           map.off('style.load', onLoad);
+          abandonStyleWait = null;
           resolve(ok);
         };
         const onLoad = () => finish(true);
         const timer = setTimeout(() => finish(false), STYLE_LOAD_SAFETY_MS);
         if (typeof timer.unref === 'function') timer.unref();
+        abandonStyleWait = () => finish(false);
         map.on('style.load', onLoad);
         map.setStyle(style);
       });
@@ -337,6 +345,10 @@ export function createBasemapModel(options = {}) {
     destroy() {
       destroyed = true;
       listeners.clear();
+      // Drops the `style.load` listener and the safety timer a switch in
+      // flight still holds. The wait resolves `false`, which the `stale()`
+      // check right after it swallows -- nothing is written either way.
+      abandonStyleWait?.();
     },
   };
 }
