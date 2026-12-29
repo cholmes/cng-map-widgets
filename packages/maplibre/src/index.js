@@ -56,6 +56,7 @@ export { icebergAddProvider } from './add-providers.js';
 export { loadIcebergReader, setIcebergModules, clearIcebergModules, ICEBERG_REQUIRED_EXPORTS } from './iceberg-loader.js';
 export { icebergRenderer, provideIcebergTable, providedIcebergTable, viewBbox, readOptionsFrom, sampleNote, DEFAULT_MAX_FEATURES, VIEW_DEBOUNCE_MS } from './renderers/iceberg.js';
 export { createTimelineModel, timelineStatusOf, presetsFor, inputsFor, selectionTotal, notLoadedBuckets } from './timeline-model.js';
+export { createBasemapModel, basemapStatusOf, PORTOLAN_BASEMAPS } from './basemap-model.js';
 export {
   DECK_BUNDLE_URL,
   DECK_REQUIRED_EXPORTS,

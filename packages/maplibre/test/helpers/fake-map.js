@@ -130,6 +130,20 @@ export function createFakeMap(options = {}) {
     },
     listenerCount: (event) => handlers.get(event)?.size ?? 0,
 
+    /**
+     * `map.setStyle(url)` is fire-and-forget: the real MapLibre does not
+     * resolve a promise when the new style is ready, it fires `style.load`
+     * later. Record the url so a test can assert on it, but do NOT fire the
+     * event here -- `simulateSetStyle()` below is the one way a test says
+     * the new style actually arrived, which is what keeps a superseded
+     * `select()` (basemap-model.test.js) drivable: a test can call
+     * `setStyle()`, let more than one pick race, and only then decide which
+     * one "wins" by firing the event.
+     */
+    setStyle(url) {
+      map.styleUrl = url;
+      log('setStyle', url);
+    },
     /** What `map.setStyle()` does: every added source and layer is gone; the basemap is back. */
     simulateSetStyle() {
       layers = basemap.map((l) => ({ ...l, paint: { ...l.paint }, layout: { ...l.layout } }));
