@@ -19,23 +19,25 @@
 // error page (a proxy or a misconfigured host in front of
 // `tiles.portolan-sdi.org`) into an ordinary failure instead of a
 // `style.load` that would never fire -- and it saves MapLibre a second
-// download of the same document. The wait for `style.load` afterwards is
-// raced against `error` and a backstop timeout, so a style that is accepted
-// here but still fails to apply can never leave `select()` unsettled.
+// download of the same document. By the time `setStyle()` runs, `style` is
+// already a parsed object, so the wait for `style.load` afterwards is
+// raced only against a backstop timeout, not MapLibre's generic `error`
+// event -- see that race, in `select()` below, for why.
 
 import { CngError, LAYER_SPEC } from '@cngeo/spec';
 
 const STYLE_BASE = 'https://tiles.portolan-sdi.org/basemaps/styles';
 
 /**
- * How long `select()` waits for `style.load` (or `error`) after calling
- * `map.setStyle()` before giving up on its own. MapLibre fires one of the
- * two in every version this has been checked against, so this is a
- * backstop for the unobserved case, not the primary signal -- which is why
- * it is minutes, not seconds: a slow tile host should not turn into a
- * reported failure while the real load is still in flight.
+ * How long `select()` waits for `style.load` after calling `map.setStyle()`
+ * before giving up on its own. This is the ONLY other way the wait settles:
+ * MapLibre's generic `error` event is deliberately not raced against it
+ * (see `select()`'s comment on that race for why), so this is a backstop
+ * for a `style.load` that never arrives at all, not a primary signal --
+ * which is why it is minutes, not seconds: a slow tile host should not turn
+ * into a reported failure while the real load is still in flight.
  */
-const STYLE_LOAD_SAFETY_MS = 60_000;
+export const STYLE_LOAD_SAFETY_MS = 60_000;
 
 /**
  * The id every basemap's imagery layer is added under. Fixed, not derived
@@ -234,13 +236,27 @@ export function createBasemapModel(options = {}) {
       const outgoing = manager.list().find((entry) => entry.role === 'basemap');
       if (outgoing) manager.remove(outgoing.id);
 
-      // `setStyle()` fires `style.load` on success or `error` if the parsed
-      // document still cannot be applied (a field MapLibre requires but the
-      // JSON parse above cannot catch). Either settles this wait; the
-      // timeout is a backstop for the case where MapLibre fires neither --
-      // without it, and without the `error` listener, this promise could be
-      // left unsettled for the life of the page, pinning `status` at
-      // `'loading'` forever.
+      // `setStyle()` fires `style.load` once the style is applied. It can
+      // ALSO fire MapLibre's generic `error` event for something that has
+      // nothing to do with whether THIS style applies -- deck.gl's overlay
+      // raises one ("Cannot add layer deck-maplibre-layer-group-before:...
+      // before non-existing layer") while re-adding itself during a style
+      // swap, and `style.load` still follows moments later. An earlier
+      // version of this code raced `style.load` against that `error` event
+      // too and treated it as "could not be applied", which is why a COLD
+      // pick of the satellite basemap -- the only descriptor with a
+      // deck-drawn layer -- reported `failed` about 8 times out of 11 even
+      // though the style was genuinely on the map by the time `select()`
+      // reported it. Listening for `error` here is not needed to avoid a
+      // hang: `style` above is already a fetched, parsed JSON object, so
+      // the failure modes that listener was once added to catch -- a fetch
+      // error, a non-OK response, an HTML body that will not parse as JSON
+      // -- are all already caught above, before `setStyle()` is ever
+      // called, and none of them can surface as a MapLibre `error` event.
+      // What is left is the timeout below: a pure backstop for a
+      // `style.load` that never arrives for some other reason. If that ever
+      // happens, this still resolves `false` rather than hanging forever --
+      // just after `STYLE_LOAD_SAFETY_MS`, not immediately.
       const loaded = await new Promise((resolve) => {
         let settled = false;
         const finish = (ok) => {
@@ -248,15 +264,12 @@ export function createBasemapModel(options = {}) {
           settled = true;
           clearTimeout(timer);
           map.off('style.load', onLoad);
-          map.off('error', onError);
           resolve(ok);
         };
         const onLoad = () => finish(true);
-        const onError = () => finish(false);
         const timer = setTimeout(() => finish(false), STYLE_LOAD_SAFETY_MS);
         if (typeof timer.unref === 'function') timer.unref();
         map.on('style.load', onLoad);
-        map.on('error', onError);
         map.setStyle(style);
       });
       if (stale()) return modelState();

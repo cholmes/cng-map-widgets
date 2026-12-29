@@ -1,7 +1,7 @@
-import { test, beforeEach, afterEach } from 'node:test';
+import { test, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { CngError } from '@cngeo/spec';
-import { createBasemapModel, basemapStatusOf, PORTOLAN_BASEMAPS } from '../src/basemap-model.js';
+import { createBasemapModel, basemapStatusOf, PORTOLAN_BASEMAPS, STYLE_LOAD_SAFETY_MS } from '../src/basemap-model.js';
 import { LayerManager } from '../src/layer-manager.js';
 import { DECK_REQUIRED_EXPORTS, setDeckModules, clearDeckModules } from '../src/deck-loader.js';
 import { createFakeMap, fakeDeckModules } from './helpers/fake-map.js';
@@ -134,22 +134,51 @@ test('a style that answers 200 with an HTML error page is treated as a failure, 
   );
 });
 
-test('a style that is accepted but fires error instead of style.load reports failed, not a hang', async () => {
-  // REVIEW FOCUS 1 (fix round 1): a syntactically valid style document that
-  // MapLibre still cannot apply (a missing required field, for instance)
-  // fires `error`, never `style.load`. Without a listener for it, the
-  // promise `select()` awaits after `setStyle()` would never settle, and
-  // `status` would stay 'loading' for the life of the page.
+test('a generic `error` event during a style swap does not fail the pick -- only `style.load` (or the timeout) does', async () => {
+  // Pins the real defect (fix round 2): a cold pick of the satellite
+  // basemap failed about 8 times out of 11, even though the style was
+  // genuinely on the map, because deck.gl's overlay raises a benign MapLibre
+  // `error` event ("Cannot add layer deck-maplibre-layer-group-before:...
+  // before non-existing layer") while re-adding itself during the swap, and
+  // an earlier version of this code treated ANY `error` event as "could not
+  // be applied" and failed the pick outright -- before `style.load`, which
+  // still followed moments later, ever got a chance to resolve it the right
+  // way. `style` is already a fetched, parsed JSON object by the time
+  // `setStyle()` is called, so nothing about the fetch/parse failure modes
+  // this listener was originally added for can surface as this event; it is
+  // just noise `select()` must not react to.
   const { map, model } = setup({ initial: 'portolan-positron' });
   globalThis.fetch = async (url) => okResponse(url);
   const pending = model.select('portolan-dark');
   await flush();
-  assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'), 'setStyle was reached -- the failure is in applying it, not fetching it');
-  map.fire('error', { error: new Error('style failed to apply') });
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'), 'setStyle was reached');
+  map.fire('error', { error: new Error('Cannot add layer deck-maplibre-layer-group-before:cng-layer-0 before non-existing layer') });
+  map.simulateSetStyle();
   const state = await pending;
-  assert.equal(state.status, 'failed');
-  assert.equal(state.current, 'portolan-positron');
-  assert.ok(state.error instanceof CngError);
+  assert.equal(state.status, 'ready');
+  assert.equal(state.current, 'portolan-dark');
+});
+
+test('a style accepted by setStyle but for which style.load (and no error) ever fires times out as failed, not an unsettled promise', async () => {
+  // The timeout is now the ONLY backstop for a `style.load` that never
+  // arrives -- there is no longer an `error` listener to fall back on --
+  // so it needs its own coverage. `mock.timers` fast-forwards past
+  // `STYLE_LOAD_SAFETY_MS` without the test itself waiting a minute.
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const { map, model } = setup({ initial: 'portolan-positron' });
+    globalThis.fetch = async (url) => okResponse(url);
+    const pending = model.select('portolan-dark');
+    await flush();
+    assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'), 'setStyle was reached -- the failure is the timeout backstop, not the fetch');
+    mock.timers.tick(STYLE_LOAD_SAFETY_MS);
+    const state = await pending;
+    assert.equal(state.status, 'failed');
+    assert.equal(state.current, 'portolan-positron');
+    assert.ok(state.error instanceof CngError);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test('picking satellite adds its imagery with role basemap, and the credit is exact', async () => {
