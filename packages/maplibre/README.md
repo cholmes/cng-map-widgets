@@ -930,7 +930,7 @@ layers). `pmtilesChunkFormat()` is exported as the example.
 An Apache Iceberg table on the map, and a panel to open one and travel
 through its snapshots. Working example:
 [`examples/iceberg-viewer`](../../examples/iceberg-viewer/index.html), checked
-against the live iceberg-go fixtures by its `verify.mjs` (51 checks).
+against live Iceberg tables by its `verify.mjs` (55 checks).
 
 ```js
 import { LayerManager, LayerControl, IcebergControl, icebergAddProvider } from '@cngeo/maplibre';

@@ -307,6 +307,54 @@ try {
     for (const l of drawn) await page.evaluate((id) => window.DEMO.manager.remove(id), l.id);
   }
 
+  // --- 5c. An Iceberg REST catalog, served as static files -----------------
+  // Not STAC at all: the testbed's hydrography group is also reachable
+  // through a tree of JSON files answering the REST protocol's read
+  // endpoints. No service runs, and no credentials are sent.
+  {
+    await page.evaluate((url) => window.DEMO.open(url), `${TESTBED}/hydrography/iceberg-rest/v1/config`);
+    const state = await until(() => {
+      const s = window.DEMO.model();
+      return s.status === 'resolved' || s.status === 'error' ? s : null;
+    }, { what: 'the REST catalog', timeout: 120_000 });
+    check('a static Iceberg REST catalog lists its tables', state.status === 'resolved' && state.kind === 'rest-catalog' && state.tables.length >= 15,
+      `${state.tables.length} tables, ${state.skipped.length} skipped (${state.error?.message ?? 'no error'})`);
+    const [first] = state.tables;
+    check('a REST table is named for its identifier and opens at its metadata-location',
+      Boolean(first) && /^nhdplus_hr\./.test(first.title) && /\.metadata\.json$/.test(first.url) && first.rowCount > 0,
+      first ? `${first.title}: ${first.rowCount} rows, ${first.url.split('/').slice(-3).join('/')}` : 'no tables');
+
+    // And one of them draws. nhdplus_sink is 29,270 points in EPSG:4269.
+    const sink = state.tables.find((t) => t.title.includes('nhdplus_sink'));
+    await page.evaluate(() => window.DEMO.map.jumpTo({ center: [-120, 37.5], zoom: 5 }));
+    await page.evaluate(async (url) => {
+      window.DEMO.iceberg.model.toggle(url);
+      await window.DEMO.iceberg.model.add();
+    }, sink.url);
+    const drew = await until(() => {
+      const [layer] = window.DEMO.layers();
+      if (!layer || layer.status === 'loading') return null;
+      return { layer, features: window.DEMO.sourceData(layer.id)?.features ?? 0 };
+    }, { what: 'the REST table to draw', timeout: 120_000 });
+    check('a table found through REST draws like any other', drew.layer.status === 'ready' && drew.features > 0,
+      `${drew.layer.id}: ${drew.features} features, "${drew.layer.note}"`);
+    await page.evaluate((id) => window.DEMO.manager.remove(id), drew.layer.id);
+  }
+
+  // --- 5d. The two panels do not overlap -----------------------------------
+  // A page-level check, because it is page CSS: the control grows with the
+  // catalog it opened, and before it was capped it reached down over the
+  // page's own panel and hid the copy's sentence.
+  {
+    const boxes = await page.evaluate(() => {
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }; };
+      return { control: rect(document.querySelector('.cng-iceberg')), info: rect(document.getElementById('info')) };
+    });
+    const apart = boxes.control.bottom <= boxes.info.top || boxes.control.right <= boxes.info.left || boxes.info.right <= boxes.control.left;
+    check('the Iceberg panel and the page\'s own panel do not overlap', apart,
+      `control ends at ${Math.round(boxes.control.bottom)}px, the page panel starts at ${Math.round(boxes.info.top)}px`);
+  }
+
   // --- 5b. A projected CRS: State Plane, in US survey feet ------------------
   // Two of the testbed tables are State Plane. They are the case a viewer
   // that only knows 4326/3857/UTM fails on, and a large share of real

@@ -43,6 +43,11 @@ const CSS = `
   color-scheme: light dark; font: 12px/1.4 system-ui, sans-serif; color: var(--cng-ink); background: var(--cng-bg);
   border-radius: 4px; box-shadow: 0 0 0 1px var(--cng-border), 0 2px 10px var(--cng-shadow);
   box-sizing: border-box; padding: 8px; display: flex; flex-direction: column; gap: 6px; width: 320px; max-width: 92vw;
+  /* A catalog of 28 tables makes this panel taller than the window, and a
+     control that runs off the bottom takes its own snapshot picker with
+     it. Cap it to the viewport and scroll inside instead; a host that
+     wants a smaller share can set its own max-height. */
+  max-height: calc(100vh - 80px); overflow-y: auto; overscroll-behavior: contain;
 }
 .cng-iceberg.is-light {${TOKENS_LIGHT} color-scheme: light; }
 .cng-iceberg.is-dark {${TOKENS_DARK} color-scheme: dark; }

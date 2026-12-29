@@ -45,7 +45,7 @@ export {
 // The Iceberg half of the working copy (`@cngeo/extract-core`'s
 // `working-copy.js`): an open table as a `CopySource`, pinned to one snapshot.
 export { icebergCopySource, ICEBERG_COPY_SOURCE_ID } from './iceberg-copy.js';
-export { classifyIcebergDocument, resolveIcebergInput, walkStacCatalog, metadataFileNamesFor } from './iceberg-input.js';
+export { classifyIcebergDocument, resolveIcebergInput, walkStacCatalog, walkIcebergRest, metadataFileNamesFor } from './iceberg-input.js';
 export { localEntries, classifyLocalDrop, localIcebergSource, rangeFetchResolver, MAX_LOCAL_BYTES } from './iceberg-local.js';
 export { ICEBIRD_VERSION, ICEBIRD_URLS, ICEBIRD_REQUIRED_EXPORTS, loadIcebird, setIcebirdModules, clearIcebirdModules } from './icebird-loader.js';
 

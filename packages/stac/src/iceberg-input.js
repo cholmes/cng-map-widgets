@@ -47,11 +47,21 @@ export const MAX_DEPTH = 2;
  * 1.0 collections often have none) by falling back to `extent`, which only a
  * collection has.
  *
+ * `rest-config` is an Iceberg REST catalog's `GET /v1/config` answer, which
+ * is the one document in this family with no name of its own: it is told by
+ * the two members the spec makes REQUIRED, `defaults` and `overrides`, and by
+ * nothing else. A static catalog (a tree of JSON files answering the read
+ * endpoints, which is what a browser can use) looks exactly like a running
+ * one here, and should.
+ *
  * @param {unknown} doc
- * @returns {'table'|'collection'|'catalog'|null}
+ * @returns {'table'|'collection'|'catalog'|'rest-config'|null}
  */
 export function classifyIcebergDocument(doc) {
   if (!isObject(doc)) return null;
+  if (isObject(doc.defaults) && isObject(doc.overrides) && typeof doc.stac_version !== 'string' && doc['format-version'] === undefined) {
+    return 'rest-config';
+  }
   const formatVersion = doc['format-version'];
   const hasSchema = isObject(doc.schemas) || Array.isArray(doc.schemas) || isObject(doc.schema);
   if (typeof formatVersion === 'number' && hasSchema && (typeof doc.location === 'string' || typeof doc['table-uuid'] === 'string')) {
@@ -134,7 +144,7 @@ function nameFromUrl(url) {
  * @property {string[]} fields
  * @property {number|null} rowCount
  * @property {string|null} collectionUrl
- * @property {'url'|'collection'|'catalog'|'root'} source
+ * @property {'url'|'collection'|'catalog'|'root'|'rest'} source
  * @property {string|null} catalogType
  * @property {string} [unsupported]     Why this one may not be readable. Show it; do not hide the table.
  * @property {object} [document]        The metadata document, when it was handed in rather than fetched.
@@ -322,6 +332,11 @@ export async function resolveIcebergInput(input, options = {}) {
     return { kind: 'catalog', url, title: text(document.title) || text(document.id), ...walked };
   }
 
+  if (kind === 'rest-config') {
+    const walked = await walkIcebergRest(document, { ...options, fetch: fetchImpl, baseUrl: url });
+    return { kind: 'rest-catalog', url, title: restTitleOf(url), ...walked };
+  }
+
   // Nothing usable came back, so the URL is tried as the table's root folder.
   if (!url) throw notATable('The document given is not an Iceberg table, a STAC collection or a STAC catalog.', {});
   const root = tableRootOf(url);
@@ -337,8 +352,20 @@ export async function resolveIcebergInput(input, options = {}) {
     if (shape === 'table') return { kind: 'table', url: candidate, tables: [entryFromTable(candidate, attempt.document, 'root')] };
   }
 
+  // Still nothing. A REST catalog's ROOT is the other folder-shaped URL a
+  // reader can have in hand -- `…/iceberg-rest`, copied from a catalog's
+  // links or from an ATTACH statement -- and it answers at `/v1/config`.
+  const configUrl = `${root}/v1/config`;
+  const config = await fetchJson(fetchImpl, configUrl, signal);
+  const configShape = config.ok ? classifyIcebergDocument(config.document) : null;
+  tried.push({ url: configUrl, outcome: config.ok ? (configShape ?? 'JSON of no known shape') : config.reason });
+  if (configShape === 'rest-config') {
+    const walked = await walkIcebergRest(config.document, { ...options, fetch: fetchImpl, baseUrl: configUrl });
+    return { kind: 'rest-catalog', url: configUrl, title: restTitleOf(configUrl), ...walked };
+  }
+
   throw new CngError(
-    `${url} is not an Iceberg table, a STAC collection or a STAC catalog, and it is not a table root either: ` +
+    `${url} is not an Iceberg table, a STAC collection, a STAC catalog or an Iceberg REST catalog, and it is not a table root either: ` +
       `${hint === null ? 'it has no metadata/version-hint.text' : `its version-hint.text says "${hint}", but no metadata file of that version could be read`}. ` +
       `Tried: ${tried.map((t) => `${t.url} (${t.outcome})`).join('; ')}.`,
     'ICEBERG_METADATA_NOT_FOUND',
@@ -454,4 +481,141 @@ export async function walkStacCatalog(doc, options = {}) {
   if (level.length && maxDepth === 0) truncated = true;
 
   return { tables, skipped, truncated, visited };
+}
+
+/** The catalog root a `/v1/config` URL (or a bare REST root) belongs to. */
+function restRootOf(url) {
+  const [withoutQuery] = String(url).split(/[?#]/);
+  return withoutQuery.replace(/\/+$/, '').replace(/\/v1\/config$/i, '');
+}
+
+/** What to call a REST catalog that, unlike a STAC catalog, publishes no title. */
+function restTitleOf(url) {
+  return nameFromUrl(restRootOf(url)) || 'Iceberg REST catalog';
+}
+
+/**
+ * Every table in an Iceberg REST catalog, over the protocol's read endpoints.
+ *
+ * This is NOT a client for a running catalog service: it sends no
+ * credentials, calls no `/v1/oauth/tokens`, and writes nothing. It asks the
+ * three GETs that a STATIC catalog -- a tree of JSON files on object storage,
+ * which is what the testbed's `hydrography/iceberg-rest` is -- can answer:
+ *
+ *   GET /v1/{prefix}/namespaces
+ *   GET /v1/{prefix}/namespaces/{ns}/tables
+ *   GET /v1/{prefix}/namespaces/{ns}/tables/{table}      (one per table)
+ *
+ * A credentialled service answers the same three, so one that is open to the
+ * browser works here too; one that is not fails at the first of them, with
+ * its own status, and says so.
+ *
+ * The per-table load is what costs: it is also what pays, because its answer
+ * carries BOTH the `metadata-location` to open and the metadata document
+ * itself, so the row count, the snapshot count and the geometry column are
+ * known without a second read. A table whose metadata location is not
+ * http(s) -- an `s3://` URI, which is the common case for a warehouse not
+ * published for the web -- is listed in `skipped` rather than offered as a
+ * table that cannot be opened.
+ *
+ * Multi-level namespaces are joined with the unit separator the spec
+ * prescribes (0x1F) and percent-encoded.
+ *
+ * @param {object} config The `/v1/config` document.
+ * @param {Object} options
+ * @param {string} options.baseUrl The URL that document came from.
+ * @param {typeof fetch} [options.fetch]
+ * @param {AbortSignal} [options.signal]
+ * @param {number} [options.maxCollections] Tables loaded. Default 200.
+ * @param {number} [options.concurrency] Tables loaded at once. Default 6.
+ * @returns {Promise<{ tables: IcebergTableEntry[], skipped: {url: string, reason: string}[], truncated: boolean, visited: number }>}
+ */
+export async function walkIcebergRest(config, options = {}) {
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const signal = options.signal;
+  const maxTables = Number.isFinite(options.maxCollections) ? Math.max(1, Math.trunc(options.maxCollections)) : MAX_COLLECTIONS;
+  const concurrency = Math.max(1, Math.trunc(options.concurrency ?? 6));
+  const root = restRootOf(httpUrl(options.baseUrl) ?? text(options.baseUrl));
+
+  // A catalog may route every request under a prefix it chooses itself; the
+  // config document is where it says so.
+  const prefix = text(config?.overrides?.prefix) || text(config?.defaults?.prefix) || '';
+  const v1 = `${root}/v1${prefix ? `/${encodeURIComponent(prefix)}` : ''}`;
+
+  /** @type {{url: string, reason: string}[]} */
+  const skipped = [];
+
+  const namespacesUrl = `${v1}/namespaces`;
+  const listed = await fetchJson(fetchImpl, namespacesUrl, signal);
+  if (!listed.ok) {
+    throw new CngError(
+      `${root} answers at /v1/config, so it is an Iceberg REST catalog, but ${namespacesUrl} could not be read (${listed.reason}). ` +
+        'A static catalog publishes that file; a running service may need credentials this page does not have.',
+      'ICEBERG_METADATA_NOT_FOUND',
+      { retryable: false, context: { url: namespacesUrl, status: listed.status } },
+    );
+  }
+  const namespaces = Array.isArray(listed.document?.namespaces) ? listed.document.namespaces : [];
+
+  /** @type {{levels: string[], name: string, path: string}[]} */
+  const identifiers = [];
+  for (const namespace of namespaces) {
+    abortIfCancelled(signal);
+    const levels = (Array.isArray(namespace) ? namespace : [namespace]).map(text).filter(Boolean);
+    if (!levels.length) continue;
+    const path = encodeURIComponent(levels.join('\u001f'));
+    const tablesUrl = `${v1}/namespaces/${path}/tables`;
+    const got = await fetchJson(fetchImpl, tablesUrl, signal);
+    if (!got.ok) {
+      skipped.push({ url: tablesUrl, reason: got.reason });
+      continue;
+    }
+    const found = Array.isArray(got.document?.identifiers) ? got.document.identifiers : [];
+    for (const identifier of found) {
+      const name = text(identifier?.name);
+      if (name) identifiers.push({ levels, name, path });
+    }
+  }
+
+  const wanted = identifiers.slice(0, maxTables);
+  /** @type {(IcebergTableEntry|null)[]} Kept by position: the catalog's order is the reader's. */
+  const loaded = new Array(wanted.length).fill(null);
+  let at = 0;
+  const worker = async () => {
+    for (;;) {
+      abortIfCancelled(signal);
+      const index = at++;
+      const identifier = wanted[index];
+      if (!identifier) return;
+      const label = [...identifier.levels, identifier.name].join('.');
+      const tableUrl = `${v1}/namespaces/${identifier.path}/tables/${encodeURIComponent(identifier.name)}`;
+      const got = await fetchJson(fetchImpl, tableUrl, signal);
+      if (!got.ok) {
+        skipped.push({ url: tableUrl, reason: got.reason });
+        continue;
+      }
+      const metadata = isObject(got.document?.metadata) ? got.document.metadata : null;
+      if (!metadata) {
+        skipped.push({ url: tableUrl, reason: 'the catalog answered without the table metadata' });
+        continue;
+      }
+      const location = httpUrl(text(got.document['metadata-location']));
+      if (!location) {
+        skipped.push({
+          url: tableUrl,
+          reason: `its metadata location is not an http(s) URL a browser can read (${text(got.document['metadata-location']) || 'it published none'})`,
+        });
+        continue;
+      }
+      loaded[index] = entryFromTable(location, metadata, 'rest', { title: label, id: label, catalogType: 'rest' });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, wanted.length) }, worker));
+
+  return {
+    tables: loaded.filter(Boolean),
+    skipped,
+    truncated: identifiers.length > wanted.length,
+    visited: namespaces.length + wanted.length,
+  };
 }

@@ -79,6 +79,18 @@ https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json
   hilbert_sorted / _unsorted   20,000 points in 1 and in 8 files
 ```
 
+and the **Iceberg testbed** — 28 v3 tables of real published data, 3 rows to
+58,352,900, five CRSs, three with snapshot histories and one a scheduled job
+appends to:
+
+```
+https://data.source.coop/portolan-mirrors/iceberg-testbed/catalog.json
+  standalone/   13 unrelated tables, each read from its own metadata.json
+  hydrography/  15 NHDPlus HR tables that join to each other -- also reachable
+                through a STATIC Iceberg REST catalog, no service running:
+                …/iceberg-testbed/hydrography/iceberg-rest/v1/config
+```
+
 ---
 
 ## Setup
@@ -1423,7 +1435,7 @@ await table.extent();     // [w, s, e, n] of the whole table, from the manifests
 feature count that is really a row limit is the one bug this reader could
 ship that nobody would notice, which is why it is a field and not a warning.
 
-### One URL, four shapes
+### One URL, five shapes
 
 ```js
 import { resolveIcebergInput, layersFromCollection } from '@cngeo/stac';
@@ -1437,11 +1449,35 @@ import { resolveIcebergInput, layersFromCollection } from '@cngeo/stac';
 (await resolveIcebergInput(TABLE_ROOT)).tables[0].url;    // '…/metadata/v11.metadata.json'
 // A metadata.json -> itself.
 (await resolveIcebergInput(METADATA_URL)).kind;      // 'table'
+// An Iceberg REST catalog -> every table in every namespace.
+const rest = await resolveIcebergInput(
+  'https://data.source.coop/portolan-mirrors/iceberg-testbed/hydrography/iceberg-rest/v1/config',
+);
+rest.kind;                 // 'rest-catalog'
+rest.tables.length;        // 15
+rest.tables[0].title;      // 'nhdplus_hr.nhd_flowline' -- namespace.table
+rest.tables[0].url;        // the `metadata-location` the catalog published
+rest.tables[0].rowCount;   // 1943065 -- loadTable carried the metadata, so this cost no extra read
 ```
 
 It is told apart from **what comes back**, never from how the URL is spelt,
 and a failure says what was tried: `ICEBERG_METADATA_NOT_FOUND` carries
 `context.tried`, a list of `{ url, outcome }`.
+
+**A REST catalog is read, not talked to.** Three GETs — `/v1/namespaces`,
+`/v1/{ns}/tables`, and one `loadTable` per table — which is exactly what a
+**static** catalog (a tree of JSON files on object storage, like the
+testbed's `hydrography/iceberg-rest`) can answer with no service running and
+no credentials. The catalog ROOT works as well as its `/v1/config`: a URL
+that is nothing else is asked for `/v1/config` last, after the table-root
+attempt. A credentialled service answers the same three and works here too
+when it is open to the browser; one that is not fails at `/v1/namespaces`
+with its own status, said plainly. A table whose `metadata-location` is not
+http(s) — an `s3://` URI, the usual case for a warehouse not published for
+the web — is listed in `skipped` with that reason rather than offered as a
+table that cannot be opened. `walkIcebergRest(config, { baseUrl })` is the
+walk on its own, and `prefix` from the config's `defaults`/`overrides` is
+honoured.
 
 And with no fetch at all, from a collection document you already have:
 
@@ -1495,7 +1531,7 @@ objects with no upload (measured: a 5-file table folder drew all 87 features
 with zero requests for the table's own files). It has a hidden
 `<input type="file">` and a hidden `<input type="file" webkitdirectory>`,
 which are the only drop paths browser automation can drive
-(`examples/iceberg-viewer/verify.mjs`, 51 checks).
+(`examples/iceberg-viewer/verify.mjs`, 55 checks).
 
 Hard rules:
 
@@ -1543,11 +1579,16 @@ Hard rules:
   turns out not to hold WKB at all fails with `ICEBERG_NO_GEOMETRY` after ten
   rows rather than quietly drawing nothing — but a pre-v3 table of
   LINESTRINGs is **not supported**, and that is how it reports.
-- **Writing is not implemented, and neither are catalogs.** This reads
-  static files. A table whose `iceberg:catalog_type` is not `static` is
-  still offered, with `unsupported` set to a sentence saying the read may
-  fail for want of credentials; icebird itself has the REST, Glue and S3
-  Tables clients if you need them.
+- **Writing is not implemented.** This reads static files. A table whose
+  `iceberg:catalog_type` is not `static` is still offered, with `unsupported`
+  set to a sentence saying the read may fail for want of credentials; icebird
+  itself has the REST, Glue and S3 Tables clients if you need them.
+- **A REST catalog is read, not talked to.** `resolveIcebergInput` asks an
+  Iceberg REST catalog's three read endpoints and nothing else — no token
+  endpoint, no credentials, no write — which is exactly what a *static*
+  catalog can answer. Glue, Hive and S3 Tables have no such HTTP surface and
+  are not reached at all; a table of theirs is opened by its own
+  `metadata.json` URL, like any other.
 
 ### Checking a table out: the working copy
 
@@ -2305,7 +2346,7 @@ node examples/imagery-search/verify.mjs 8000 pqidx   # the same query planned fr
                                       # (400 KB, generated, gitignored -- never committed)
 node examples/catalog-search/verify.mjs 8000     # recipe 8
 node examples/timeline-firms/verify.mjs 8000     # recipe 9
-node examples/iceberg-viewer/verify.mjs 8000    # recipe 10 + the working copy: 51 checks, live Iceberg tables
+node examples/iceberg-viewer/verify.mjs 8000    # recipe 10 + the working copy: 55 checks, live Iceberg tables
 
 # Starts its own server; needs no running serve.py. The File System Access
 # path -- the one `npm test` cannot reach, because no Node runtime has a

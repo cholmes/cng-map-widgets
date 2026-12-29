@@ -1705,6 +1705,8 @@ const ICEBERG_TABLE = await fetch(`${SNAPSHOTS_BASIC_ROOT}/metadata/version-hint
   .then((v) => `${SNAPSHOTS_BASIC_ROOT}/metadata/v${v.trim()}.metadata.json`)
   .catch(() => `${SNAPSHOTS_BASIC_ROOT}/metadata/v6.metadata.json`);
 const ICEBERG_ROOT = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/hilbert_sorted';
+/** The testbed's static REST catalog: 15 NHDPlus HR tables, no service running. */
+const ICEBERG_REST = 'https://data.source.coop/portolan-mirrors/iceberg-testbed/hydrography/iceberg-rest/v1/config';
 
 async function groupIceberg() {
   console.log('\nAGENTS.md, Apache Iceberg (live: the iceberg-go v3 fixtures on source.coop)');
@@ -1807,6 +1809,26 @@ async function groupIceberg() {
     assert.equal(table.currentSnapshotId, layer.source.snapshotId, 'the STAC document and the table agree');
     table.close();
     return `1 table from the collection, ${all.tables.length} from the catalog, ${root.tables[0].url.split('/').pop()} from the root`;
+  });
+
+  await snippet('AGENTS.md', 'recipe 10: a static Iceberg REST catalog, over the protocol\'s read endpoints', async () => {
+    // Not STAC: a tree of JSON files on object storage that answers the REST
+    // protocol's GETs. No credentials, no running service.
+    const rest = await resolveIcebergInput(ICEBERG_REST);
+    assert.equal(rest.kind, 'rest-catalog');
+    assert.ok(rest.tables.length >= 15, `${rest.tables.length} tables`);
+    assert.equal(rest.skipped.length, 0);
+    const [first] = rest.tables;
+    assert.match(first.title, /^nhdplus_hr\./, 'namespace.table, as the catalog names it');
+    assert.equal(first.source, 'rest');
+    assert.match(first.url, /\.metadata\.json$/, 'the metadata-location it published');
+    assert.ok(first.rowCount > 0, 'the loadTable answer carried the metadata, so the row count is known');
+
+    // The catalog ROOT works as well as /v1/config: nothing reads the spelling.
+    const fromRoot = await resolveIcebergInput(ICEBERG_REST.replace('/v1/config', ''));
+    assert.equal(fromRoot.kind, 'rest-catalog');
+    assert.equal(fromRoot.tables.length, rest.tables.length);
+    return `${rest.tables.length} tables, ${first.title} first with ${first.rowCount.toLocaleString('en-US')} rows`;
   });
 
   await snippet('AGENTS.md', 'recipe 10: time travel, and a schema that changed with it', async () => {

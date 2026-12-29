@@ -9,12 +9,23 @@
 <style>
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
+  /* The Iceberg control sits top-left and grows with the table it opened, so
+     this panel is capped and scrolls rather than reaching up into it, and the
+     prose that is only read once lives in a <details> that starts closed. */
   #info {
-    position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 360px; max-width: calc(100vw - 20px);
-    padding: 12px 14px; border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 340px; max-width: calc(100vw - 20px);
+    max-height: 52vh; overflow: auto; overscroll-behavior: contain;
+    padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
   }
+  /* And the control takes the top half, so the two never meet. The library
+     caps it to the viewport; this page caps it to its own share of it. */
+  .maplibregl-ctrl-top-left .cng-iceberg { max-height: 44vh; }
   #info h1 { font-size: 15px; margin: 0 0 4px; }
   #info p { font-size: 12px; color: #555; margin: 0 0 8px; }
+  #info a { color: inherit; }
+  #about { margin: 0 0 8px; }
+  #about summary { font-size: 12px; color: #555; cursor: pointer; }
+  #about p:last-child { margin-bottom: 0; }
   #tables { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
   #tables button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 6px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
   #tables button:hover { background: #f0f0f0; }
@@ -42,6 +53,7 @@
     #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
     #info p, #status { color: #a3a3a0; }
     #tables button { background: #26272b; color: #e8e8e6; border-color: #444; }
+    #about summary { color: #a3a3a0; }
   }
 </style>
 <!--
@@ -52,7 +64,8 @@
 
   icebird itself is NOT in this map: @cngeo/stac fetches it from its own
   pinned esm.sh URLs the first time a table is opened. Nor is proj4, which it
-  fetches only for a table in a projected CRS (none of the fixtures below).
+  fetches only for a table in a projected CRS -- several of the tables below
+  are (EPSG:2263 and EPSG:3566 in US survey feet, EPSG:4269).
 -->
 <script type="importmap">
 {
@@ -71,14 +84,18 @@
 <div id="info">
   <h1>Apache Iceberg on a map</h1>
   <p>
-    A published Iceberg table, read in the browser over range requests — no server, no build step. Paste a
-    table's <code>metadata.json</code>, a table folder's URL, a STAC collection or a whole catalog in the panel
-    top-left, or drop a table folder on the map. Then travel through the table's snapshots: each one redraws.
+    Tables from the <a href="https://github.com/cholmes/iceberg-testbed">Iceberg testbed</a>, read in the browser
+    over range requests — no server, no build step. Each one is <strong>checked out</strong> into a working copy:
+    one read, and then filtering, sorting and panning are local and exact.
   </p>
-  <p>
-    Each table is <strong>checked out</strong> into a working copy: one read, and then filtering, sorting and
-    panning are local and exact. Watch the request counter stay still.
-  </p>
+  <details id="about">
+    <summary>How to open another table</summary>
+    <p>
+      Paste a table's <code>metadata.json</code>, a table folder's URL, a STAC collection, a whole catalog or an
+      Iceberg REST catalog in the panel top-left, or drop a table folder on the map. Then travel through the table's snapshots: each one
+      redraws. Watch the request counter below stay still while you filter, sort and pan.
+    </p>
+  </details>
   <div id="tables"></div>
   <div id="status" role="status">Loading…</div>
 
@@ -135,18 +152,25 @@ const setStatus = (text, bad = false) => {
 const verifying = new URLSearchParams(location.search).has('verify');
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
-const FIXTURES = 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json';
+const TESTBED = 'https://data.source.coop/portolan-mirrors/iceberg-testbed';
+/** The testbed's `standalone` group: 13 unrelated tables, each read from its own metadata.json. */
+const FIXTURES = `${TESTBED}/standalone/catalog.json`;
 /** The tables the buttons open, each a different thing worth seeing. */
 const QUICK = [
-  ['3 snapshots', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_basic/collection.json'],
-  ['schema evolution', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/snapshots_schema_evolution/collection.json'],
-  ['EPSG:4269', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/geometry_crs/collection.json'],
-  ['geography', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/geography/collection.json'],
-  ['8 files, hilbert', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/hilbert_sorted/collection.json'],
-  ['the whole catalog', FIXTURES],
+  ['6 snapshots', `${TESTBED}/standalone/airports-edits/collection.json`],
+  ['87 points', `${TESTBED}/standalone/ch-aerodromes/collection.json`],
+  ['EPSG:2263', `${TESTBED}/standalone/east-hampton-flood-zones/collection.json`],
+  ['106k parcels', `${TESTBED}/standalone/sandy-parcels/collection.json`],
+  ['mixed geometry', `${TESTBED}/standalone/osm-airfield-features/collection.json`],
+  ['58 M rows', `${TESTBED}/standalone/firms-detections-2025/collection.json`],
+  ['grows daily', `${TESTBED}/standalone/firms-detections-live/collection.json`],
+  ['13 tables at once', FIXTURES],
+  // Not STAC at all: an Iceberg REST catalog, served as static JSON files
+  // answering the protocol's read endpoints. 15 NHDPlus HR tables.
+  ['a REST catalog', `${TESTBED}/hydrography/iceberg-rest/v1/config`],
   // A table ROOT, with no metadata file named: its current metadata is found
   // through metadata/version-hint.text.
-  ['a bare table root', 'https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/warehouse/fixtures/hilbert_sorted'],
+  ['a bare table root', `${TESTBED}/standalone/ch-aerodromes/table`],
 ];
 
 const map = new maplibregl.Map({
