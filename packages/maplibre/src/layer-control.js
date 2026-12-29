@@ -95,21 +95,31 @@ export class LayerControl {
    * has no way to learn of a new one by itself. `createBasemapModel` calls
    * this when it was handed a `layerControl`.
    *
-   * opengeos' own docs describe `basemapStyleUrl` as a constructor-only
-   * option with no setter and no reactive update path ("create a new
-   * LayerControl instance" is the documented way to change it) -- so this
-   * is a best-effort live update, not a guaranteed one: a future version's
-   * own setter is used if it has one, otherwise the same property
-   * construction would have passed is assigned directly. Neither path
-   * rebuilds the panel.
+   * 0.18.3 has no setter of its own, but `basemapStyleUrl` and
+   * `basemapLayerIds` are plain public fields, and `onAdd` only ever calls
+   * its own `fetchBasemapStyle()` once, guarded by `!this.basemapLayerIds`
+   * -- so a live update means: set the new url, clear the ids the OLD
+   * style populated (or that guard would skip the refetch), and call
+   * `fetchBasemapStyle()` by hand. A future version with a real setter is
+   * used instead, and trusted to do all of that itself.
    * @param {string} url
    */
   setBasemapStyleUrl(url) {
     this._basemapStyleUrl = url;
     const inner = this._inner;
     if (!inner) return; // not built yet; the next `_init()` reads `this._basemapStyleUrl`
-    if (typeof inner.setBasemapStyleUrl === 'function') inner.setBasemapStyleUrl(url);
-    else inner.basemapStyleUrl = url;
+    if (typeof inner.setBasemapStyleUrl === 'function') {
+      inner.setBasemapStyleUrl(url);
+      return;
+    }
+    inner.basemapStyleUrl = url;
+    inner.basemapLayerIds = null;
+    // `fetchBasemapStyle()` is async and re-throws (after its own
+    // `console.warn`) on a bad response. This method is called
+    // fire-and-forget by `createBasemapModel`, so an unawaited rejection
+    // here would otherwise escape as an unhandled rejection; the panel
+    // already warned, so nothing more is logged.
+    inner.fetchBasemapStyle?.()?.catch(() => {});
   }
 
   // --- internals -----------------------------------------------------------

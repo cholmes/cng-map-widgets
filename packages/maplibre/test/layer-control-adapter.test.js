@@ -142,16 +142,49 @@ test('setBasemapStyleUrl replaces the url the panel was built with', async () =>
 
   // Over the minimal stub layer-control-loader.test.js uses for "the panel":
   // no DOM, just an object standing in for what `_init()` would have built.
-  // A version with no setter of its own gets the same-named property
-  // construction would have handed it, assigned directly.
-  control._inner = {};
+  // 0.18.3 has no setter of its own: `basemapStyleUrl` and
+  // `basemapLayerIds` are its own public fields, read by its own
+  // `fetchBasemapStyle()` -- which only runs again because this calls it
+  // by hand, and only reads the NEW url because the ids from the OLD
+  // style (what its own `onAdd` guard checks) were cleared first.
+  const fetches = [];
+  control._inner = {
+    basemapStyleUrl: 'https://example.org/old.json',
+    basemapLayerIds: ['layer-a', 'layer-b'], // what the first style populated
+    fetchBasemapStyle() {
+      fetches.push(this.basemapStyleUrl);
+      return Promise.resolve();
+    },
+  };
   control.setBasemapStyleUrl('https://example.org/newer.json');
   assert.equal(control._inner.basemapStyleUrl, 'https://example.org/newer.json');
+  assert.equal(control._inner.basemapLayerIds, null);
+  assert.deepEqual(fetches, ['https://example.org/newer.json']);
 
-  // A version that DOES offer its own setter is used instead of the property.
+  // A version that DOES offer its own setter is used instead -- trusted to
+  // do all of the above itself, so nothing here reaches past it.
   const calls = [];
   control._inner = { setBasemapStyleUrl: (url) => calls.push(url) };
   control.setBasemapStyleUrl('https://example.org/newest.json');
   assert.deepEqual(calls, ['https://example.org/newest.json']);
   assert.equal(control._inner.basemapStyleUrl, undefined); // the setter path, not the property one
+});
+
+test('setBasemapStyleUrl does not let a rejected refetch escape as an unhandled rejection', async () => {
+  const { manager } = await setupWithBasemap([]);
+  const control = new LayerControl({ manager, basemapStyleUrl: 'https://example.org/old.json' });
+
+  // `fetchBasemapStyle()` warns and re-throws on a bad response; this
+  // method is called fire-and-forget by `createBasemapModel` (it is never
+  // awaited), so a rejection here must be caught, not merely delayed.
+  control._inner = {
+    basemapStyleUrl: 'https://example.org/old.json',
+    basemapLayerIds: ['layer-a'],
+    fetchBasemapStyle: () => Promise.reject(new Error('404')),
+  };
+  assert.doesNotThrow(() => control.setBasemapStyleUrl('https://example.org/broken.json'));
+  // Let the rejected promise actually settle before the test ends -- an
+  // uncaught one here would otherwise surface as a process-level
+  // unhandledRejection, not a thrown error this assertion could catch.
+  await new Promise((resolve) => setTimeout(resolve, 0));
 });
