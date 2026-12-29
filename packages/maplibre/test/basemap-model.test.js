@@ -274,6 +274,71 @@ test('a superseded select never writes to the state', async () => {
   assert.equal(manager.list().filter((e) => e.role === 'basemap').length, 1, "'a' added no imagery layer of its own");
 });
 
+test('a select superseded while its IMAGERY is still adding never writes to the state', async () => {
+  // The test above supersedes at the fetch stage, which every `stale()`
+  // check in `select()` already covered. This one supersedes at the LAST
+  // await -- `manager.add()` of the satellite's COG -- which is the longest
+  // one and the only one that was missing a check: on a page whose only
+  // deck-drawn layer is the satellite basemap, that add loads the deck.gl
+  // bundle too, so the window is seconds wide, not microseconds. Without
+  // the guard the state ended up `{ current: 'satellite', status: 'ready',
+  // note: 'Overview mosaic…' }` written AFTER Dark's style was already on
+  // the map, with no imagery anywhere -- and because `select()`
+  // short-circuits on `id === current && status === 'ready'`, picking
+  // Satellite again then did nothing for ever.
+  const map = createFakeMap();
+  let releaseAdd;
+  const held = new Promise((resolve) => {
+    releaseAdd = resolve;
+  });
+  const manager = new LayerManager(map, {
+    renderers: {
+      cog: (ctx) => ({
+        async add() {
+          await held; // stands in for the deck bundle load + the COG's first reads
+          await ctx.deck();
+        },
+        remove() {},
+        setVisible() {},
+        setOpacity() {},
+        deckLayers: (state, beforeId) => [{ id: `cng-layer-${ctx.slug}`, beforeId, visible: state.visible, opacity: state.opacity }],
+      }),
+    },
+  });
+  const model = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron' });
+  globalThis.fetch = async (url) => okResponse(url);
+
+  const a = model.select('satellite');
+  await flush();
+  map.simulateSetStyle(); // satellite's style lands; its imagery add is now held
+  await flush();
+  assert.equal(manager.list().some((e) => e.role === 'basemap'), true, 'the held add is in the stack already');
+
+  const b = model.select('portolan-dark'); // supersedes `a`, and has no imagery of its own
+  await flush();
+  map.simulateSetStyle();
+  const second = await b;
+  assert.equal(second.current, 'portolan-dark');
+
+  releaseAdd(); // `a`'s imagery add resolves only now, long after `b` landed
+  await flush();
+  await a;
+
+  assert.equal(model.state.current, 'portolan-dark', "the superseded satellite pick did not claim to be current");
+  assert.equal(model.state.status, 'ready');
+  assert.equal(model.state.note, null, 'and did not leave the satellite note on a Dark map');
+  assert.equal(map.styleDoc._fetchedFrom, urlFor('portolan-dark'));
+  assert.equal(manager.list().filter((e) => e.role === 'basemap').length, 0, "the abandoned add left no imagery layer behind");
+
+  // The state being honest is what keeps the chooser usable: picking
+  // Satellite again must actually re-run, not hit the already-current no-op.
+  const retry = model.select('satellite');
+  await flush();
+  assert.equal(model.state.status, 'loading', 'satellite is selectable again');
+  map.simulateSetStyle();
+  await retry;
+});
+
 test('re-selecting the already-current basemap is a no-op', async () => {
   // The imagery layer this model adds always carries the same fixed id
   // (`cng-basemap-imagery`), and `LayerManager.add()`'s duplicate-id guard

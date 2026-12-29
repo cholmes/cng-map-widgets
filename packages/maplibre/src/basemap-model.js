@@ -311,6 +311,20 @@ export function createBasemapModel(options = {}) {
           return modelState();
         }
       }
+      // The last stale check, and the one that is easiest to leave out:
+      // `manager.add()` of the satellite's COG is by far the longest await in
+      // this function -- on a page whose only deck-drawn layer IS the
+      // satellite basemap, it loads the deck.gl bundle too, so a cold pick
+      // can sit here for seconds. A newer pick that lands meanwhile has
+      // already removed this add's layer (an entry is spliced into the stack
+      // synchronously, before `_add()`'s first await, so the newer
+      // `select()`'s `list().find(role === 'basemap')` always sees it) and
+      // has already put its own style on the map. Falling through to the
+      // writes below would then report THIS descriptor as current and ready
+      // over the other one's style, with no imagery anywhere -- and, worse,
+      // the `id === state.current && status === 'ready'` guard at the top
+      // would make re-picking it a permanent no-op.
+      if (stale()) return modelState();
 
       state.current = id;
       state.status = 'ready';
