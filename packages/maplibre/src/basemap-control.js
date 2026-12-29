@@ -37,8 +37,7 @@ const CSS = `
   font: inherit; color: var(--cng-ink); background: var(--cng-bg); border: 0; border-radius: 4px;
   padding: 4px 10px; min-height: 28px; cursor: pointer; white-space: nowrap;
 }
-.cng-basemap-btn:hover:not([aria-disabled="true"]) { background: var(--cng-selected-bg); }
-.cng-basemap-btn[aria-disabled="true"] { color: var(--cng-meta); cursor: default; }
+.cng-basemap-btn:hover { background: var(--cng-selected-bg); }
 .cng-basemap :focus-visible { outline: 2px solid var(--cng-focus); outline-offset: 1px; }
 .cng-basemap-menu {
   position: absolute; bottom: calc(100% + 4px); right: 0; margin: 0; padding: 4px; list-style: none;
@@ -99,17 +98,12 @@ export class BasemapControl {
     button.type = 'button';
     button.setAttribute('aria-haspopup', 'menu');
     button.setAttribute('aria-expanded', 'false');
-    button.addEventListener('click', (event) => {
-      // aria-disabled, not disabled, so the button keeps focus -- the same
-      // rule iceberg-control.js's `_button()` documents, and it matters more
-      // here: `_close({ focusButton: true })` refocuses this button the
-      // moment a pick is made, which lands mid-`'loading'`.
-      if (button.getAttribute('aria-disabled') === 'true') {
-        event.preventDefault();
-        return;
-      }
-      this._toggle();
-    });
+    // Never gated on `state.status === 'loading'`: `select()` is explicitly
+    // safe to call again before the last one finishes (basemap-model.js's
+    // own doc comment), and `STYLE_LOAD_SAFETY_MS` is a 60s backstop -- a
+    // button that cannot be clicked mid-load would leave a hung tile host's
+    // chooser dead for a minute with no way to pick anything else.
+    button.addEventListener('click', () => this._toggle());
     root.appendChild(button);
 
     const menu = (this._menu = this._el('ul', 'cng-basemap-menu'));
@@ -134,6 +128,13 @@ export class BasemapControl {
     this._off = [];
     this._root?.remove();
     this._root = null;
+    // Without this, a re-add's fresh <ul> never gets rebuilt: `state.basemaps`
+    // is a frozen constant, so `_render()`'s rebuild key is byte-identical to
+    // the first add's, the rebuild block is skipped, and the loop below it
+    // goes on toggling `aria-checked` on the PREVIOUS add's now-detached
+    // <li>s -- the button works, but the popover stays permanently empty.
+    this._menuKey = null;
+    this._rows = null;
   }
 
   // --- internals -------------------------------------------------------------
@@ -158,10 +159,16 @@ export class BasemapControl {
   }
 
   _onKeydown(event) {
-    if (event.key === 'Escape') {
+    // Escape and Tab are the close pair `layer-control-a11y.js`'s own menu
+    // dressing uses, and for the same reason: a `role="menu"` left open
+    // with focus already moved outside it (what Tab does on its own) is a
+    // dead control a screen reader still announces as expanded. Escape also
+    // returns focus to the button; Tab does not -- it is already taking
+    // focus somewhere else, and pulling it back would fight the browser.
+    if (event.key === 'Escape' || event.key === 'Tab') {
       if (this._menu.hidden) return;
-      event.preventDefault();
-      this._close({ focusButton: true });
+      this._close({ focusButton: event.key === 'Escape' });
+      if (event.key === 'Escape') event.preventDefault();
       return;
     }
     if (this._menu.hidden) return;
@@ -190,8 +197,14 @@ export class BasemapControl {
     if (!this._root) return;
     const state = this._model.state;
     const current = state.basemaps.find((b) => b.id === state.current);
-    this._button.textContent = current?.title ?? 'Basemap';
-    this._button.setAttribute('aria-disabled', state.status === 'loading' ? 'true' : 'false');
+    const title = current?.title ?? 'Basemap';
+    this._button.textContent = title;
+    // The visible text is just the title ("Positron"), which a screen
+    // reader would otherwise announce alone as "Positron, menu pop-up,
+    // collapsed" -- the root's own `aria-label="Basemap"` is announced on
+    // group entry, not as part of THIS button's name. `aria-label` makes
+    // the button self-describing without changing what's on screen.
+    this._button.setAttribute('aria-label', current ? `Basemap: ${title}` : 'Basemap');
 
     // Rebuilt only when the basemap list itself changed -- a `select()`
     // just moves which row is checked, and rebuilding every row on every
