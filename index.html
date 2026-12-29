@@ -3,212 +3,680 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>cng-map-widgets</title>
-<meta name="description" content="Composable, zero-build browser widgets for cloud-native geospatial data: find an area, then act on it." />
+<title>cng-map-widgets — browser widgets for cloud-native geospatial data</title>
+<meta name="description" content="Zero-build browser widgets for cloud-native geospatial data: find an area, get the data out, show it on a map. No API, no server, no build step." />
+
+<!-- A map library, for the live geocoder below. Any MapLibre 4 or 5 build
+     works; this one is pinned, the same way every demo pins it. -->
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+
+<!--
+  The import map for this page's own geocoder. Relative paths, not absolute
+  ones: GitHub Pages serves this site under /cng-map-widgets/, and a leading
+  slash would look for /packages/ at the domain root and 404 there while
+  working fine under serve.py.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "./packages/spec/src/index.js",
+    "@cngeo/geocoder-core": "./packages/geocoder-core/src/index.js",
+    "@cngeo/maplibre": "./packages/maplibre/src/index.js"
+  }
+}
+</script>
+
 <style>
   :root {
     --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
-    --line: #e2e2df; --accent: #1a56b8;
+    --line: #e2e2df; --accent: #1a56b8; --accent-dark: #164a9f;
+    --tint: #f1f3f7; --tint-ink: #41506b; --tint-line: #dde2ec;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; background: var(--bg); color: var(--ink);
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
   }
-  .wrap { max-width: 1060px; margin: 0 auto; padding: 48px 20px 72px; }
-  h1 { font-size: 34px; margin: 0 0 8px; letter-spacing: -0.02em; }
-  .tagline { color: var(--muted); margin: 0 0 10px; font-size: 17px; max-width: 70ch; }
-  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
-       margin: 40px 0 14px; font-weight: 600; }
-  h3 { font-size: 16px; margin: 22px 0 8px; }
   a { color: var(--accent); }
-  p { max-width: 74ch; }
   code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
   :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
-  pre {
-    margin: 0 0 14px; padding: 15px 16px; overflow: auto; background: #1d1f21; color: #e6e6e6;
-    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  pre .c { color: #8d9499; }
-  .note {
-    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 6px;
-    padding: 12px 14px; font-size: 13.5px; margin: 0 0 24px; max-width: 74ch;
-  }
-  .note code { background: rgba(0,0,0,0.06); }
+
+  /* ---- masthead ------------------------------------------------------ */
+  .masthead { border-bottom: 1px solid var(--line); background: #fff; }
+  .masthead .inner { max-width: 1200px; margin: 0 auto; padding: 40px 24px 32px; }
+  h1 { font-size: 34px; margin: 0 0 10px; letter-spacing: -0.02em; }
+  .lede { color: #333; margin: 0 0 8px; font-size: 17px; max-width: 70ch; }
+  .lede.sub { color: var(--muted); font-size: 15px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 0; align-items: center; }
   .cta {
     display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
-    padding: 11px 20px; border-radius: 7px; font-weight: 600; font-size: 15px; margin: 4px 0 8px;
+    padding: 10px 18px; border-radius: 7px; font-weight: 600; font-size: 14.5px;
   }
-  .cta:hover { background: #164a9f; }
+  .cta:hover { background: var(--accent-dark); }
   .cta.ghost { background: none; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
-  .bullets { max-width: 74ch; padding-left: 20px; }
-  .bullets li { margin-bottom: 7px; }
-  table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin-bottom: 16px; }
+  .cta.ghost:hover { background: var(--tint); }
+
+  /* ---- the live hero map --------------------------------------------- */
+  .hero { margin: 26px 0 0; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: #eef0ee; }
+  #hero-map { height: 340px; }
+  #hero-status {
+    border-top: 1px solid var(--line); background: #fff; padding: 9px 13px;
+    font-size: 12.5px; color: var(--muted);
+  }
+  .maplibregl-ctrl .cng-geocoder { margin: 10px; }
+
+  /* ---- page body: sidebar + content ---------------------------------- */
+  .page {
+    max-width: 1200px; margin: 0 auto; padding: 0 24px 72px;
+    display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 44px; align-items: start;
+  }
+  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13.5px; }
+  nav.toc h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+    margin: 0 0 10px; font-weight: 600;
+  }
+  nav.toc ol { list-style: none; margin: 0; padding: 0; }
+  nav.toc > ol > li { margin-bottom: 14px; }
+  nav.toc > ol > li > a { font-weight: 600; text-decoration: none; display: block; padding: 2px 0; }
+  nav.toc > ol > li > a:hover { text-decoration: underline; }
+  nav.toc ol ol { margin: 3px 0 0; padding: 0 0 0 1px; border-left: 2px solid var(--line); }
+  nav.toc ol ol a {
+    display: block; padding: 2px 0 2px 10px; color: var(--muted); text-decoration: none;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  nav.toc ol ol a:hover { color: var(--accent); }
+  nav.toc .divider { border-top: 1px solid var(--line); margin: 18px 0; }
+
+  main { padding: 32px 0 0; min-width: 0; }
+  section { scroll-margin-top: 20px; }
+  main h2 {
+    font-size: 21px; margin: 0 0 6px; letter-spacing: -0.01em;
+  }
+  main section + section { margin-top: 44px; }
+  .group-note { color: var(--muted); margin: 0 0 18px; font-size: 14px; max-width: 72ch; }
+  p { max-width: 74ch; }
+
+  /* ---- cards ---------------------------------------------------------- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    overflow: hidden; display: flex; flex-direction: column; scroll-margin-top: 20px;
+  }
+  .card:hover { border-color: #c9ccc7; box-shadow: 0 1px 10px rgba(0,0,0,0.05); }
+  .shot {
+    display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left;
+    background: #eee; border-bottom: 1px solid var(--line);
+  }
+  .card .body { padding: 13px 15px 15px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .card h3 { margin: 0; font-size: 15.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .card h3 a { text-decoration: none; }
+  .card h3 a:hover { text-decoration: underline; }
+  .card p { margin: 0; font-size: 13.5px; color: #333; max-width: none; }
+  .pkgs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; padding-top: 8px; }
+  .pkg {
+    font: 11px/1 ui-monospace, Menlo, monospace; background: var(--tint); color: var(--tint-ink);
+    border: 1px solid var(--tint-line); border-radius: 10px; padding: 4px 7px;
+  }
+  .open { font-size: 13px; }
+  .badge {
+    display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.03em;
+    text-transform: uppercase; background: #fff1e8; color: #8a4616; border: 1px solid #f2cdb3;
+    border-radius: 10px; padding: 3px 8px; vertical-align: 2px; margin-left: 6px;
+  }
+  .card .warn {
+    background: #fff8e6; border-top: 1px solid #f0dca8; margin: 8px -15px -15px;
+    padding: 10px 15px; font-size: 12.5px; color: #5c4a1c;
+  }
+  .card .warn code { background: rgba(0,0,0,0.06); }
+
+  /* ---- panels --------------------------------------------------------- */
+  .panel {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 18px 20px; margin: 0 0 18px;
+  }
+  .panel.agents { background: #f4f7fb; border-color: var(--tint-line); }
+  .panel h3 { margin: 0 0 8px; font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
   td code { white-space: nowrap; }
-  footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
-  @media (max-width: 640px) { h1 { font-size: 27px; } .wrap { padding: 32px 16px 56px; } }
+  pre {
+    margin: 10px 0 0; padding: 13px 15px; overflow: auto; background: #1d1f21; color: #e6e6e6;
+    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .status-note {
+    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
+    padding: 12px 14px; font-size: 13.5px; margin: 20px 0 0; max-width: 78ch;
+  }
+  footer {
+    max-width: 1200px; margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
+    font-size: 13.5px; color: var(--muted);
+  }
+
+  @media (max-width: 860px) {
+    .page { grid-template-columns: 1fr; gap: 0; }
+    nav.toc { position: static; padding: 28px 0 0; }
+    nav.toc ol ol { display: none; }  /* the demo names are noise once the groups are inline */
+    h1 { font-size: 27px; }
+    .masthead .inner { padding: 28px 16px 24px; }
+    .page, footer { padding-left: 16px; padding-right: 16px; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
 
-<h1>cng-map-widgets</h1>
-<p class="tagline">
-  Composable, zero-build browser widgets for cloud-native geospatial data.
-  Find an area — search a published gazetteer, upload a GeoJSON, draw one —
-  then act on it: filter and download a dataset, or clip a raster.
-</p>
-<p class="tagline">
-  <strong>No API, no server, no build step.</strong> Everything runs in the browser
-  against object storage over HTTP range requests. An import map is the entire setup.
-</p>
+<header class="masthead">
+  <div class="inner">
+    <h1>cng-map-widgets</h1>
+    <p class="lede">
+      Browser widgets for cloud-native geospatial data. Find an area — search a published
+      gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
+      download it, clip a raster, or draw the whole thing on a map.
+    </p>
+    <p class="lede sub">
+      No API, no server, no build step. Every widget reads static files on object storage
+      over HTTP range requests. An import map is the entire setup.
+    </p>
 
-<p>
-  <a class="cta" href="examples/">See it running →</a>
-  <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
-</p>
+    <div class="actions">
+      <a class="cta" href="#find-an-area">See the widgets ↓</a>
+      <a class="cta ghost" href="llms.txt">llms.txt — point your agent here</a>
+      <a class="cta ghost" href="developers.html">Developer setup</a>
+      <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
+    </div>
 
-<div class="note">
-  <strong>Status: experimental.</strong> The packages are published to npm as <code>@cngeo/*</code>;
-  <code>npm view @cngeo/&lt;name&gt; version</code> shows what is released. The APIs work
-  and are verified against live data on every change, but they are not frozen.
-  This looks up whatever the gazetteer publishes: place names and boundaries always,
-  and street addresses where the catalog carries them (new in 0.5.1).
+    <!-- The pitch, running. This is examples/quickstart condensed: one
+         Geocoder over the live geoBoundaries gazetteer, one GeocoderControl,
+         and the same Portolan basemap every demo now draws on. -->
+    <div class="hero">
+      <div id="hero-map"></div>
+      <div id="hero-status">Loading the map…</div>
+    </div>
+
+    <div class="status-note">
+      <strong>Status: experimental.</strong> The packages are published to npm as
+      <code>@cngeo/*</code>; <code>npm view @cngeo/&lt;name&gt; version</code> shows what is
+      released. The APIs work and are verified against live data on every change, but they
+      are not frozen.
+    </div>
+  </div>
+</header>
+
+<div class="page">
+
+<nav class="toc" aria-label="Widgets">
+  <h2>Widgets</h2>
+  <ol>
+    <li>
+      <a href="#find-an-area">Find an area</a>
+      <ol>
+        <li><a href="#quickstart">quickstart</a></li>
+        <li><a href="#geocoder-demo">geocoder-demo</a></li>
+        <li><a href="#address-search">address-search</a></li>
+        <li><a href="#upload-demo">upload-demo</a></li>
+      </ol>
+    </li>
+    <li>
+      <a href="#get-the-data-out">Get the data out</a>
+      <ol>
+        <li><a href="#download-demo">download-demo</a></li>
+        <li><a href="#raster-demo">raster-demo</a></li>
+        <li><a href="#parquet-query">parquet-query</a></li>
+      </ol>
+    </li>
+    <li>
+      <a href="#show-it-on-a-map">Show it on a map</a>
+      <ol>
+        <li><a href="#layers-demo">layers-demo</a></li>
+        <li><a href="#imagery-search">imagery-search</a></li>
+        <li><a href="#catalog-search">catalog-search</a></li>
+        <li><a href="#seamless-raster">seamless-raster</a></li>
+        <li><a href="#timeline-firms">timeline-firms</a></li>
+        <li><a href="#iceberg-viewer">iceberg-viewer</a></li>
+      </ol>
+    </li>
+    <li>
+      <a href="#at-scale">At scale</a>
+      <ol>
+        <li><a href="#firms-explorer">firms-explorer</a></li>
+        <li><a href="#s2-footprints">s2-footprints</a></li>
+      </ol>
+    </li>
+  </ol>
+  <div class="divider"></div>
+  <h2>Reference</h2>
+  <ol>
+    <li><a href="#packages">The packages</a></li>
+    <li><a href="#for-agents">Build with an agent</a></li>
+    <li><a href="developers.html">Developer setup</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="find-an-area">
+  <h2>Find an area</h2>
+  <p class="group-note">
+    Every widget here produces the same plain JSON <code>Area</code>: a name, a geometry to
+    draw, a geometry to filter with, a bbox that is honest about the antimeridian, and the
+    attribution you owe. What produced it does not matter downstream.
+  </p>
+  <div class="grid">
+
+    <div class="card" id="quickstart">
+      <img class="shot" src="examples/quickstart/screenshot.png" alt="A world map with a search box; Contra Costa County outlined in blue." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/quickstart/index.html">quickstart</a></h3>
+        <p>
+          The whole idea in one 90-line file: an import map, one <code>Geocoder</code> over the
+          live geoBoundaries gazetteer of 52,398 names, one <code>GeocoderControl</code>. Type
+          “contra costa”, get an outline.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/quickstart/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="geocoder-demo">
+      <img class="shot" src="examples/geocoder-demo/screenshot-live.png" alt="MapLibre map with the search dropdown open over the United Kingdom outline." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/geocoder-demo/index.html">geocoder-demo</a></h3>
+        <p>
+          The geocoder at full depth: three admin levels, a simplified outline on screen at once
+          while the full-resolution geometry arrives behind it, and a picker that swaps in the
+          5.6-million-name Overture gazetteer. Typos still resolve.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/geocoder-demo/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="address-search">
+      <img class="shot" src="examples/address-search/screenshot.png" alt="A St. Louis street map with one parcel outlined, beside a result labelled INTERPOLATED that shows which parcel range it came from." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/address-search/index.html">address-search</a></h3>
+        <p>
+          Street addresses, from a static file. St. Louis publishes 786,159 rows in one 35.7 MB
+          sorted Parquet, read by range request. <code>2108 Blair Ave</code> is not a row in it,
+          so the search finds the parcel range that holds it and shows its arithmetic.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/address-search/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="upload-demo">
+      <img class="shot" src="examples/upload-demo/screenshot.png" alt="OpenLayers map showing Fiji's two antimeridian halves plus an uploaded orange polygon." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/upload-demo/index.html">upload-demo</a></h3>
+        <p>
+          The same <code>Area</code> from a dropped GeoJSON file, drawn through the OpenLayers
+          adapter. Repairs are reported rather than hidden — unclosed ring, wrong winding, a
+          stray Z — and searching “fiji” shows the antimeridian split.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/upload-core</span>
+          <span class="pkg">@cngeo/openlayers</span>
+        </div>
+        <a class="open" href="examples/upload-demo/index.html">Open demo →</a>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section id="get-the-data-out">
+  <h2>Get the data out</h2>
+  <p class="group-note">
+    Hand an <code>Area</code> and a dataset to <code>@cngeo/extract-core</code> or
+    <code>@cngeo/raster-core</code> and get a file. You are told what a request will cost
+    before it runs, and which filters were applied to get there.
+  </p>
+  <div class="grid">
+
+    <div class="card" id="download-demo">
+      <img class="shot" src="examples/download-demo/screenshot.png" alt="Map of Liechtenstein with a download panel showing an estimate and a finished download." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/download-demo/index.html">download-demo</a></h3>
+        <p>
+          Search an area, estimate, download. Three real remote datasets, both bundled writers,
+          a progress bar, a cancel, and the ceiling that refuses a download too big for the
+          browser. The estimate reads Parquet footers only: Liechtenstein costs two requests.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/extract-core</span>
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/download-demo/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="raster-demo">
+      <img class="shot" src="examples/raster-demo/screenshot.png" alt="A clipped Sentinel-2 raster window with a band picker and a size estimate." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/raster-demo/index.html">raster-demo</a></h3>
+        <p>
+          The same <code>Area</code>, pointed at pixels. Open a remote Sentinel-2 COG or a STAC
+          item and one header read gives you its size, dtype, CRS, overviews and bands. Pick
+          bands, get an exact size, save a clipped GeoTIFF.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/raster-core</span>
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/raster-demo/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="parquet-query">
+      <img class="shot" src="examples/parquet-query/screenshot.png" alt="A map of Liechtenstein with sixteen field boundaries highlighted, a query panel reading “confidence at least 98”, and a table of the matching rows below the map." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/parquet-query/index.html">parquet-query</a></h3>
+        <p>
+          Build a query over a published GeoParquet file — a column, an operator, a value — and
+          run it with no query server and no database. The conditions compile to the predicate
+          the download path uses, so row groups prune from the file's own statistics first.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/extract-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/parquet-query/index.html">Open demo →</a>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section id="show-it-on-a-map">
+  <h2>Show it on a map</h2>
+  <p class="group-note">
+    A <code>LayerSpec</code> is plain JSON saying how to draw one thing. <code>@cngeo/stac</code>
+    makes them from STAC; <code>LayerManager</code> draws them in one ordered stack. Vector
+    tiles, COGs, GeoJSON, Iceberg tables and timelines all go in the same list.
+  </p>
+  <div class="grid">
+
+    <div class="card" id="layers-demo">
+      <img class="shot" src="examples/layers-demo/screenshot.png" alt="A map of Jamaica with a satellite image, parish boundaries and a drawn box, and a layer panel listing all three." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/layers-demo/index.html">layers-demo</a></h3>
+        <p>
+          One stack, three kinds of layer: a satellite image read straight from object storage and
+          reprojected in the browser, vector tiles drawn with their collection's own style, and a
+          GeoJSON box. The panel toggles, fades, reorders and removes them, and takes a pasted URL.
+          <strong>This is also where the basemap chooser is shown</strong> — pick Positron, Paper,
+          Bright, Dark or Satellite, the last of those drawn from a published Sentinel-2 mosaic.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/maplibre</span>
+          <span class="pkg">@cngeo/stac</span>
+        </div>
+        <a class="open" href="examples/layers-demo/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="imagery-search">
+      <img class="shot" src="examples/imagery-search/screenshot.png" alt="A map of Nairobi showing a Sentinel-2 image, with a search panel listing scenes by cloud cover, each with a thumbnail, an add icon that is ticked for the scene on the map, and a zoom-to icon." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/imagery-search/index.html">imagery-search</a></h3>
+        <p>
+          Find satellite and aerial scenes with no search server: the collection's STAC-GeoParquet
+          index is read from object storage and pruned by the map view, a date range and properties
+          such as cloud cover. One page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
+          almost nothing about how they are published.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/stac</span>
+          <span class="pkg">@cngeo/maplibre</span>
+          <span class="pkg">@cngeo/extract-core</span>
+        </div>
+        <a class="open" href="examples/imagery-search/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="catalog-search">
+      <img class="shot" src="examples/catalog-search/screenshot.png" alt="A map of Berlin covered in green dots for trees, with a search panel listing collections found for the word Bäume in the Portolan registry, one of them added." loading="lazy" />
+      <div class="body">
+        <h3>
+          <a href="examples/catalog-search/index.html">catalog-search</a>
+          <span class="badge" title="The registry index this demo reads is returning 404">Data source down</span>
+        </h3>
+        <p>
+          Search thousands of published collections in the browser. A registry publishes its index
+          as one <code>collections.parquet</code>; a search reads only the couple of megabytes of it
+          that hold titles, descriptions and extents. Narrow by words, by the map view, by catalog
+          or licence, then add what you find to the map.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/stac</span>
+          <span class="pkg">@cngeo/maplibre</span>
+          <span class="pkg">@cngeo/extract-core</span>
+        </div>
+        <a class="open" href="examples/catalog-search/index.html">Open demo →</a>
+        <p class="warn">
+          Checked 2026-12-29: the Portolan registry's
+          <code>v0.1/collections.parquet</code> returns 404, so this demo loads and then reports
+          a fetch failure. The widget itself is fine — point it at another index with
+          <code>?index=&lt;url to a collections.parquet&gt;</code>.
+        </p>
+      </div>
+    </div>
+
+    <div class="card" id="seamless-raster">
+      <img class="shot" src="examples/seamless-raster/screenshot.png" alt="A map around Zurich where the left half shows detailed field-probability imagery from one item's own GeoTIFF and the right half the collection's flat overview, with a panel listing the three tiers." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/seamless-raster/index.html">seamless-raster</a></h3>
+        <p>
+          A whole raster collection as one map. Zoom in and the ladder switches itself: the
+          collection's overview COG, then footprints read from its item mirror, then the items'
+          own GeoTIFFs at full resolution. Where a tile service publishes a mosaic, all of that
+          collapses to one XYZ source.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/stac</span>
+          <span class="pkg">@cngeo/maplibre</span>
+          <span class="pkg">@cngeo/extract-core</span>
+        </div>
+        <a class="open" href="examples/seamless-raster/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="timeline-firms">
+      <img class="shot" src="examples/timeline-firms/screenshot.png" alt="A dark map of Africa and south Asia covered in cells coloured from blue to red by how many fires were detected in the last week, above a timeline of daily bars with the last five days selected." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/timeline-firms/index.html">timeline-firms</a></h3>
+        <p>
+          Twenty-six years of NASA fire detections under a timeline. The data is 29 tile archives —
+          one a year, a rolling week, a monthly overview — and the timeline loads the two or three
+          the view needs. Drag the selection and the map recolours with no request. What is not
+          loaded is hatched, never drawn as zero.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/timeline</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/timeline-firms/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="iceberg-viewer">
+      <img class="shot" src="examples/iceberg-viewer/screenshot.png" alt="A map of the United States covered in blue dam points, with an Iceberg panel showing a snapshot picker and a notice that 2,000 of 20,000 rows are drawn." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/iceberg-viewer/index.html">iceberg-viewer</a></h3>
+        <p>
+          Apache Iceberg tables on a map, read over range requests — no catalog service, no query
+          engine. Paste a <code>metadata.json</code>, a bare table folder, a STAC collection or a
+          whole catalog. Then move through the table's snapshots: each one re-reads and redraws.
+          A sample says it is a sample rather than passing for the answer.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/stac</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/iceberg-viewer/index.html">Open demo →</a>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section id="at-scale">
+  <h2>At scale</h2>
+  <p class="group-note">
+    The same widgets, where what is worth seeing is the size of the data rather than the
+    control on the map.
+  </p>
+  <div class="grid">
+
+    <div class="card" id="firms-explorer">
+      <img class="shot" src="examples/firms-explorer/screenshot.png" alt="Map of California with fire detection points and a prune-narration panel." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/firms-explorer/index.html">firms-explorer</a></h3>
+        <p>
+          NASA FIRMS active fire detections: 632 million rows across 27 partitions, resolved
+          straight from the collection JSON. The pruning cascade is narrated stage by stage —
+          27 files to one on the time filter alone, before a byte of data is read.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/extract-core</span>
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/firms-explorer/index.html">Open demo →</a>
+      </div>
+    </div>
+
+    <div class="card" id="s2-footprints">
+      <img class="shot" src="examples/s2-footprints/screenshot.png" alt="Map of Kenya covered in Sentinel-2 footprint rectangles." loading="lazy" />
+      <div class="body">
+        <h3><a href="examples/s2-footprints/index.html">s2-footprints</a></h3>
+        <p>
+          Type a country, download every Sentinel-2 scene footprint over it: 30.4 million
+          STAC-GeoParquet rows. A whole country with no time window trips the ceiling and waits
+          for an explicit override, and the fat <code>assets</code> column stays out by default.
+        </p>
+        <div class="pkgs">
+          <span class="pkg">@cngeo/extract-core</span>
+          <span class="pkg">@cngeo/geocoder-core</span>
+          <span class="pkg">@cngeo/maplibre</span>
+        </div>
+        <a class="open" href="examples/s2-footprints/index.html">Open demo →</a>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section id="packages">
+  <h2>The packages</h2>
+  <p class="group-note">
+    Two plain JSON objects are the only coupling. An <code>Area</code> says where; a
+    <code>LayerSpec</code> says how to draw one thing. Anything that emits one can be swapped
+    for anything else that emits one.
+  </p>
+  <table>
+    <tr><th>Package</th><th>What it does</th></tr>
+    <tr><td><code>@cngeo/spec</code></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry helpers.</td></tr>
+    <tr><td><code>@cngeo/geocoder-core</code></td><td>Place-name and address search over a published cloud-native gazetteer. Emits an <code>Area</code>.</td></tr>
+    <tr><td><code>@cngeo/upload-core</code></td><td>The same <code>Area</code>, from a dropped GeoJSON file, with repairs reported.</td></tr>
+    <tr><td><code>@cngeo/extract-core</code></td><td>Filters a GeoParquet table, STAC collection or hive catalog to an <code>Area</code> and writes a file.</td></tr>
+    <tr><td><code>@cngeo/raster-core</code></td><td>Clips a COG to an <code>Area</code>, with band selection and an exact size estimate.</td></tr>
+    <tr><td><code>@cngeo/stac</code></td><td>STAC for the map: a collection as layers, imagery search over STAC-GeoParquet, catalog search, Iceberg tables.</td></tr>
+    <tr><td><code>@cngeo/timeline</code></td><td>A histogram timeline over data published as chunks of time, with no map library.</td></tr>
+    <tr><td><code>@cngeo/maplibre</code>, <code>@cngeo/openlayers</code></td><td>The map adapters. On MapLibre: the layer stack and its panel, the basemap chooser, and the search, timeline and Iceberg controls.</td></tr>
+    <tr><td><code>@cngeo/format-*</code></td><td>Optional output formats: GeoPackage, Shapefile, FlatGeobuf.</td></tr>
+  </table>
+</section>
+
+<section id="for-agents">
+  <h2>Build with an agent</h2>
+  <div class="panel agents">
+    <h3>Point it at these two files</h3>
+    <p>
+      <a href="llms.txt"><code>llms.txt</code></a> is the map: what each package is, the import
+      map, which live catalogs and tables you can read today, and where every recipe lives.
+      <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
+      is the territory: ten executable recipes, the manifest contract, and a list of pitfalls
+      ordered by how badly they bite. Every snippet in it is run against live data by
+      <code>docs/verify-snippets.mjs</code>, so it does not drift.
+    </p>
+    <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
+points to, then build me a page that &lt;what you want&gt;.</code></pre>
+    <p style="margin-top:14px">
+      Each demo is one static HTML file with its own comments, so fetching a demo's URL gives
+      your agent a working page to copy. <code>examples/quickstart/index.html</code> is the
+      smallest; <code>examples/layers-demo/index.html</code> is the one that shows the layer
+      stack, the panel and the basemap chooser together.
+    </p>
+  </div>
+</section>
+
+</main>
 </div>
 
-<h2>Try it with nothing installed</h2>
-<p>
-  This is a complete file. Save it anywhere, open it in a browser, and you have a
-  working geocoder over a 52,398-name gazetteer — nothing cloned, nothing built,
-  no package manager. The import map points at this site.
-</p>
+<footer>
+  <a href="developers.html">Developer setup</a> ·
+  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/README.md">README</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md">Contributing</a><br />
+  Code is MIT. The data each demo reads carries its own licence, and the widgets surface it —
+  geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
+</footer>
 
-<pre><code>&lt;!doctype html&gt;
-&lt;html lang="en"&gt;
-&lt;head&gt;
-&lt;meta charset="utf-8" /&gt;
-&lt;link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" /&gt;
-&lt;script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"&gt;&lt;/script&gt;
-<span class="c">&lt;!-- Map EVERY package you need transitively, not just the one you
-     import: these packages cross-import each other by bare specifier
-     (@cngeo/spec especially), and an unmapped specifier is a runtime
-     failure. An import map is strict JSON -- a // comment inside this
-     block stops it parsing and breaks every import. --&gt;</span>
-&lt;script type="importmap"&gt;
-{
-  "imports": {
-    "@cngeo/spec":          "https://cholmes.github.io/cng-map-widgets/packages/spec/src/index.js",
-    "@cngeo/geocoder-core": "https://cholmes.github.io/cng-map-widgets/packages/geocoder-core/src/index.js",
-    "@cngeo/maplibre":      "https://cholmes.github.io/cng-map-widgets/packages/maplibre/src/index.js"
-  }
-}
-&lt;/script&gt;
-&lt;style&gt;html, body { margin: 0; height: 100%; } #map { position: absolute; inset: 0; }&lt;/style&gt;
-&lt;/head&gt;
-&lt;body&gt;
-&lt;div id="map"&gt;&lt;/div&gt;
-&lt;script type="module"&gt;
+<script type="module">
+// The live geocoder above, which is examples/quickstart with the gazetteer
+// picker left off. It is also this page's proof of the claim at the top: the
+// only things it talks to are a basemap style and static Parquet on object
+// storage.
 import { Geocoder } from '@cngeo/geocoder-core';
 import { GeocoderControl } from '@cngeo/maplibre';
 
+const status = document.getElementById('hero-status');
+
 const map = new maplibregl.Map({
-  container: 'map',
+  container: 'hero-map',
   style: 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json',
-  center: [10, 25], zoom: 2,
+  center: [10, 25],
+  zoom: 1.4,
+  attributionControl: { compact: true },
 });
 
-<span class="c">// The live, published geoBoundaries gazetteer: 52,398 named admin units</span>
-<span class="c">// across ADM0/1/2, CC-BY-4.0. Static files on object storage -- there is</span>
-<span class="c">// no API and no server anywhere in this page.</span>
 const geocoder = new Geocoder({
   indexUrl: 'https://data.source.coop/portolan-mirrors/geoboundaries-catalog/names/collection.json',
   limit: 8,
-  geometry: { resolution: 'both' },
+  geometry: { resolution: 'both', upgradeDisplay: true },
 });
 
-geocoder.on('select', ({ result, area }) =&gt; {
-  console.log(result.name, area.bbox, area.vertexCount.display);
-  <span class="c">// `area` is now ready to hand to @cngeo/extract-core.</span>
+geocoder.on('load', (info) => {
+  status.textContent = `Index ready: ${info.rows.toLocaleString()} places, levels ${info.levels.join('/')}, ${info.strategy}-load in ${info.loadMs.toFixed(0)} ms. Try “contra costa”.`;
 });
+geocoder.on('select', ({ result, area }) => {
+  status.textContent = `${result.name} (${result.country}, ADM${result.level}) — ${area.vertexCount.display} vertices on screen. area.filterGeometry is ready to hand to @cngeo/extract-core.`;
+});
+geocoder.on('error', (err) => { status.textContent = `${err.code}: ${err.message}`; });
 
-<span class="c">// The control owns the combobox, the outline layer, fitBounds and the</span>
-<span class="c">// attribution line. The index is fetched lazily on first focus.</span>
-const control = new GeocoderControl({ geocoder, placeholder: 'Search for a place\u2026' });
-map.on('load', () =&gt; map.addControl(control, 'top-left'));
-&lt;/script&gt;
-&lt;/body&gt;
-&lt;/html&gt;</code></pre>
+const control = new GeocoderControl({ geocoder, placeholder: 'Search for a place…' });
 
-<p>
-  <strong>Do not add <code>hyparquet</code> to that import map.</strong> The packages
-  <code>import()</code> it themselves from pinned, exact-version CDN URLs.
-</p>
-
-<h3>Pin it</h3>
-<p>
-  The URLs above track whatever is on <code>main</code>. For anything you care about,
-  pin a tag through jsDelivr instead — same mechanism, reproducible:
-</p>
-<pre><code>https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/geocoder-core/src/index.js</code></pre>
-
-<h3>Node, or inside a bundler</h3>
-<p>
-  Honestly worse, until this is on npm. <code>npm i</code> cannot install a
-  subdirectory of a git repo, so there is no way to pull a single
-  <code>@cngeo/*</code> package from GitHub. Clone the repo and
-  <code>npm link</code>, or vendor the <code>packages/</code> directory. Then inject
-  hyparquet once, before the first <code>load()</code> — Node has no network imports,
-  and a bundler cannot rewrite the runtime-computed CDN specifier:
-</p>
-<pre><code>import * as hyparquet from 'hyparquet';
-import { compressors } from 'hyparquet-compressors';
-import { setHyparquetModules } from '@cngeo/geocoder-core';
-
-setHyparquetModules({ hyparquet, compressors });</code></pre>
-
-<h2>Or clone it</h2>
-<pre><code>git clone https://github.com/cholmes/cng-map-widgets.git
-cd cng-map-widgets
-python3 serve.py          <span class="c"># then open http://localhost:8000/examples/</span></code></pre>
-<div class="note">
-  <strong>Not <code>python3 -m http.server</code>.</strong> It answers a
-  <code>Range</code> request with <code>200</code> and the whole file. Nothing errors —
-  every range read silently becomes a full download, which against the 409 MB
-  Overture index looks like a hang rather than a failure. <code>serve.py</code> is a
-  few lines of stdlib that returns <code>206</code> properly. <code>npx serve</code> works too.
-</div>
-
-<h2>The packages</h2>
-<p>
-  The seam that makes these composable is one plain JSON object, the
-  <code>Area</code>. The geocoder emits one, the upload widget emits one, a draw tool
-  could emit one, and the download widget consumes one. The widgets that show data share a
-  second, the <code>LayerSpec</code>: how to draw one thing, as plain JSON. Nothing else couples.
-</p>
-<table>
-  <tr><th>Package</th><th>What it does</th></tr>
-  <tr><td><code>@cngeo/spec</code></td><td>The shared contracts — <code>Area</code>, the error taxonomy, the geometry helpers.</td></tr>
-  <tr><td><code>@cngeo/geocoder-core</code></td><td>Place-name search over a published cloud-native gazetteer. Emits an <code>Area</code>.</td></tr>
-  <tr><td><code>@cngeo/upload-core</code></td><td>The same <code>Area</code>, from a dropped GeoJSON file, with repairs reported.</td></tr>
-  <tr><td><code>@cngeo/extract-core</code></td><td>Filters a GeoParquet table, STAC collection or hive catalog to an <code>Area</code> and writes a file.</td></tr>
-  <tr><td><code>@cngeo/raster-core</code></td><td>Clips a COG to an <code>Area</code>, with band selection and a size estimate.</td></tr>
-  <tr><td><code>@cngeo/maplibre</code>, <code>@cngeo/openlayers</code></td><td>Map adapters: search control, area layer, viewport provider, antimeridian-aware fit. On MapLibre also a layer stack and its panel, and the imagery-search, catalog-search and timeline controls.</td></tr>
-  <tr><td><code>@cngeo/stac</code></td><td>STAC for the map: a collection as layers, imagery search over STAC-GeoParquet, search of a <code>collections.parquet</code> index.</td></tr>
-  <tr><td><code>@cngeo/timeline</code></td><td>A histogram timeline over data published as chunks of time, with no map library.</td></tr>
-  <tr><td><code>@cngeo/format-*</code></td><td>Optional output formats — GeoPackage, Shapefile, FlatGeobuf.</td></tr>
-</table>
-
-<footer>
-  <a href="examples/">Examples</a> ·
-  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/README.md">README</a> ·
-  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> (recipes for AI agents) ·
-  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·
-  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md">Contributing</a><br />
-  MIT licensed. Data shown in the examples carries its own licenses — the widgets surface them.
-</footer>
-
-</div>
+map.on('load', () => {
+  map.addControl(control, 'top-left');
+  status.textContent = 'Click the search box to load the place index — it is fetched lazily, on focus.';
+});
+</script>
 </body>
 </html>

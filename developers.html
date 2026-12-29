@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Developer setup — cng-map-widgets</title>
+<meta name="description" content="Import maps, pinning, Node and bundler injection, a server with real Range support, and the per-demo verification scripts for @cngeo/*." />
+<style>
+  :root {
+    --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
+    --line: #e2e2df; --accent: #1a56b8; --tint: #f1f3f7; --tint-line: #dde2ec;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  a { color: var(--accent); }
+  code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
+  :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
+  pre {
+    margin: 0 0 16px; padding: 15px 16px; overflow: auto; background: #1d1f21; color: #e6e6e6;
+    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  pre .c { color: #8d9499; }
+  .masthead { border-bottom: 1px solid var(--line); background: #fff; }
+  .masthead .inner { max-width: 1120px; margin: 0 auto; padding: 28px 24px 24px; }
+  .crumb { font-size: 13.5px; color: var(--muted); margin: 0 0 12px; }
+  h1 { font-size: 29px; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .lede { color: var(--muted); margin: 0; font-size: 16px; max-width: 72ch; }
+
+  .page {
+    max-width: 1120px; margin: 0 auto; padding: 0 24px 72px;
+    display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 44px; align-items: start;
+  }
+  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13.5px; }
+  nav.toc h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+    margin: 0 0 10px; font-weight: 600;
+  }
+  nav.toc ol { list-style: none; margin: 0; padding: 0; }
+  nav.toc li { margin-bottom: 9px; }
+  nav.toc a { text-decoration: none; }
+  nav.toc a:hover { text-decoration: underline; }
+  nav.toc .divider { border-top: 1px solid var(--line); margin: 18px 0; }
+
+  main { padding: 32px 0 0; min-width: 0; }
+  section { scroll-margin-top: 20px; }
+  main section + section { margin-top: 42px; }
+  h2 { font-size: 21px; margin: 0 0 10px; letter-spacing: -0.01em; }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  p, ul { max-width: 76ch; }
+  ul { padding-left: 20px; }
+  li { margin-bottom: 6px; }
+  .note {
+    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
+    padding: 12px 14px; font-size: 13.5px; margin: 0 0 20px; max-width: 76ch;
+  }
+  .note code { background: rgba(0,0,0,0.06); }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin-bottom: 16px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  td:first-child code { white-space: nowrap; }
+  footer {
+    max-width: 1120px; margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
+    font-size: 13.5px; color: var(--muted);
+  }
+  @media (max-width: 860px) {
+    .page { grid-template-columns: 1fr; gap: 0; }
+    nav.toc { position: static; padding: 28px 0 0; }
+    .masthead .inner, .page, footer { padding-left: 16px; padding-right: 16px; }
+    h1 { font-size: 24px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="inner">
+    <p class="crumb"><a href="./">cng-map-widgets</a> → Developer setup</p>
+    <h1>Developer setup</h1>
+    <p class="lede">
+      How to wire the <code>@cngeo/*</code> packages into a page, a Node script or a bundled app,
+      how to serve them, and how to run the checks that keep the demos honest.
+    </p>
+  </div>
+</header>
+
+<div class="page">
+
+<nav class="toc" aria-label="On this page">
+  <h2>On this page</h2>
+  <ol>
+    <li><a href="#one-file">One file, nothing installed</a></li>
+    <li><a href="#import-map">The import map</a></li>
+    <li><a href="#pinning">Pinning a version</a></li>
+    <li><a href="#node">Node and bundlers</a></li>
+    <li><a href="#serving">Serving the files</a></li>
+    <li><a href="#verify">Verifying the demos</a></li>
+  </ol>
+  <div class="divider"></div>
+  <h2>Elsewhere</h2>
+  <ol>
+    <li><a href="./">The widget catalogue</a></li>
+    <li><a href="llms.txt">llms.txt</a></li>
+    <li><a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a></li>
+    <li><a href="https://github.com/cholmes/cng-map-widgets">GitHub</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="one-file">
+  <h2>One file, nothing installed</h2>
+  <p>
+    This is a complete page. Save it anywhere, open it in a browser, and you have a working
+    geocoder over a 52,398-name gazetteer — nothing cloned, nothing built, no package manager.
+    The import map points at this site.
+  </p>
+
+<pre><code>&lt;!doctype html&gt;
+&lt;html lang="en"&gt;
+&lt;head&gt;
+&lt;meta charset="utf-8" /&gt;
+&lt;link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" /&gt;
+&lt;script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"&gt;&lt;/script&gt;
+<span class="c">&lt;!-- Map EVERY package you need transitively, not just the one you
+     import: these packages cross-import each other by bare specifier
+     (@cngeo/spec especially), and an unmapped specifier is a runtime
+     failure. An import map is strict JSON -- a // comment inside this
+     block stops it parsing and breaks every import. --&gt;</span>
+&lt;script type="importmap"&gt;
+{
+  "imports": {
+    "@cngeo/spec":          "https://cholmes.github.io/cng-map-widgets/packages/spec/src/index.js",
+    "@cngeo/geocoder-core": "https://cholmes.github.io/cng-map-widgets/packages/geocoder-core/src/index.js",
+    "@cngeo/maplibre":      "https://cholmes.github.io/cng-map-widgets/packages/maplibre/src/index.js"
+  }
+}
+&lt;/script&gt;
+&lt;style&gt;html, body { margin: 0; height: 100%; } #map { position: absolute; inset: 0; }&lt;/style&gt;
+&lt;/head&gt;
+&lt;body&gt;
+&lt;div id="map"&gt;&lt;/div&gt;
+&lt;script type="module"&gt;
+import { Geocoder } from '@cngeo/geocoder-core';
+import { GeocoderControl } from '@cngeo/maplibre';
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json',
+  center: [10, 25], zoom: 2,
+});
+
+<span class="c">// The live, published geoBoundaries gazetteer: 52,398 named admin units</span>
+<span class="c">// across ADM0/1/2, CC-BY-4.0. Static files on object storage -- there is</span>
+<span class="c">// no API and no server anywhere in this page.</span>
+const geocoder = new Geocoder({
+  indexUrl: 'https://data.source.coop/portolan-mirrors/geoboundaries-catalog/names/collection.json',
+  limit: 8,
+  geometry: { resolution: 'both' },
+});
+
+geocoder.on('select', ({ result, area }) =&gt; {
+  console.log(result.name, area.bbox, area.vertexCount.display);
+  <span class="c">// `area` is now ready to hand to @cngeo/extract-core.</span>
+});
+
+<span class="c">// The control owns the combobox, the outline layer, fitBounds and the</span>
+<span class="c">// attribution line. The index is fetched lazily on first focus.</span>
+const control = new GeocoderControl({ geocoder, placeholder: 'Search for a place\u2026' });
+map.on('load', () =&gt; map.addControl(control, 'top-left'));
+&lt;/script&gt;
+&lt;/body&gt;
+&lt;/html&gt;</code></pre>
+</section>
+
+<section id="import-map">
+  <h2>The import map</h2>
+  <p>
+    There is no build step, so an import map is the whole wiring. Three rules, each of which
+    fails at runtime rather than at build time:
+  </p>
+  <ul>
+    <li>
+      <strong>Map every package you need transitively.</strong> These packages cross-import each
+      other by bare specifier — <code>@cngeo/spec</code> above all — and an unmapped specifier
+      throws when the module loads.
+    </li>
+    <li>
+      <strong>Do not add <code>hyparquet</code>.</strong> The packages <code>import()</code> it
+      themselves from pinned, exact-version CDN URLs (<code>src/cdn.js</code> in each). The same
+      goes for deck.gl, PMTiles, MiniSearch, icebird and proj4.
+    </li>
+    <li>
+      <strong>An import map is strict JSON.</strong> A <code>//</code> comment inside the block
+      stops it parsing and silently disables every import in it.
+    </li>
+  </ul>
+  <p>
+    Two packages load lazily and so only need a line on a page that uses them:
+    <code>@cngeo/timeline</code> (loaded by <code>@cngeo/maplibre</code> when a
+    <code>timeline</code> layer is added) and <code>@cngeo/stac</code> (the same, for an
+    <code>iceberg</code> layer). Leave the line out and the failure arrives when the layer is
+    added, not at page load.
+  </p>
+</section>
+
+<section id="pinning">
+  <h2>Pinning a version</h2>
+  <p>
+    The <code>cholmes.github.io</code> URLs track whatever is on <code>main</code>. For anything
+    you care about, pin instead. Both of these are the same mechanism — a URL in the import map —
+    and neither needs a build step:
+  </p>
+<pre><code><span class="c"># From npm, per released version (npm view @cngeo/&lt;name&gt; version)</span>
+https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js
+
+<span class="c"># From a git tag of this repo</span>
+https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/geocoder-core/src/index.js</code></pre>
+</section>
+
+<section id="node">
+  <h2>Node and bundlers</h2>
+  <p>
+    Node has no network imports, and inside a bundler <code>import(CDN.hyparquet)</code> is a
+    runtime-computed specifier that no bundler can rewrite — so a host app that already has
+    hyparquet would fetch a second copy off the network. Inject instead, once, before the first
+    <code>load()</code> or <code>estimate()</code>:
+  </p>
+<pre><code>import * as hyparquet from 'hyparquet';                  <span class="c">// 1.33.0</span>
+import { compressors } from 'hyparquet-compressors';     <span class="c">// 1.1.3</span>
+import * as writer from 'hyparquet-writer';              <span class="c">// 0.18.0</span>
+import { setHyparquetModules as setGeocoderModules } from '@cngeo/geocoder-core';
+import { setHyparquetModules as setDownloadModules } from '@cngeo/extract-core';
+
+setGeocoderModules({ hyparquet, compressors });
+setDownloadModules({ hyparquet, compressors, writer });  <span class="c">// writer only for GeoParquet output</span></code></pre>
+  <p>
+    Every widget has the same seam for each thing it loads lazily:
+    <code>setDeckModules()</code>, <code>setPmtilesModules()</code>,
+    <code>setMinisearchModules()</code>, <code>setIcebirdModules()</code>,
+    <code>setTimelineModules()</code>, <code>setLayerControlModules()</code>, and two for
+    <code>@cngeo/format-gpkg</code>. <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md#in-node-or-inside-a-bundler">AGENTS.md</a>
+    lists them with their pinned versions.
+  </p>
+  <div class="note">
+    <strong><code>setDeckModules()</code> matters most.</strong> COGs and the timeline draw
+    through deck.gl, and deck.gl-raster needs exactly one copy of <code>@deck.gl/core</code> on
+    the page. If your app already bundles deck.gl, hand it in before the first such layer; a
+    second, different module set is refused with <code>DECK_MODULES_INVALID</code>.
+  </div>
+</section>
+
+<section id="serving">
+  <h2>Serving the files</h2>
+<pre><code>git clone https://github.com/cholmes/cng-map-widgets.git
+cd cng-map-widgets
+python3 serve.py          <span class="c"># then open http://localhost:8000/</span></code></pre>
+  <div class="note">
+    <strong>Not <code>python3 -m http.server</code>.</strong> It answers a <code>Range</code>
+    request with <code>200</code> and the whole file. Nothing errors — every range read silently
+    becomes a full download, which against the 409 MB Overture index looks like a hang rather
+    than a failure. <code>serve.py</code> is a few lines of stdlib that returns <code>206</code>
+    properly. <code>npx serve</code> works too, and so does GitHub Pages, which is why the
+    published demos work as static files.
+  </div>
+  <p>
+    Every demo also fetches live data from <code>data.source.coop</code>, so it needs network
+    access wherever it is served from.
+  </p>
+</section>
+
+<section id="verify">
+  <h2>Verifying the demos</h2>
+  <p>
+    Each demo ships a Playwright script that drives it against live data and regenerates the
+    screenshot on its card. Start <code>serve.py</code> first, then pass the script its port.
+  </p>
+<pre><code>npm test                                 <span class="c"># unit tests, offline but for two live integration tests</span>
+node docs/verify-snippets.mjs            <span class="c"># every snippet in every doc, against live data</span>
+python3 serve.py 8000 &amp;                  <span class="c"># real Range support; -m http.server will not do</span></code></pre>
+  <table>
+    <thead><tr><th>Command</th><th>What it proves</th></tr></thead>
+    <tbody>
+      <tr><td><code>node examples/quickstart/verify.mjs 8000</code></td><td>The quickstart loads the live index, searches, selects, and renders attribution.</td></tr>
+      <tr><td><code>node examples/geocoder-demo/verify-live.mjs 8000</code></td><td>ADM0, ADM1 and ADM2 all resolve against the published catalog, with real network timings.</td></tr>
+      <tr><td><code>node examples/geocoder-demo/verify-progressive.mjs 8000</code></td><td><code>resolution: 'both'</code> returns early and upgrades <code>filterGeometry</code> in the background.</td></tr>
+      <tr><td><code>node examples/geocoder-demo/verify-upgrade-display.mjs 8000</code></td><td><code>upgradeDisplay: true</code>: the “loading full detail…” notice, <code>cancelUpgrade()</code> keeping the simplified outline, and the un-cancelled outline swap with no long task over budget.</td></tr>
+      <tr><td><code>node examples/address-search/verify.mjs 8000</code></td><td>A house number that exists only inside a published parcel range resolves and interpolates, the alias/directional/suffix retries each name themselves, and <code>select()</code> yields a bbox-only <code>Area</code> from a catalog with no boundary assets.</td></tr>
+      <tr><td><code>node examples/upload-demo/verify.mjs 8000</code></td><td>Antimeridian search and a repaired GeoJSON upload, both drawn through the OpenLayers adapter.</td></tr>
+      <tr><td><code>node examples/download-demo/verify.mjs 8000</code></td><td><code>estimate()</code>, then a real GeoJSON <em>and</em> GeoParquet download of FTW Liechtenstein.</td></tr>
+      <tr><td><code>node examples/raster-demo/verify.mjs 8000</code></td><td>A COG header read, band selection, the raster size estimate, and a real clipped GeoTIFF.</td></tr>
+      <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
+      <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, the basemap chooser, and the credits owed.</td></tr>
+      <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added by a click on its card and on its footprint, “Add all” started and stopped, and its pixels on the map.</td></tr>
+      <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer. <strong>Blocked today</strong>: the registry's <code>collections.parquet</code> returns 404.</td></tr>
+      <tr><td><code>node examples/seamless-raster/verify.mjs 8000</code></td><td>One raster collection as one map: the overview COG, footprints from the item mirror's bbox covering, the items' own GeoTIFFs, and a mocked tile service whose mosaic collapses the ladder to one XYZ source.</td></tr>
+      <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days ↔ months, play, and a failed chunk retried.</td></tr>
+      <tr><td><code>node examples/iceberg-viewer/verify.mjs 8000</code></td><td>icebird loaded from its pinned CDN, a live Iceberg v3 table drawn from its own manifests, a snapshot picked and the map redrawn, a sample declared as one, a bare table root resolved through <code>version-hint.text</code>, and a dropped table folder read with no request for the table at all.</td></tr>
+      <tr><td><code>node examples/firms-explorer/verify.mjs 8000</code></td><td>Collection-JSON resolution, partition pruning, and a real download from a 632M-row table.</td></tr>
+      <tr><td><code>node examples/s2-footprints/verify.mjs 8000</code></td><td>The ceiling refusal, <code>acceptCeiling()</code>, and the default column projection.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    Three more checks need a real browser API that no Node runtime has — the File System Access
+    sink, the OPFS GeoPackage writer and the Shapefile spool. They start their own servers;
+    <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md#verifying-your-work">AGENTS.md</a>
+    has the commands and says what each one covers.
+  </p>
+</section>
+
+</main>
+</div>
+
+<footer>
+  <a href="./">The widget catalogue</a> ·
+  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md">Contributing</a><br />
+  Code is MIT. The data each demo reads carries its own licence, and the widgets surface it.
+</footer>
+
+</body>
+</html>
