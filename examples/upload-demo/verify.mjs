@@ -4,7 +4,9 @@
 // then upload examples/upload-demo/fixtures/needs-repair.geojson (via the
 // demo's hidden file input -- see the note below on why, not actual
 // OS drag-and-drop), assert both produced features on their respective
-// vector layers, screenshot. Used to produce
+// vector layers, assert the basemap LayerGroup stays at the bottom of the
+// paint order (Part 3 -- a feature-count check alone can't catch the
+// basemap painting over an outline), screenshot. Used to produce
 // examples/upload-demo/screenshot.png as verification evidence (not part
 // of `npm test`; requires serve.py (or equivalent) running on the given
 // port, serving the repo root).
@@ -148,6 +150,50 @@ if (layersWithFeatures < 2) {
 }
 
 await page.waitForTimeout(600); // let the upload outline's view.fit() animation settle
+
+// --- Part 3: the basemap must stay BELOW both outline layers, regardless
+// of whether ol-mapbox-style's apply() resolves before or after the
+// synchronous map.addLayer() calls GeocoderControl/addAreaLayer make. A
+// passing FEATURE COUNT (Parts 1-2, above) says nothing about paint
+// order -- an opaque basemap painted on TOP of a correctly-populated
+// outline layer still reports the same feature counts, and still
+// *looks* like a working basemap in a screenshot. The actual regression
+// this guards: apply() only ever inserts a style's own flat `background`
+// layer at index 0 of the collection it is given; every other layer the
+// style defines is PUSHED to the end of that collection once its fetch
+// resolves. index.html works around this by giving apply() an empty
+// LayerGroup it adds to the map FIRST -- the group holds the bottom slot
+// no matter when the style arrives -- rather than handing apply() the
+// map itself, which would let the style's later, opaque layers land on
+// top of whatever was added to the map first.
+await page.waitForFunction(
+  () => {
+    const base = window.__cngUploadDemo.base;
+    return !!base && base.getLayers().getLength() > 0;
+  },
+  { timeout: 15_000 },
+);
+const layerOrder = await page.evaluate(() => {
+  const { map, base } = window.__cngUploadDemo;
+  const arr = map.getLayers().getArray();
+  return {
+    baseIndex: arr.indexOf(base),
+    totalLayers: arr.length,
+    baseStyleLayerCount: base.getLayers().getLength(),
+  };
+});
+console.log('Basemap layer order check:', JSON.stringify(layerOrder));
+if (layerOrder.baseIndex !== 0) {
+  throw new Error(
+    `Expected the basemap LayerGroup at index 0 (the bottom of OL's paint order -- array order IS paint order, later means on top), got index ${layerOrder.baseIndex} of ${layerOrder.totalLayers} top-level layers -- the Portolan style is painting over the search/upload outlines`,
+  );
+}
+if (layerOrder.totalLayers <= 1) {
+  throw new Error('Expected layers above the basemap (the search and upload outlines) but the map only has the basemap group');
+}
+if (layerOrder.baseStyleLayerCount === 0) {
+  throw new Error('Expected the Portolan style to have populated the basemap LayerGroup by now');
+}
 
 const screenshotPath = path.join(here, 'screenshot.png');
 await page.screenshot({ path: screenshotPath });

@@ -90,6 +90,7 @@ import { GeocoderControl, addAreaLayer } from '@cngeo/openlayers';
 
 import Map from 'ol/Map.js';
 import View from 'ol/View.js';
+import LayerGroup from 'ol/layer/Group.js';
 import { apply } from 'ol-mapbox-style';
 import { fromLonLat } from 'ol/proj.js';
 
@@ -129,10 +130,24 @@ const map = new Map({
   target: 'map',
   view: new View({ center: fromLonLat([-121.9, 37.9]), zoom: 7 }),
 });
-// apply() only takes a style's own center/zoom when the map has no View
-// yet -- ours is already set above, so this demo keeps its Bay Area
-// framing instead of whatever portolan-positron declares.
-apply(map, 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json').catch((err) => {
+// The basemap goes into its own LayerGroup, added to the map SYNCHRONOUSLY
+// here -- before the GeocoderControl and addAreaLayer() calls below, which
+// call map.addLayer() of their own. apply() only inserts a style's flat
+// `background` layer at index 0; every other style layer it adds is
+// PUSHED to the end of whatever collection it's given, once the style
+// fetch resolves. If the basemap were added to `map` directly instead of
+// a group, and only once apply() resolves, the search and upload outline
+// layers (added synchronously, below) would already own the early
+// indices, and the style's later, opaque land/water/building layers would
+// land on top of them, painting over both highlights. An empty group
+// added now holds the bottom slot regardless of when the style arrives,
+// and apply() fills it in place once it does. (apply() also only takes a
+// style's own center/zoom when the map has no View yet -- ours is
+// already set above, so this demo keeps its Bay Area framing instead of
+// whatever portolan-positron declares.)
+const base = new LayerGroup();
+map.addLayer(base);
+apply(base, 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json').catch((err) => {
   setStatus(`Basemap failed to load: ${err.message}`);
 });
 
@@ -202,7 +217,7 @@ fileInputEl.addEventListener('change', async () => {
   fileInputEl.value = '';
 });
 
-window.__cngUploadDemo = { map, geocoder, searchControl, uploadOutline };
+window.__cngUploadDemo = { map, geocoder, searchControl, uploadOutline, base };
 </script>
 </body>
 </html>
