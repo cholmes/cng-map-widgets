@@ -11,6 +11,11 @@
 // reproject, resample, mask to a polygon, or apply scale/offset. Each of
 // those refusals is explicit rather than silent.
 
+// The type contract, re-exported so a consumer can name it. A JSDoc
+// typedef is module-scoped: without this line a cross-package annotation
+// naming it resolves to nothing.
+/** @typedef {import('./types.js').PruneStage} PruneStage */
+
 export const VERSION = '0.5.0';
 
 export { CDN, APPROX_BYTES, loadGeoTiff, loadZstdDec, setGeoTiffModules, clearGeoTiffModules } from './cdn.js';

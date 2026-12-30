@@ -314,7 +314,7 @@ export async function planRasterClip(descriptor, area, filter = {}, options = {}
   const decodedBytes = pixels * bytesPer;
 
   // readBytes: exact, from TileByteCounts, per file.
-  /** @type {import('./plan.js').PruneStage[]} */
+  /** @type {import('./types.js').PruneStage[]} */
   const prune = [];
   let readBytes = 0;
   let readExact = true;
