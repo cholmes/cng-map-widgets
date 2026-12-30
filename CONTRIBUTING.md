@@ -32,7 +32,7 @@ node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halve
 node docs/verify-snippets.mjs raster  # the CQL2, stac-mosaic and tier-ladder snippets
 
 python3 serve.py 8000 &
-node examples/quickstart/verify.mjs 8000
+node examples/geocoder-simple/verify.mjs 8000
 node examples/address-search/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000
 node examples/parquet-query/verify.mjs 8000

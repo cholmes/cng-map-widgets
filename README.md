@@ -71,11 +71,11 @@ JSON. Nothing else couples.
 ## 30-second quickstart
 
 A whole geocoder on a map, in one file. Nothing to install, nothing to build.
-Save this as `examples/quickstart/my-page.html` in a clone of this repo, run
+Save this as `examples/geocoder-simple/my-page.html` in a clone of this repo, run
 `python3 serve.py`, and open it — or just open the slightly longer
-[`examples/quickstart/index.html`](examples/quickstart/index.html), which is
+[`examples/geocoder-simple/index.html`](examples/geocoder-simple/index.html), which is
 this page plus a status line, and which
-[`verify.mjs`](examples/quickstart/verify.mjs) drives against live data on
+[`verify.mjs`](examples/geocoder-simple/verify.mjs) drives against live data on
 every check.
 
 This exact block was extracted from this README, served, and driven with
@@ -367,7 +367,7 @@ reading it is the source tour.
 
 | demo | what it shows |
 |---|---|
-| [`quickstart`](examples/quickstart/) | The whole library in one file — the snippet above. |
+| [`geocoder-simple`](examples/geocoder-simple/) | The whole library in one file — the snippet above. |
 | [`geocoder-demo`](examples/geocoder-demo/) | All three admin levels, progressive `select({ resolution: 'both' })`, and `?index=overture` / `?index=wof` to swap gazetteers. |
 | [`upload-demo`](examples/upload-demo/) | The composability seam on OpenLayers: a searched area and a dropped GeoJSON produce the same `Area`. Fiji exercises the antimeridian split and the projection bridge. |
 | [`download-demo`](examples/download-demo/) | Search → estimate → download, three real remote datasets, both writers, the ceiling refusal, cancel. |
@@ -383,7 +383,7 @@ reading it is the source tour.
 | [`address-search`](examples/address-search/) | Street addresses from a 786,159-row gazetteer, including house numbers that exist only inside a parcel range — with the retry rung and the interpolation arithmetic shown for every result. |
 | [`iceberg-viewer`](examples/iceberg-viewer/) | Apache Iceberg v3 tables on a map: paste a `metadata.json`, a table folder, a STAC collection or a whole catalog, then move through the snapshots — each one redraws. Drop a table folder to read it with no upload. |
 
-The quickstart and geocoder-demo carry a ⚙ **gazetteer picker** (top
+geocoder-simple and geocoder-demo carry a ⚙ **gazetteer picker** (top
 right): pick geoBoundaries, Overture or Who's On First — or paste any
 manifest URL — and the page reloads with the matching `?index=`
 parameter, so the choice is shareable. It is a zero-dependency, copyable
@@ -472,7 +472,7 @@ node docs/verify-snippets.mjs   # executes every snippet in every README + AGENT
 Then, with the server running:
 
 ```bash
-node examples/quickstart/verify.mjs 8000       # the README quickstart, live
+node examples/geocoder-simple/verify.mjs 8000       # the README quickstart, live
 node examples/geocoder-demo/verify-live.mjs 8000
 node examples/address-search/verify.mjs 8000
 node examples/download-demo/verify.mjs 8000

@@ -10,7 +10,7 @@ grey rectangle.
 ```bash
 python3 serve.py 8010 &
 node tools/make-screenshots.mjs 8010                      # all fifteen
-node tools/make-screenshots.mjs 8010 layers-demo quickstart
+node tools/make-screenshots.mjs 8010 layers-demo geocoder-simple
 ```
 
 Run it after anything that changes how a demo looks. The basemap swap to

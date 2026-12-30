@@ -39,7 +39,7 @@
     <li>
       <a href="#find-an-area">Find an area</a>
       <ol>
-        <li><a href="#quickstart">quickstart</a></li>
+        <li><a href="#geocoder-simple">geocoder-simple</a></li>
         <li><a href="#geocoder-demo">geocoder-demo</a></li>
         <li><a href="#address-search">address-search</a></li>
         <li><a href="#upload-demo">upload-demo</a></li>
@@ -110,26 +110,23 @@
 <section id="find-an-area">
   <h2>Find an area</h2>
   <p class="group-note">
-    Every widget here produces the same plain JSON <code>Area</code>: a name, a geometry to
-    draw, a geometry to filter with, a bbox that is honest about the antimeridian, and the
-    attribution you owe. What produced it does not matter downstream.
+    Search for areas and addresses, replace your geocoder with static files.
   </p>
   <div class="grid">
 
-    <div class="card" id="quickstart">
-      <img class="shot" src="examples/quickstart/screenshot.png" alt="A world map with a search box; Contra Costa County outlined in blue." loading="lazy" />
+    <div class="card" id="geocoder-simple">
+      <img class="shot" src="examples/geocoder-simple/screenshot.png" alt="A world map with a search box; Contra Costa County outlined in blue." loading="lazy" />
       <div class="body">
-        <h3><a href="examples/quickstart/index.html">quickstart</a></h3>
+        <h3><a href="examples/geocoder-simple/index.html">geocoder-simple</a></h3>
         <p>
-          The whole idea in one file: an import map, one <code>Geocoder</code> over the
-          live geoBoundaries gazetteer of 52,398 names, one <code>GeocoderControl</code>. Type
-          “contra costa”, get an outline.
+          The whole idea in one file: type “contra costa” and get an outline. No build step,
+          no server.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
           <span class="pkg">@cngeo/maplibre</span>
         </div>
-        <a class="open" href="examples/quickstart/index.html">Open demo →</a>
+        <a class="open" href="examples/geocoder-simple/index.html">Open demo →</a>
       </div>
     </div>
 
@@ -138,9 +135,8 @@
       <div class="body">
         <h3><a href="examples/geocoder-demo/index.html">geocoder-demo</a></h3>
         <p>
-          The geocoder at full depth: three admin levels, a simplified outline on screen at once
-          while the full-resolution geometry arrives behind it, and a picker that swaps in the
-          5.6-million-name Overture gazetteer. Typos still resolve.
+          The geocoder at full depth: three admin levels, outlines that sharpen as detail
+          arrives, and a 5.6-million-name gazetteer you can switch to.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
@@ -155,9 +151,8 @@
       <div class="body">
         <h3><a href="examples/address-search/index.html">address-search</a></h3>
         <p>
-          Street addresses, from a static file. St. Louis publishes 786,159 rows in one 35.7 MB
-          sorted Parquet, read by range request. <code>2108 Blair Ave</code> is not a row in it,
-          so the search finds the parcel range that holds it and shows its arithmetic.
+          Street addresses straight from a static file. Ask for a house number that was
+          never published and it interpolates, and shows its working.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
@@ -172,9 +167,8 @@
       <div class="body">
         <h3><a href="examples/upload-demo/index.html">upload-demo</a></h3>
         <p>
-          The same <code>Area</code> from a dropped GeoJSON file, drawn through the OpenLayers
-          adapter. Repairs are reported rather than hidden — unclosed ring, wrong winding, a
-          stray Z — and searching “fiji” shows the antimeridian split.
+          Drop a GeoJSON file and get the same area. Broken rings and wrong winding are
+          repaired, and reported rather than hidden.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/upload-core</span>
@@ -190,9 +184,8 @@
 <section id="get-the-data-out">
   <h2>Get the data out</h2>
   <p class="group-note">
-    Hand an <code>Area</code> and a dataset to <code>@cngeo/extract-core</code> or
-    <code>@cngeo/raster-core</code> and get a file. You are told what a request will cost
-    before it runs, and which filters were applied to get there.
+    Interact with data online, or download in your favorite legacy format, clipped to your
+    search area.
   </p>
   <div class="grid">
 
@@ -201,9 +194,8 @@
       <div class="body">
         <h3><a href="examples/download-demo/index.html">download-demo</a></h3>
         <p>
-          Search an area, estimate, download. Three real remote datasets, both bundled writers,
-          a progress bar, a cancel, and the ceiling that refuses a download too big for the
-          browser. The estimate reads Parquet footers only: Liechtenstein costs two requests.
+          Search an area, see what the download will cost, then run it. Progress, cancel,
+          and a ceiling that refuses what the browser cannot hold.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -219,9 +211,8 @@
       <div class="body">
         <h3><a href="examples/raster-demo/index.html">raster-demo</a></h3>
         <p>
-          The same <code>Area</code>, pointed at pixels. Open a remote Sentinel-2 COG or a STAC
-          item and one header read gives you its size, dtype, CRS, overviews and bands. Pick
-          bands, get an exact size, save a clipped GeoTIFF.
+          The same area, pointed at pixels. Open a remote satellite scene, pick the bands
+          you want, and save a clipped GeoTIFF.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/raster-core</span>
@@ -237,9 +228,8 @@
       <div class="body">
         <h3><a href="examples/parquet-query/index.html">parquet-query</a></h3>
         <p>
-          Build a query over a published GeoParquet file — a column, an operator, a value — and
-          run it with no query server and no database. The conditions compile to the predicate
-          the download path uses, so row groups prune from the file's own statistics first.
+          Build a query over a published file — column, operator, value — and run it with no
+          database and no query server.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -255,9 +245,7 @@
 <section id="show-it-on-a-map">
   <h2>Show it on a map</h2>
   <p class="group-note">
-    A <code>LayerSpec</code> is plain JSON saying how to draw one thing. <code>@cngeo/stac</code>
-    makes them from STAC; <code>LayerManager</code> draws them in one ordered stack. Vector
-    tiles, COGs, GeoJSON, Iceberg tables and timelines all go in the same list.
+    Search imagery, catalogs, add a timeline, view iceberg data and global mosaics.
   </p>
   <div class="grid">
 
@@ -266,11 +254,9 @@
       <div class="body">
         <h3><a href="examples/layers-demo/index.html">layers-demo</a></h3>
         <p>
-          One stack, three kinds of layer: a satellite image read straight from object storage and
-          reprojected in the browser, vector tiles drawn with their collection's own style, and a
-          GeoJSON box. The panel toggles, fades, reorders and removes them, and takes a pasted URL.
-          The basemap chooser is here too: pick Positron, Paper, Bright, Dark or Satellite, the
-          last of those drawn from a published Sentinel-2 mosaic.
+          One stack, three kinds of layer: a satellite image, vector tiles with their own
+          style, and a GeoJSON box. Toggle, fade, reorder, or paste in a URL. The basemap
+          chooser lives here too.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/maplibre</span>
@@ -285,10 +271,8 @@
       <div class="body">
         <h3><a href="examples/imagery-search/index.html">imagery-search</a></h3>
         <p>
-          Find satellite and aerial scenes with no search server: the collection's STAC-GeoParquet
-          index is read from object storage and pruned by the map view, a date range and properties
-          such as cloud cover. One page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
-          almost nothing about how they are published.
+          Find satellite and aerial scenes with no search server. Narrow by map view, date
+          and cloud cover. One page searches Sentinel-2, NAIP and OpenAerialMap.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -307,10 +291,8 @@
           <span class="badge" title="The registry index this demo reads is returning 404">Data source down</span>
         </h3>
         <p>
-          Search thousands of published collections in the browser. A registry publishes its index
-          as one <code>collections.parquet</code>; a search reads only the couple of megabytes of it
-          that hold titles, descriptions and extents. Narrow by words, by the map view, by catalog
-          or licence, then add what you find to the map.
+          Search thousands of published collections in the browser. Narrow by words, map
+          view, catalog or licence, then add what you find to the map.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -332,10 +314,8 @@
       <div class="body">
         <h3><a href="examples/seamless-raster/index.html">seamless-raster</a></h3>
         <p>
-          A whole raster collection as one map. Zoom in and the ladder switches itself: the
-          collection's overview COG, then footprints read from its item mirror, then the items'
-          own GeoTIFFs at full resolution. Where a tile service publishes a mosaic, all of that
-          collapses to one XYZ source.
+          A whole raster collection as one map. Zoom in and it switches itself: overview
+          first, then footprints, then the full-resolution images.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -351,10 +331,8 @@
       <div class="body">
         <h3><a href="examples/timeline-firms/index.html">timeline-firms</a></h3>
         <p>
-          Twenty-six years of NASA fire detections under a timeline. The data is 29 tile archives —
-          one a year, a rolling week, a monthly overview — and the timeline loads the two or three
-          the view needs. Drag the selection and the map recolours with no request. What is not
-          loaded is hatched, never drawn as zero.
+          Twenty-six years of NASA fire detections under a timeline. Drag the selection and
+          the map recolours instantly. What is not loaded is hatched, never drawn as zero.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/timeline</span>
@@ -369,10 +347,8 @@
       <div class="body">
         <h3><a href="examples/iceberg-viewer/index.html">iceberg-viewer</a></h3>
         <p>
-          Apache Iceberg tables on a map, read over range requests — no catalog service, no query
-          engine. Paste a <code>metadata.json</code>, a bare table folder, a STAC collection or a
-          whole catalog. Then move through the table's snapshots: each one re-reads and redraws.
-          A sample says it is a sample rather than passing for the answer.
+          Apache Iceberg tables on a map, with no catalog service and no query engine. Paste
+          a table or a whole catalog, then step back through its snapshots.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -388,8 +364,7 @@
 <section id="at-scale">
   <h2>At scale</h2>
   <p class="group-note">
-    The same widgets, where what is worth seeing is the size of the data rather than the
-    control on the map.
+    Examples of using the same widgets with larger datasets.
   </p>
   <div class="grid">
 
@@ -398,9 +373,8 @@
       <div class="body">
         <h3><a href="examples/firms-explorer/index.html">firms-explorer</a></h3>
         <p>
-          NASA FIRMS active fire detections: 632 million rows across 27 partitions, resolved
-          straight from the collection JSON. The pruning cascade is narrated stage by stage —
-          27 files to one on the time filter alone, before a byte of data is read.
+          632 million NASA fire detections. Watch the filters throw away 26 of the 27 files
+          before a byte of data is read.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -416,9 +390,8 @@
       <div class="body">
         <h3><a href="examples/s2-footprints/index.html">s2-footprints</a></h3>
         <p>
-          Type a country, download every Sentinel-2 scene footprint over it: 30.4 million
-          STAC-GeoParquet rows. A whole country with no time window trips the ceiling and waits
-          for an explicit override, and the fat <code>assets</code> column stays out by default.
+          Type a country and download every Sentinel-2 scene footprint over it. Ask for too
+          much and it stops and waits for you to confirm.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -434,11 +407,6 @@
 
 <section id="packages">
   <h2>The packages</h2>
-  <p class="group-note">
-    Two plain JSON objects are the only coupling. An <code>Area</code> says where; a
-    <code>LayerSpec</code> says how to draw one thing. Anything that emits one can be swapped
-    for anything else that emits one.
-  </p>
   <table>
     <tr><th>Package</th><th>What it does</th></tr>
     <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/spec/README.md"><code>@cngeo/spec</code></a></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry helpers.</td></tr>
