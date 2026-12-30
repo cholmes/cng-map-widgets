@@ -160,6 +160,44 @@ test('classifyLocalDrop sends a STAC document on, and says what an unknown drop 
   assert.match(broken.reason, /not valid JSON/);
 });
 
+test('classifyLocalDrop keeps the text of a document it recognised by contents', async () => {
+  // A 64-bit snapshot id does not survive `JSON.parse` (pitfall 14), so the
+  // reader needs the document's own bytes. The by-NAME path always read them;
+  // a document recognised by its CONTENTS used to hand back only the parsed
+  // object, and `localIcebergSource` then had nothing to parse losslessly.
+  const seen = await classifyLocalDrop(drop({ 'table.json': TABLE_METADATA }));
+  assert.equal(typeof seen.text, 'string', 'the text travels with the doc');
+  assert.deepEqual(JSON.parse(seen.text), seen.doc);
+});
+
+test('classifyLocalDrop recognises an Iceberg REST config and says why it cannot be opened', async () => {
+  // The sibling classifier returns a STRING, so testing `seen?.kind` made
+  // every branch that consults it unreachable: this document used to be
+  // reported as "neither table metadata nor a STAC document".
+  const seen = await classifyLocalDrop(drop({ 'config.json': JSON.stringify({ defaults: {}, overrides: {} }) }));
+  assert.equal(seen.kind, 'unknown');
+  assert.match(seen.reason, /REST catalog/);
+  assert.match(seen.reason, /no endpoint/, 'and says what is missing, not just that it failed');
+});
+
+test('localIcebergSource does not demand the metadata documents this one superseded', async () => {
+  // `metadata-log` names SUPERSEDED metadata files. Only a commit writes
+  // them and no read ever opens one, so requiring them in the drop refused a
+  // table whose every manifest and data file was present.
+  const metadata = {
+    'format-version': 3,
+    location: 'file:///t',
+    schemas: [],
+    snapshots: [],
+    'metadata-log': [
+      { 'timestamp-ms': 1, 'metadata-file': 'file:///t/metadata/v1.metadata.json' },
+      { 'timestamp-ms': 2, 'metadata-file': 'file:///t/metadata/v2.metadata.json' },
+    ],
+  };
+  const source = await localIcebergSource(drop({ 'metadata/v3.metadata.json': JSON.stringify(metadata) }));
+  assert.ok(source, 'the drop is readable without its own history');
+});
+
 test('chooseMetadataFile prefers version-hint.text, then vN, then the last name', async () => {
   const uuid = '546a1a0c-d521-4a26-8483-87d02feb6feb';
   const duckdb = drop({

@@ -61,7 +61,18 @@ export const DEFAULT_FEATURE_LIMIT = 5000;
  */
 export const DEFAULT_BYTE_BUDGET = 32 * 1024 * 1024;
 
-/** How long a table's cached metadata and manifest reads stay good. A commit must not stay hidden. */
+/**
+ * How long a snapshot's SPLIT manifest entries stay cached.
+ *
+ * This is a memory bound, not a freshness one, and it cannot reveal a new
+ * commit: `icebergManifests` is called with `this.metadata`, the document read
+ * once when the table was opened, so an expiry here re-walks the same
+ * manifest-list of the same snapshots. The bytes do not even move -- the
+ * resolver caches every `.avro`/`.json` range for the table's lifetime -- so
+ * what an expiry repeats is the parse. An open table is a view of one metadata
+ * document by design; a commit made since is seen by opening it again, which
+ * is what `close()` says too.
+ */
 export const CACHE_TTL_MS = 2 * 60 * 1000;
 
 const digits = /^\d+$/;
@@ -203,7 +214,12 @@ export function decodeGeoBound(bounds, fieldId) {
  * @param {any} metadata A parquet `FileMetaData`.
  * @param {string} column The geometry column's name, as the TABLE names it.
  * @param {[number, number, number, number]} bbox In the table's own CRS.
- * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number }|null}
+ * @param {{ maxBytes?: number, columns?: string[], allowOverBudget?: boolean,
+ *   maxRows?: number }} [options] `maxRows` is for a read with NO bbox, where
+ *   the rows wanted are the first ones: the walk stops once that many are
+ *   planned, so groups past it are neither charged for nor reported as the
+ *   budget stopping the read.
+ * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number, bytes: number, budgetStopped: boolean }|null}
  */
 export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   const groups = metadata?.row_groups;
@@ -214,6 +230,14 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   // be allowed 13 of them (measured: 80 MB against a 48 MB budget).
   const allowOverBudget = options.allowOverBudget !== false;
   const wanted = Array.isArray(options.columns) && options.columns.length ? new Set(options.columns) : null;
+  // How many rows the caller still wants, for a read with NO bbox: there the
+  // rows wanted are the FIRST ones, so a group past the allowance is never
+  // fetched and must not be charged for. Without this the walk ran to the
+  // byte budget, reported those bytes as `bytesPlanned` and raised
+  // `budgetStopped`, and only afterwards did `clipRanges` cut the plan down
+  // to the one group that was really read -- so a row-limited read blamed
+  // the byte budget and reported a figure many times what it fetched.
+  const maxRows = Number.isFinite(options.maxRows) ? Math.max(0, options.maxRows) : Infinity;
   // The parquet column that carries geometry statistics. Prefer one whose
   // name is the table's -- a rename since the file was written would make
   // the names differ -- and otherwise take the one that has them, since a
@@ -240,6 +264,7 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   let rowStart = 0;
   let kept = 0;
   let bytes = 0;
+  let plannedRows = 0;
   let budgetStopped = false;
   for (const group of groups) {
     const rows = Number(group.num_rows) || 0;
@@ -259,14 +284,24 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
       }
       bytes += cost;
       kept += 1;
+      plannedRows += rows;
       const last = ranges[ranges.length - 1];
       if (last && last[1] === rowStart) last[1] = rowEnd;
       else ranges.push([rowStart, rowEnd]);
+      // Enough rows are planned: stop WITHOUT `budgetStopped`, because what
+      // ended this walk is the caller's row limit, not the budget.
+      if (plannedRows >= maxRows) {
+        rowStart = rowEnd;
+        break;
+      }
     }
     rowStart = rowEnd;
   }
   return { ranges, groups: kept, groupsTotal: groups.length, bytes, budgetStopped };
 }
+
+/** A declared Iceberg type that cannot become a feature property. */
+const NESTED_TYPE = /^(map|struct|list)\b/i;
 
 /**
  * Only scalars become feature properties: a struct or a list would bloat the
@@ -729,7 +764,8 @@ export class IcebergTable {
    * the request allows.
    *
    * The order of work, and what each step costs:
-   *   1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`);
+   *   1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`; see
+   *      there for why that is a memory bound and not a freshness one);
    *   2. drop every data file whose manifest bbox cannot touch `bbox`
    *      -- zero requests, and the one thing that makes a huge table usable;
    *   3. read the surviving files one at a time, in scan order, only the
@@ -785,8 +821,6 @@ export class IcebergTable {
     const requested = (options.fields ?? []).filter((name) => name !== geometry.name);
     const attributes = requested.filter((name) => known.has(name));
     const missingFields = requested.filter((name) => !known.has(name));
-    /** Attribute columns that produced a value on at least one row. */
-    const delivered = new Set();
     /** Columns holding an integer past the safe range: strings for the whole read. */
     const unsafeColumns = new Set();
 
@@ -870,6 +904,10 @@ export class IcebergTable {
           const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs, {
             maxBytes: maxBytes === Infinity ? Infinity : Math.max(0, maxBytes - bytesPlanned),
             columns: [geometry.name, ...attributes],
+            // With a bbox, matching rows can be anywhere in the table, so
+            // every group that touches the view is in play. With none, the
+            // rows wanted are the first ones and the walk can stop there.
+            ...(bboxInCrs ? {} : { maxRows: Math.max(0, limit - features.length) }),
             // Only the very first group of the whole read may go over.
             allowOverBudget: bytesPlanned === 0,
           });
@@ -953,10 +991,7 @@ export class IcebergTable {
               const properties = {};
               for (const name of attributes) {
                 const value = toPropertyValue(row[name]);
-                if (value !== undefined) {
-                  properties[name] = value;
-                  delivered.add(name);
-                }
+                if (value !== undefined) properties[name] = value;
               }
               features.push({ type: 'Feature', geometry: shape, properties });
               if (features.length >= limit) break;
@@ -990,13 +1025,23 @@ export class IcebergTable {
 
     settleIntegers(features, attributes, unsafeColumns);
 
+    // `budgetStopped` alone makes a read incomplete, with NO `features.length`
+    // guard on it. A read that spends the whole budget inside the first file
+    // and then drops every decoded row at the row-level bbox test has read a
+    // fraction of the table and found nothing in it -- which is a sample, not
+    // an answer. Gating this on having features made that case report
+    // `complete: true` with `features: []`, so a caller (and `sampleNote`)
+    // said "nothing in this view" about a view that may hold plenty.
     const truncated =
       (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) ||
-      (budgetStopped && features.length > 0);
+      budgetStopped;
+    const megabytes = (bytesPlanned / 1024 / 1024).toFixed(0);
     const reason = stoppedByCaller
       ? `${features.length} features, and the caller stopped the read`
-      : budgetStopped && features.length > 0
-      ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${(bytesPlanned / 1024 / 1024).toFixed(0)} MB of this table holds — the rest was not read`
+      : budgetStopped && features.length === 0
+      ? `nothing in the ${megabytes} MB of this table that was read — the rest was not read, so there may be more in this view`
+      : budgetStopped
+      ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${megabytes} MB of this table holds — the rest was not read`
       : bboxUnusable
       ? `the view could not be expressed in the table's own CRS (${geometry.crs}), so the whole table was read up to the limit`
       : truncated
@@ -1050,10 +1095,16 @@ export class IcebergTable {
        * value would bloat the source -- but a column that silently vanishes
        * is worse than one that is reported. (The testbed's
        * `osm-airfield-features.source_tags` is a MAP, and used to disappear
-       * without a word.) Empty when nothing was drawn, since nothing can be
-       * said about a column no row was read from.
+       * without a word.)
+       *
+       * Read from the snapshot's DECLARED types, not from whether a value
+       * turned up: an optional scalar column that happens to be NULL on every
+       * row this read touched is perfectly drawable, and saying it "cannot be
+       * drawn (not a number, string or boolean)" is simply wrong. Declared
+       * types are also knowable on a read that drew nothing at all, so this
+       * no longer has to go empty there.
        */
-      unusableFields: features.length ? attributes.filter((name) => !delivered.has(name)) : [],
+      unusableFields: attributes.filter((name) => NESTED_TYPE.test(String(schemaFields.find((f) => f.name === name)?.type ?? ''))),
       hasDeletes,
       /** Requests and bytes THIS call spent (the manifests may have been cached). */
       read: { requests: this._stats.requests - before.requests, bytes: this._stats.bytes - before.bytes },

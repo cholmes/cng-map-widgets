@@ -263,23 +263,43 @@ export async function classifyLocalDrop(entries, options = {}) {
   const jsons = entries.filter((e) => /\.json$/i.test(e.path));
   if (jsons.length === 1) {
     const only = jsons[0];
+    let text;
     let doc;
     try {
-      doc = JSON.parse(await only.file.text());
+      text = await only.file.text();
+      doc = JSON.parse(text);
     } catch (cause) {
       return { kind: 'unknown', reason: `"${only.path}" is not valid JSON.`, cause };
     }
     if (signal?.aborted) throw cancelled();
-    if (looksLikeTableMetadata(doc)) return { kind: 'metadata-file', metadata: only, chose: 'contents', doc };
+    // `text` travels WITH `doc`: a 64-bit snapshot id does not survive
+    // `JSON.parse` (AGENTS.md pitfall 14), so the reader needs the document's
+    // own bytes to parse it through icebird's BigInt-preserving parser. The
+    // by-name path reads the text for exactly this reason; a document
+    // recognised by its contents instead must not quietly skip it.
+    if (looksLikeTableMetadata(doc)) return { kind: 'metadata-file', metadata: only, chose: 'contents', doc, text };
 
     // iceberg-input.js is this module's sibling for URLs and STAC documents.
     // It is imported lazily and defensively: this module must keep working
     // (with the shape test above) if that classifier is absent or changes.
     try {
       const { classifyIcebergDocument } = await import('./iceberg-input.js');
+      // A plain string -- 'table' | 'collection' | 'catalog' | 'rest-config'
+      // | null -- not an object with a `kind`. Testing `seen?.kind` made
+      // every branch here unreachable, so a document only this classifier
+      // recognises was reported as "neither table metadata nor STAC".
       const seen = classifyIcebergDocument?.(doc);
-      if (seen?.kind === 'table' || seen?.kind === 'metadata') return { kind: 'metadata-file', metadata: only, chose: 'contents', doc };
-      if (seen?.kind === 'collection' || seen?.kind === 'catalog') return { kind: 'stac', doc: only, stac: seen.kind, parsed: doc };
+      if (seen === 'table') return { kind: 'metadata-file', metadata: only, chose: 'contents', doc, text };
+      if (seen === 'collection' || seen === 'catalog') return { kind: 'stac', doc: only, stac: seen, parsed: doc };
+      if (seen === 'rest-config') {
+        // Recognised, and still not openable from a drop: resolving a REST
+        // catalog means walking it from the endpoint this document came
+        // from, and a dropped file carries no URL to walk from.
+        return {
+          kind: 'unknown',
+          reason: `"${only.path}" is an Iceberg REST catalog's config document, which has to be opened by its URL — a dropped copy carries no endpoint to read the catalog from.`,
+        };
+      }
     } catch {
       /* no sibling classifier: the STAC test below stands in */
     }
@@ -381,7 +401,7 @@ export async function localIcebergSource(input, options = {}) {
 
   let metadata = drop.doc;
   /** The metadata file's own text, kept so a reader can parse it losslessly (see below). */
-  let metadataText = null;
+  let metadataText = drop.text ?? null;
   if (!metadata) {
     let text;
     try {
@@ -408,10 +428,11 @@ export async function localIcebergSource(input, options = {}) {
   // Every path the metadata document itself records. Checking these NOW is
   // what turns "a Parquet parser failed on an s3:// URL eight requests later"
   // into one sentence about what was missing from the drop.
-  const recorded = [
-    ...(metadata.snapshots ?? []).map((s) => s?.['manifest-list']).filter((p) => typeof p === 'string'),
-    ...(metadata['metadata-log'] ?? []).map((e) => e?.['metadata-file']).filter((p) => typeof p === 'string'),
-  ];
+  // `metadata-log` is deliberately NOT here. It names the metadata documents
+  // this one superseded, which only a commit writes and no read ever opens:
+  // requiring them refused a table whose every manifest and data file was
+  // present, because the drop did not include its own history.
+  const recorded = [...(metadata.snapshots ?? []).map((s) => s?.['manifest-list']).filter((p) => typeof p === 'string')];
   /** @type {string[]} */
   const unreadable = [];
   for (const path of recorded) {

@@ -161,10 +161,13 @@ const SOURCE_CHECKS = {
     // A row limit is not a byte limit: a table can hold one row per row
     // group of 15 MB, and asking it for 20 features asks for 300. This is
     // the cap that makes such a table openable at all.
+    // `Infinity` is allowed, and is the documented off-switch for the budget
+    // (AGENTS.md pitfall 18, and `features()` itself takes it): refusing it
+    // here made the documented way of turning the cap off throw instead.
     if (source.maxBytes !== undefined) {
       const n = source.maxBytes;
-      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
-        throw invalid('An iceberg LayerSpec\'s source.maxBytes must be a positive number of bytes', 'source.maxBytes');
+      if (typeof n !== 'number' || Number.isNaN(n) || n <= 0) {
+        throw invalid('An iceberg LayerSpec\'s source.maxBytes must be a positive number of bytes, or Infinity to turn the budget off', 'source.maxBytes');
       }
     }
     if (source.followView !== undefined && typeof source.followView !== 'boolean') {

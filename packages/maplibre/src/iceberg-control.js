@@ -111,6 +111,21 @@ export class IcebergControl {
     this._options = options;
     this._manager = options.manager;
     this._off = [];
+    /**
+     * The last error handed to `onError`, so one failure is reported once.
+     * `_render()` runs on every model emit -- a ticked checkbox, a layer
+     * note, another layer's `moveend` re-read -- and `state.error` stays set
+     * until the next success, so reporting from there unconditionally gave a
+     * host one callback per render for a single bad URL.
+     */
+    this._reportedError = null;
+  }
+
+  /** Tell the host about a failure, once. */
+  _report(error) {
+    if (!error || error === this._reportedError) return;
+    this._reportedError = error;
+    this._options.onError?.(error);
   }
 
   onAdd(map) {
@@ -367,7 +382,7 @@ export class IcebergControl {
   _fail(cause) {
     const error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'ICEBERG_NOT_A_TABLE', { cause, retryable: false });
     this._say(error.message, true);
-    this._options.onError?.(error);
+    this._report(error);
   }
 
   _say(message, isError = false) {
@@ -380,7 +395,7 @@ export class IcebergControl {
     const state = this._model.state;
     const failed = state.status === 'error' || state.layers.find((l) => l.id === state.activeId)?.status === 'error';
     this._say(icebergStatusOf(state), Boolean(failed));
-    if (state.error) this._options.onError?.(state.error);
+    this._report(state.error);
 
     // What was found, when there is a choice to make.
     const showFound = state.status === 'resolved' && state.tables.length > 1;

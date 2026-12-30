@@ -156,6 +156,21 @@ test('an iceberg spec carries what to read of the table', () => {
   assert.equal(out.source.followView, false);
 });
 
+test('an iceberg spec may turn the byte budget off with Infinity', () => {
+  // The documented off-switch (AGENTS.md pitfall 18, and `features()` takes
+  // it): a `Number.isFinite` test refused the one value the docs name.
+  const out = validateLayerSpec(iceberg({ url: 'https://h/t/metadata/v1.metadata.json', maxBytes: Infinity }));
+  assert.equal(out.source.maxBytes, Infinity);
+  // A finite budget still has to be a positive number of bytes.
+  for (const bad of [0, -1, Number.NaN, '32']) {
+    assert.throws(
+      () => validateLayerSpec(iceberg({ url: 'https://h/t/metadata/v1.metadata.json', maxBytes: bad })),
+      (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.maxBytes',
+      `maxBytes: ${String(bad)}`,
+    );
+  }
+});
+
 test('a dropped iceberg table names itself instead of a URL', () => {
   const out = validateLayerSpec(iceberg({ local: true, ref: 'dropped:ch-aerodromes' }));
   assert.equal(out.source.ref, 'dropped:ch-aerodromes');
