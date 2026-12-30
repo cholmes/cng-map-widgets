@@ -1,5 +1,10 @@
 // @cngeo/maplibre -- public entry point.
 
+// The type contracts, re-exported so a consumer can name them. A JSDoc
+// typedef is module-scoped: without this line a cross-package annotation
+// naming it resolves to nothing.
+/** @typedef {import('./types.js').GeocoderControlOptions} GeocoderControlOptions */
+
 export const VERSION = '0.5.0';
 
 export { GeocoderControl } from './geocoder-control.js';

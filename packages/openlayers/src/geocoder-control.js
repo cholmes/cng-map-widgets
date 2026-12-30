@@ -680,7 +680,7 @@ export class GeocoderControl extends Control {
    * Mount the compact attribution widget into the map's stop-event
    * overlay container (so clicks on it never reach the map). Mirrors
    * @cngeo/maplibre's _mountAttribution; torn down in setMap.
-   * @param {import('ol/Map').default} map
+   * @param {import('ol/Map.js').default} map
    */
   _mountAttribution(map) {
     const pill = this._attributionEl;

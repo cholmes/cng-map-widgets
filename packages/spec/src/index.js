@@ -21,6 +21,15 @@
 /** @typedef {import('./layer.js').LayerKind} LayerKind */
 /** @typedef {import('./layer.js').LayerAttribution} LayerAttribution */
 /** @typedef {import('./errors.js').CngErrorCode} CngErrorCode */
+/** @typedef {import('./types.js').Area} Area */
+/** @typedef {import('./types.js').AreaDocument} AreaDocument */
+/** @typedef {import('./types.js').AreaSimplification} AreaSimplification */
+/** @typedef {import('./types.js').Predicate} Predicate */
+/** @typedef {import('./types.js').FilterSpec} FilterSpec */
+/** @typedef {import('./types.js').SpatialFilter} SpatialFilter */
+/** @typedef {import('./types.js').TimeFilter} TimeFilter */
+/** @typedef {import('./types.js').ColumnProjection} ColumnProjection */
+/** @typedef {import('./types.js').BboxCovering} BboxCovering */
 
 export const VERSION = '0.5.0';
 

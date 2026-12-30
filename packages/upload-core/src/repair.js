@@ -158,7 +158,7 @@ function repairPolygonal(geometry, counters) {
  * @param {ReadonlyArray<{ geometry?: unknown, type?: string, properties?: Record<string, unknown> }>} rawFeatures
  * @returns {{
  *   features: Array<{ geometry: AreaGeometry, properties: Record<string, unknown> }>,
- *   repairs: import('@cngeo/spec').AreaRepair[],
+ *   repairs: import('./types.js').AreaRepair[],
  * }}
  */
 export function repairFeatures(rawFeatures) {
@@ -199,7 +199,7 @@ export function repairFeatures(rawFeatures) {
     kept.push({ geometry: repaired, properties });
   }
 
-  /** @type {import('@cngeo/spec').AreaRepair[]} */
+  /** @type {import('./types.js').AreaRepair[]} */
   const repairs = [];
   if (droppedNonAreal > 0) {
     repairs.push({ kind: 'dropped-non-areal', count: droppedNonAreal, types: [...droppedNonArealTypes] });

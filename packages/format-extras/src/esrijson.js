@@ -79,7 +79,7 @@ export function estimateEsriJsonBytes(schema, rows, ctx) {
   return { min: rows.min * perRow, max: rows.max * perRow, estimate: rows.estimate * perRow, exact: false };
 }
 
-/** @returns {import('./types.js').FormatPlugin} */
+/** @returns {import('@cngeo/extract-core').FormatPlugin} */
 export function createEsriJsonFormat() {
   return {
     id: 'esrijson',

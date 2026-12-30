@@ -6,6 +6,49 @@
 // directly; dependencies on hyparquet/hyparquet-writer are loaded lazily
 // from pinned CDN URLs (see src/cdn.js), never bundled in.
 
+// The type contracts, re-exported so a consumer can name them. A JSDoc
+// typedef is module-scoped: without these lines a cross-package
+// annotation naming one resolves to nothing.
+/** @typedef {import('./types.js').BboxCovering} BboxCovering */
+/** @typedef {import('./types.js').Ceiling} Ceiling */
+/** @typedef {import('./types.js').ColumnProjection} ColumnProjection */
+/** @typedef {import('./types.js').DatasetColumn} DatasetColumn */
+/** @typedef {import('./types.js').DatasetDescriptor} DatasetDescriptor */
+/** @typedef {import('./types.js').DatasetPart} DatasetPart */
+/** @typedef {import('./types.js').DatasetTable} DatasetTable */
+/** @typedef {import('./types.js').DownloadCoreOptions} DownloadCoreOptions */
+/** @typedef {import('./types.js').DownloadHandle} DownloadHandle */
+/** @typedef {import('./types.js').DownloadRequest} DownloadRequest */
+/** @typedef {import('./types.js').DownloadResult} DownloadResult */
+/** @typedef {import('./types.js').Engine} Engine */
+/** @typedef {import('./types.js').EstimateWarning} EstimateWarning */
+/** @typedef {import('./types.js').Estimate} Estimate */
+/** @typedef {import('./types.js').FeatureBatch} FeatureBatch */
+/** @typedef {import('./types.js').FilterRequirement} FilterRequirement */
+/** @typedef {import('./types.js').FilterSpec} FilterSpec */
+/** @typedef {import('./types.js').FormatOpenContext} FormatOpenContext */
+/** @typedef {import('./types.js').FormatPlugin} FormatPlugin */
+/** @typedef {import('./types.js').FormatWriter} FormatWriter */
+/** @typedef {import('./types.js').HivePartitionedSource} HivePartitionedSource */
+/** @typedef {import('./types.js').OutputRequest} OutputRequest */
+/** @typedef {import('./types.js').ParquetSetSource} ParquetSetSource */
+/** @typedef {import('./types.js').ParquetSource} ParquetSource */
+/** @typedef {import('./types.js').PartitionEnumeration} PartitionEnumeration */
+/** @typedef {import('./types.js').PartitionKey} PartitionKey */
+/** @typedef {import('./types.js').PartitionValueFilter} PartitionValueFilter */
+/** @typedef {import('./types.js').PortolanCollectionSource} PortolanCollectionSource */
+/** @typedef {import('./types.js').Predicate} Predicate */
+/** @typedef {import('./types.js').PruneStage} PruneStage */
+/** @typedef {import('./types.js').Sink} Sink */
+/** @typedef {import('./types.js').SpatialFilter} SpatialFilter */
+/** @typedef {import('./types.js').StacGeoparquetSource} StacGeoparquetSource */
+/** @typedef {import('./types.js').TimeFilter} TimeFilter */
+// `CopySource` lives in `working-copy.js` (the working copy's own module,
+// not `types.js`), re-exported the same way so `@cngeo/stac`'s
+// `icebergCopySource` -- which implements one -- can name it from outside
+// this package.
+/** @typedef {import('./working-copy.js').CopySource} CopySource */
+
 export const VERSION = '0.5.0';
 
 export { resolveDataset, descriptorFromCollection, collectionDownloadSupport, attributionFromCollection } from './dataset-resolve.js';

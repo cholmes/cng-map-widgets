@@ -96,7 +96,7 @@ export function formatMagnitude(n) {
 
 /**
  * Default, English, i18n-override-able strings. A host overrides any
- * subset via `GeocoderControlOptions.upgradeNoticeStrings`; unset keys
+ * subset via `OlGeocoderControlOptions.upgradeNoticeStrings`; unset keys
  * fall back to these (see `describeUpgradeNotice`'s merge). `upgrading`
  * is a function, not a string, because it has to thread the formatted
  * estimate label through -- `vertexLabel` is `''` when no estimate was
