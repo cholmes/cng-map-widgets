@@ -7,6 +7,11 @@
 // prefix entry (`"ol/": "https://cdn.jsdelivr.net/npm/ol@<exact>/"`), per
 // design doc §4.2's "pinned, exact CDN URL, never a floating specifier".
 
+// The type contract, re-exported so a consumer can name it. A JSDoc
+// typedef is module-scoped: without this line a cross-package annotation
+// naming it resolves to nothing.
+/** @typedef {import('./types.js').OlGeocoderControlOptions} OlGeocoderControlOptions */
+
 export const VERSION = '0.5.0';
 
 export { GeocoderControl } from './geocoder-control.js';
