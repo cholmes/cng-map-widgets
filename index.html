@@ -6,32 +6,16 @@
 <title>cng-map-widgets — browser widgets for cloud-native geospatial data</title>
 <meta name="description" content="Zero-build browser widgets for cloud-native geospatial data: find an area, get the data out, show it on a map. No API, no server, no build step." />
 
-<!-- A map library, for the live geocoder below. Any MapLibre 4 or 5 build
-     works; this one is pinned, the same way every demo pins it. -->
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-
-<!--
-  The import map for this page's own geocoder. Relative paths, not absolute
-  ones: GitHub Pages serves this site under /cng-map-widgets/, and a leading
-  slash would look for /packages/ at the domain root and 404 there while
-  working fine under serve.py.
--->
-<script type="importmap">
-{
-  "imports": {
-    "@cngeo/spec": "./packages/spec/src/index.js",
-    "@cngeo/geocoder-core": "./packages/geocoder-core/src/index.js",
-    "@cngeo/maplibre": "./packages/maplibre/src/index.js"
-  }
-}
-</script>
+<!-- This page draws no map of its own: the demos it links to do that. It
+     loads no library, no import map and no module -- the catalogue should be
+     on screen before a tile server could have answered. -->
 
 <style>
   :root {
     --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
     --line: #e2e2df; --accent: #1a56b8; --accent-dark: #164a9f;
     --tint: #f1f3f7; --tint-ink: #41506b; --tint-line: #dde2ec;
+    --page-max: 1360px; --toc-width: 164px;
   }
   * { box-sizing: border-box; }
   body {
@@ -44,49 +28,69 @@
 
   /* ---- masthead ------------------------------------------------------ */
   .masthead { border-bottom: 1px solid var(--line); background: #fff; }
-  .masthead .inner { max-width: 1200px; margin: 0 auto; padding: 40px 24px 32px; }
-  h1 { font-size: 34px; margin: 0 0 10px; letter-spacing: -0.02em; }
-  .lede { color: #333; margin: 0 0 8px; font-size: 17px; max-width: 70ch; }
-  .lede.sub { color: var(--muted); font-size: 15px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 0; align-items: center; }
+  .masthead .inner { max-width: var(--page-max); margin: 0 auto; padding: 26px 24px 22px; }
+  .masthead .inner {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 40px; align-items: start;
+  }
+  .intro { min-width: 0; }
+  h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
+  .lede { color: #333; margin: 0 0 6px; font-size: 16px; max-width: 64ch; }
+  .lede.sub { color: var(--muted); font-size: 14px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 0; align-items: center; }
   .cta {
     display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
-    padding: 10px 18px; border-radius: 7px; font-weight: 600; font-size: 14.5px;
+    padding: 8px 15px; border-radius: 7px; font-weight: 600; font-size: 14px;
   }
   .cta:hover { background: var(--accent-dark); }
   .cta.ghost { background: none; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
   .cta.ghost:hover { background: var(--tint); }
 
-  /* ---- the live hero map --------------------------------------------- */
-  .hero { margin: 26px 0 0; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: #eef0ee; }
-  #hero-map { height: 340px; }
-  #hero-status {
-    border-top: 1px solid var(--line); background: #fff; padding: 9px 13px;
-    font-size: 12.5px; color: var(--muted);
+  /* ---- the prompt to paste into an agent ------------------------------ */
+  .prompt { border: 1px solid var(--line); border-radius: 9px; background: var(--card); overflow: hidden; }
+  .prompt header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px 8px 13px; border-bottom: 1px solid var(--line); background: var(--tint);
   }
-  .maplibregl-ctrl .cng-geocoder { margin: 10px; }
+  .prompt header span {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--tint-ink); font-weight: 600;
+  }
+  .prompt pre {
+    /* Light, against the dark `pre` the code blocks further down use: this is
+       text to read and copy, not a terminal. */
+    margin: 0; padding: 12px 14px; max-height: 320px; overflow: auto;
+    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; color: #2b2b2b; background: var(--card); border-radius: 0;
+  }
+  .copy {
+    border: 1px solid var(--line); background: var(--card); color: var(--accent);
+    border-radius: 6px; padding: 4px 11px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .copy:hover { background: #fff; border-color: var(--accent); }
+  .copy[data-copied] { color: #1d7a3d; border-color: #b7dcc2; background: #f1faf3; }
 
   /* ---- page body: sidebar + content ---------------------------------- */
   .page {
-    max-width: 1200px; margin: 0 auto; padding: 0 24px 72px;
-    display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 44px; align-items: start;
+    max-width: var(--page-max); margin: 0 auto; padding: 0 24px 72px;
+    display: grid; grid-template-columns: var(--toc-width) minmax(0, 1fr); gap: 30px; align-items: start;
   }
-  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13.5px; }
+  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13px; }
   nav.toc h2 {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
     margin: 0 0 10px; font-weight: 600;
   }
   nav.toc ol { list-style: none; margin: 0; padding: 0; }
-  nav.toc > ol > li { margin-bottom: 14px; }
+  nav.toc > ol > li { margin-bottom: 11px; }
   nav.toc > ol > li > a { font-weight: 600; text-decoration: none; display: block; padding: 2px 0; }
   nav.toc > ol > li > a:hover { text-decoration: underline; }
   nav.toc ol ol { margin: 3px 0 0; padding: 0 0 0 1px; border-left: 2px solid var(--line); }
   nav.toc ol ol a {
     display: block; padding: 2px 0 2px 10px; color: var(--muted); text-decoration: none;
-    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   nav.toc ol ol a:hover { color: var(--accent); }
-  nav.toc .divider { border-top: 1px solid var(--line); margin: 18px 0; }
+  nav.toc .divider { border-top: 1px solid var(--line); margin: 14px 0; }
 
   main { padding: 32px 0 0; min-width: 0; }
   section { scroll-margin-top: 20px; }
@@ -152,10 +156,10 @@
   }
   .status-note {
     background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
-    padding: 12px 14px; font-size: 13.5px; margin: 20px 0 0; max-width: 78ch;
+    padding: 8px 12px; font-size: 12.5px; margin: 14px 0 0; max-width: 78ch;
   }
   footer {
-    max-width: 1200px; margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
+    max-width: var(--page-max); margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
     font-size: 13.5px; color: var(--muted);
   }
 
@@ -163,8 +167,8 @@
     .page { grid-template-columns: 1fr; gap: 0; }
     nav.toc { position: static; padding: 28px 0 0; }
     nav.toc ol ol { display: none; }  /* the demo names are noise once the groups are inline */
-    h1 { font-size: 27px; }
-    .masthead .inner { padding: 28px 16px 24px; }
+    h1 { font-size: 24px; }
+    .masthead .inner { padding: 22px 16px 20px; grid-template-columns: 1fr; gap: 20px; }
     .page, footer { padding-left: 16px; padding-right: 16px; }
   }
 </style>
@@ -173,40 +177,51 @@
 
 <header class="masthead">
   <div class="inner">
-    <h1>cng-map-widgets</h1>
-    <p class="lede">
-      Browser widgets for cloud-native geospatial data. Find an area — search a published
-      gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
-      download it, clip a raster, or draw the whole thing on a map.
-    </p>
-    <p class="lede sub">
-      No API, no server, no build step. Every widget reads static files on object storage
-      over HTTP range requests. An import map is the entire setup.
-    </p>
+    <div class="intro">
+      <h1>cng-map-widgets</h1>
+      <p class="lede">
+        Browser widgets for cloud-native geospatial data. Find an area — search a published
+        gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
+        download it, clip a raster, or draw the whole thing on a map.
+      </p>
+      <p class="lede sub">
+        No API, no server, no build step. Every widget reads static files on object storage
+        over HTTP range requests. An import map is the entire setup.
+      </p>
 
-    <div class="actions">
-      <a class="cta" href="#find-an-area">See the widgets ↓</a>
-      <a class="cta ghost" href="llms.txt">llms.txt — point your agent here</a>
-      <a class="cta ghost" href="developers.html">Developer setup</a>
-      <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
+      <div class="actions">
+        <a class="cta" href="#find-an-area">See the widgets ↓</a>
+        <a class="cta ghost" href="llms.txt">llms.txt</a>
+        <a class="cta ghost" href="developers.html">Developer setup</a>
+        <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
+      </div>
+
+      <div class="status-note">
+        <strong>Status: experimental.</strong> The packages are published to npm as
+        <code>@cngeo/*</code>. The APIs work and are verified against live data on every
+        change, but they are not frozen.
+      </div>
     </div>
 
-    <!-- The pitch, running. This is examples/quickstart condensed: one
-         Geocoder over the live geoBoundaries gazetteer, one GeocoderControl,
-         and the same Portolan basemap every demo now draws on. -->
-    <div class="hero">
-      <div id="hero-map"></div>
-      <!-- A live region: this line is rewritten from script as the index
-           loads and as a result is selected, so a screen reader has to be
-           told, the way the demos' own status lines are. -->
-      <div id="hero-status" role="status" aria-live="polite">Loading the map…</div>
-    </div>
+    <!-- A prompt someone can paste whole, rather than a link to a file they
+         would have to turn into one themselves. It names the widgets the app
+         needs, so the agent reads the right recipes: the gazetteer search of
+         recipe 1, the timeline of recipe 9, and the download of recipes 3-4. -->
+    <div class="prompt">
+      <header>
+        <span>Paste this into your agent</span>
+        <button type="button" class="copy" data-copy="#agent-prompt">Copy</button>
+      </header>
+      <!-- No hard line breaks inside a sentence: `pre-wrap` wraps to the box,
+           and a text already wrapped at 60 columns then wraps twice. -->
+      <pre id="agent-prompt">Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it points to, then build me a single-page wildfire browser with the @cngeo/* widgets:
 
-    <div class="status-note">
-      <strong>Status: experimental.</strong> The packages are published to npm as
-      <code>@cngeo/*</code>; <code>npm view @cngeo/&lt;name&gt; version</code> shows what is
-      released. The APIs work and are verified against live data on every change, but they
-      are not frozen.
+- a MapLibre map with the LayerManager and the basemap chooser
+- a gazetteer search box that jumps to any US county
+- NASA FIRMS active fires on a timeline under the map, scrubbable over the last year
+- a button that downloads the detections in view as GeoParquet, with the estimate shown first
+
+One static HTML file, an import map, no build step. Follow the recipes, and keep the attribution each widget reports.</pre>
     </div>
   </div>
 </header>
@@ -657,44 +672,31 @@ points to, then build me a page that &lt;what you want&gt;.</code></pre>
   geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
 </footer>
 
-<script type="module">
-// The live geocoder above, which is examples/quickstart with the gazetteer
-// picker left off. It is also this page's proof of the claim at the top: the
-// only things it talks to are a basemap style and static Parquet on object
-// storage.
-import { Geocoder } from '@cngeo/geocoder-core';
-import { GeocoderControl } from '@cngeo/maplibre';
-
-const status = document.getElementById('hero-status');
-
-const map = new maplibregl.Map({
-  container: 'hero-map',
-  style: 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json',
-  center: [10, 25],
-  zoom: 1.4,
-  attributionControl: { compact: true },
-});
-
-const geocoder = new Geocoder({
-  indexUrl: 'https://data.source.coop/portolan-mirrors/geoboundaries-catalog/names/collection.json',
-  limit: 8,
-  geometry: { resolution: 'both', upgradeDisplay: true },
-});
-
-geocoder.on('load', (info) => {
-  status.textContent = `Index ready: ${info.rows.toLocaleString()} places, levels ${info.levels.join('/')}, ${info.strategy}-load in ${info.loadMs.toFixed(0)} ms. Try “contra costa”.`;
-});
-geocoder.on('select', ({ result, area }) => {
-  status.textContent = `${result.name} (${result.country}, ADM${result.level}) — ${area.vertexCount.display} vertices on screen. area.filterGeometry is ready to hand to @cngeo/extract-core.`;
-});
-geocoder.on('error', (err) => { status.textContent = `${err.code}: ${err.message}`; });
-
-const control = new GeocoderControl({ geocoder, placeholder: 'Search for a place…' });
-
-map.on('load', () => {
-  map.addControl(control, 'top-left');
-  status.textContent = 'Click the search box to load the place index — it is fetched lazily, on focus.';
-});
+<script>
+// The copy button. `navigator.clipboard` needs a secure context, which
+// localhost and the published site both are; anywhere else the button says so
+// rather than silently doing nothing.
+for (const button of document.querySelectorAll('.copy')) {
+  button.addEventListener('click', async () => {
+    const text = document.querySelector(button.dataset.copy)?.textContent ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = 'Copied';
+      button.dataset.copied = '';
+    } catch {
+      button.textContent = 'Press ⌘C';
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(button.dataset.copy));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    setTimeout(() => {
+      button.textContent = 'Copy';
+      delete button.dataset.copied;
+    }, 2200);
+  });
+}
 </script>
 </body>
 </html>
