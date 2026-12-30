@@ -81,9 +81,15 @@ let loading = null;
  * import * as icebird from 'icebird';
  * import { readDataFile } from 'icebird/src/read.js';
  * import { splitManifestEntries } from 'icebird/src/manifest.js';
- * import { fetchDeleteMaps } from 'icebird/src/fetch.js';
- * setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps });
+ * import { fetchDeleteMaps, readParquetMetadata } from 'icebird/src/fetch.js';
+ * import { parseIcebergJson } from 'icebird/src/json.js';
+ * setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
  * ```
+ *
+ * All of `ICEBIRD_REQUIRED_EXPORTS` has to be in there. `parseIcebergJson`
+ * and `readParquetMetadata` are NOT re-exported from the `icebird` package
+ * root, so the spread alone does not supply them and a call missing either
+ * throws before the first table is opened.
  *
  * Call it once, before the first `openIcebergTable()`.
  * @param {Record<string, any>} mods
