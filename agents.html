@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Build with an agent — cng-map-widgets</title>
+<meta name="description" content="How to point a coding agent at the @cngeo/* widgets: the two files it should read, a prompt to paste, and what each recipe covers." />
+<style>
+  :root {
+    --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
+    --line: #e2e2df; --accent: #1a56b8; --accent-dark: #164a9f;
+    --tint: #f1f3f7; --tint-ink: #41506b; --tint-line: #dde2ec;
+    --page-max: 1360px; --toc-width: 164px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  a { color: var(--accent); }
+  code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
+  :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
+
+  /* ---- top bar: a wordmark and the few links that matter -------------- */
+  .topbar { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid var(--line); }
+  .topbar .inner {
+    max-width: var(--page-max); margin: 0 auto; padding: 0 24px;
+    height: 56px; display: flex; align-items: center; gap: 20px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 9px; text-decoration: none;
+    color: var(--ink); font-weight: 650; font-size: 16px; letter-spacing: -0.015em;
+  }
+  .brand img { height: 26px; width: auto; display: block; }
+  .topbar nav { margin-left: auto; display: flex; flex-wrap: wrap; gap: 19px; font-size: 14px; }
+  .topbar nav a { color: #454545; text-decoration: none; }
+  .topbar nav a:hover { color: var(--accent); }
+  .topbar nav a[aria-current] { color: var(--accent); font-weight: 600; }
+
+  /* ---- the about block that opens the page ---------------------------- */
+  #about { padding: 6px 0 4px; }
+  h1 { font-size: 30px; margin: 0 0 10px; letter-spacing: -0.022em; }
+  .lede { color: #333; margin: 0 0 8px; font-size: 16.5px; max-width: 68ch; }
+  .lede.sub { color: var(--muted); font-size: 14.5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 0; align-items: center; }
+  .cta {
+    display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
+    padding: 8px 15px; border-radius: 7px; font-weight: 600; font-size: 14px;
+  }
+  .cta:hover { background: var(--accent-dark); }
+  .cta.ghost { background: none; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
+  .cta.ghost:hover { background: var(--tint); }
+
+  /* ---- page body: sidebar + content ---------------------------------- */
+  .page {
+    max-width: var(--page-max); margin: 0 auto; padding: 0 24px 72px;
+    display: grid; grid-template-columns: var(--toc-width) minmax(0, 1fr); gap: 30px; align-items: start;
+  }
+  nav.toc { position: sticky; top: 56px; padding: 32px 0; font-size: 13px; }
+  nav.toc h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+    margin: 0 0 10px; font-weight: 600;
+  }
+  nav.toc ol { list-style: none; margin: 0; padding: 0; }
+  nav.toc > ol > li { margin-bottom: 11px; }
+  nav.toc > ol > li > a { font-weight: 600; text-decoration: none; display: block; padding: 2px 0; }
+  nav.toc > ol > li > a:hover { text-decoration: underline; }
+  nav.toc ol ol { margin: 3px 0 0; padding: 0 0 0 1px; border-left: 2px solid var(--line); }
+  nav.toc ol ol a {
+    display: block; padding: 2px 0 2px 10px; color: var(--muted); text-decoration: none;
+    font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  nav.toc ol ol a:hover { color: var(--accent); }
+  nav.toc .divider { border-top: 1px solid var(--line); margin: 14px 0; }
+
+  main { padding: 32px 0 0; min-width: 0; }
+  section { scroll-margin-top: 20px; }
+  main h2 {
+    font-size: 21px; margin: 0 0 6px; letter-spacing: -0.01em;
+  }
+  main section + section { margin-top: 44px; }
+  .group-note { color: var(--muted); margin: 0 0 18px; font-size: 14px; max-width: 72ch; }
+  .source-hint {
+    margin: 0 0 30px; padding: 10px 14px; font-size: 13.5px; color: var(--muted);
+    background: var(--tint); border: 1px solid var(--tint-line); border-radius: 7px;
+    max-width: none;
+  }
+  p { max-width: 74ch; }
+
+  /* ---- cards ---------------------------------------------------------- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 18px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    overflow: hidden; display: flex; flex-direction: column; scroll-margin-top: 20px;
+  }
+  .card:hover { border-color: #c9ccc7; box-shadow: 0 1px 10px rgba(0,0,0,0.05); }
+  .shot {
+    display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left;
+    background: #eee; border-bottom: 1px solid var(--line);
+  }
+  .card .body { padding: 13px 15px 15px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .card h3 { margin: 0; font-size: 15.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .card h3 a { text-decoration: none; }
+  .card h3 a:hover { text-decoration: underline; }
+  .card p { margin: 0; font-size: 13.5px; color: #333; max-width: none; }
+  .pkgs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; padding-top: 8px; }
+  .pkg {
+    font: 11px/1 ui-monospace, Menlo, monospace; background: var(--tint); color: var(--tint-ink);
+    border: 1px solid var(--tint-line); border-radius: 10px; padding: 4px 7px;
+  }
+  .open { font-size: 13px; }
+  .badge {
+    display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.03em;
+    text-transform: uppercase; background: #fff1e8; color: #8a4616; border: 1px solid #f2cdb3;
+    border-radius: 10px; padding: 3px 8px; vertical-align: 2px; margin-left: 6px;
+  }
+  .card .warn {
+    background: #fff8e6; border-top: 1px solid #f0dca8; margin: 8px -15px -15px;
+    padding: 10px 15px; font-size: 12.5px; color: #5c4a1c;
+  }
+  .card .warn code { background: rgba(0,0,0,0.06); }
+
+  /* ---- panels --------------------------------------------------------- */
+  .panel {
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    padding: 18px 20px; margin: 0 0 18px;
+  }
+  .panel.agents { background: #f4f7fb; border-color: var(--tint-line); }
+  .panel h3 { margin: 0 0 8px; font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  td code { white-space: nowrap; }
+  pre {
+    margin: 10px 0 0; padding: 13px 15px; overflow: auto; background: #1d1f21; color: #e6e6e6;
+    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .status-note {
+    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
+    padding: 8px 12px; font-size: 12.5px; margin: 14px 0 0; max-width: 78ch;
+  }
+  footer {
+    max-width: var(--page-max); margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
+    font-size: 13.5px; color: var(--muted);
+  }
+
+  @media (max-width: 860px) {
+    .page { grid-template-columns: 1fr; gap: 0; }
+    nav.toc { position: static; padding: 28px 0 0; }
+    nav.toc ol ol { display: none; }  /* the demo names are noise once the groups are inline */
+    h1 { font-size: 24px; }
+    .topbar .inner { padding: 0 16px; gap: 14px; height: auto; flex-wrap: wrap; padding-bottom: 10px; }
+    .topbar nav { margin-left: 0; width: 100%; gap: 14px; font-size: 13.5px; }
+    .page, footer { padding-left: 16px; padding-right: 16px; }
+  }
+
+  /* ---- the prompt to paste into an agent (this page only) ------------- */
+  .prompt { border: 1px solid var(--line); border-radius: 9px; background: var(--card); overflow: hidden; margin: 14px 0 0; }
+  .prompt header {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 10px 8px 13px; border-bottom: 1px solid var(--line); background: var(--tint);
+  }
+  .prompt header span {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--tint-ink); font-weight: 600;
+  }
+  .prompt pre {
+    /* Light, against the dark `pre` the code blocks elsewhere use: this is
+       text to read and copy, not a terminal. */
+    margin: 0; padding: 13px 15px; max-height: none; overflow: auto;
+    font: 12.5px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; color: #2b2b2b; background: var(--card); border-radius: 0;
+  }
+  .copy {
+    border: 1px solid var(--line); background: var(--card); color: var(--accent);
+    border-radius: 6px; padding: 4px 11px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .copy:hover { background: #fff; border-color: var(--accent); }
+  .copy[data-copied] { color: #1d7a3d; border-color: #b7dcc2; background: #f1faf3; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="inner">
+    <!-- The logo drops in here when it exists:
+         <img src="logo.svg" alt="" /> before the wordmark. -->
+    <a class="brand" href="./">cng-map-widgets</a>
+    <nav aria-label="Site">
+      <a href="./">Widgets</a>
+      <a href="agents.html" aria-current="page">Build with an agent</a>
+      <a href="developers.html">Developer setup</a>
+      <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="page">
+
+<nav class="toc" aria-label="On this page">
+  <h2>On this page</h2>
+  <ol>
+    <li><a href="#start">Start here</a></li>
+    <li><a href="#prompt">A prompt to paste</a></li>
+    <li><a href="#two-files">The two files to read</a></li>
+    <li><a href="#recipes">What the recipes cover</a></li>
+    <li><a href="#habits">Habits that help</a></li>
+  </ol>
+  <div class="divider"></div>
+  <h2>Elsewhere</h2>
+  <ol>
+    <li><a href="./">The widget catalogue</a></li>
+    <li><a href="developers.html">Developer setup</a></li>
+    <li><a href="llms.txt">llms.txt</a></li>
+    <li><a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="start">
+  <h1>Build with an agent</h1>
+  <p class="lede">
+    These widgets were written to be assembled by a coding agent. Everything it needs is a
+    static file it can fetch: no API key, no account, no SDK to install.
+  </p>
+  <p class="lede sub">
+    Point it at the two files below, describe the app you want, and let it read the recipes.
+    The demos on <a href="./">the catalogue</a> are working pages it can copy from.
+  </p>
+</section>
+
+<section id="prompt">
+  <h2>A prompt to paste</h2>
+  <p>
+    A worked example rather than a template. It names the widgets the app needs, so the agent
+    reads the right recipes — the gazetteer search of recipe 1, the timeline of recipe 9, and
+    the download of recipes 3 and 4. Swap the four bullets for what you actually want.
+  </p>
+  <div class="prompt">
+    <header>
+      <span>Paste this into your agent</span>
+      <button type="button" class="copy" data-copy="#agent-prompt">Copy</button>
+    </header>
+    <!-- No hard line breaks inside a sentence: `pre-wrap` wraps to the box,
+         and a text already wrapped at 60 columns then wraps twice. -->
+    <pre id="agent-prompt">Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it points to, then build me a single-page wildfire browser with the @cngeo/* widgets:
+
+- a MapLibre map with the LayerManager and the basemap chooser
+- a gazetteer search box that jumps to any US county
+- NASA FIRMS active fires on a timeline under the map, scrubbable over the last year
+- a button that downloads the detections in view as GeoParquet, with the estimate shown first
+
+One static HTML file, an import map, no build step. Follow the recipes, and keep the attribution each widget reports.</pre>
+  </div>
+</section>
+
+<section id="two-files">
+  <h2>The two files to read</h2>
+  <div class="panel agents">
+    <h3>Point it at these</h3>
+    <p>
+      <a href="llms.txt"><code>llms.txt</code></a> says what is here: what each package is, the
+      import map, which live catalogs and tables you can read today, and where every recipe lives.
+      <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
+      is the long version: ten executable recipes, the manifest contract, and a list of pitfalls
+      ordered by how badly they bite. Every snippet in it is run against live data by
+      <code>docs/verify-snippets.mjs</code>, so it does not drift.
+    </p>
+    <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
+points to, then build me a page that &lt;what you want&gt;.</code></pre>
+  </div>
+</section>
+
+<section id="recipes">
+  <h2>What the recipes cover</h2>
+  <p>
+    AGENTS.md numbers them, so naming one in your prompt is the fastest way to get the right
+    code. Each is executable and checked against live data.
+  </p>
+  <table>
+    <thead><tr><th>Recipe</th><th>What it builds</th></tr></thead>
+    <tbody>
+      <tr><td>1, 1b</td><td>An area from a gazetteer: place names, and street addresses where the catalog publishes them.</td></tr>
+      <tr><td>2</td><td>Consuming that area — including the two fields that bite, <code>bbox</code> wrapping and a null <code>filterGeometry</code>.</td></tr>
+      <tr><td>3, 4</td><td>Filtering a GeoParquet table, STAC collection or hive catalog, estimating the cost, and writing the file.</td></tr>
+      <tr><td>5</td><td>The same area from a dropped GeoJSON file, with its repairs reported.</td></tr>
+      <tr><td>6</td><td>A layer stack on MapLibre, and the basemap chooser under it.</td></tr>
+      <tr><td>7</td><td>Imagery search over STAC-GeoParquet: Sentinel-2, NAIP, OpenAerialMap.</td></tr>
+      <tr><td>8</td><td>Catalog search over a registry of collections.</td></tr>
+      <tr><td>9</td><td>A timeline over data published as chunks of time.</td></tr>
+      <tr><td>10</td><td>An Apache Iceberg table on a map, and travel through its snapshots.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="habits">
+  <h2>Habits that help</h2>
+  <p>
+    <strong>Let it read a demo.</strong> Each one is a single static HTML file with its own
+    comments: fetch the URL to hand your agent a working page to copy.
+    <code>examples/quickstart/index.html</code> is the smallest;
+    <code>examples/layers-demo/index.html</code> shows the layer stack, the panel and the
+    basemap chooser together.
+  </p>
+  <p>
+    <strong>Name the widgets you want.</strong> "A map with a search box" leaves the choice
+    open; "the LayerManager, the basemap chooser and a gazetteer search box" sends it to three
+    specific recipes.
+  </p>
+  <p>
+    <strong>Ask it to keep the attribution.</strong> Every widget reports the credit its data
+    owes, and some of these licences are share-alike. A page that drops it is wrong, not merely
+    untidy.
+  </p>
+  <p>
+    <strong>Serve with real range support.</strong> <code>python3 -m http.server</code> answers
+    a range request with the whole file, which turns every read into a full download and no
+    error. <a href="developers.html#serving">Developer setup</a> covers what to use instead.
+  </p>
+  <div class="status-note">
+    <strong>Check what it built.</strong> These packages read live data, so a page can look
+    right and be empty. Every demo ships a Playwright script that drives it against the real
+    catalogs — <a href="developers.html#verify">the verification table</a> lists them.
+  </div>
+</section>
+
+</main>
+</div>
+
+<footer>
+  <a href="agents.html">Build with an agent</a> ·
+  <a href="developers.html">Developer setup</a> ·
+  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/README.md">README</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md">Contributing</a><br />
+  Code is MIT. The data each demo reads carries its own licence, and the widgets surface it —
+  geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
+</footer>
+
+<script>
+// The copy button. `navigator.clipboard` needs a secure context, which
+// localhost and the published site both are; anywhere else the button says so
+// rather than silently doing nothing.
+for (const button of document.querySelectorAll('.copy')) {
+  button.addEventListener('click', async () => {
+    const text = document.querySelector(button.dataset.copy)?.textContent ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = 'Copied';
+      button.dataset.copied = '';
+    } catch {
+      button.textContent = 'Press ⌘C';
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(button.dataset.copy));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    setTimeout(() => {
+      button.textContent = 'Copy';
+      delete button.dataset.copied;
+    }, 2200);
+  });
+}
+</script>
+
+</body>
+</html>

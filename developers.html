@@ -23,6 +23,22 @@
     border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   pre .c { color: #8d9499; }
+  /* ---- top bar: a wordmark and the few links that matter -------------- */
+  .topbar { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid var(--line); }
+  .topbar .inner {
+    max-width: 1120px; margin: 0 auto; padding: 0 24px;
+    height: 56px; display: flex; align-items: center; gap: 20px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 9px; text-decoration: none;
+    color: var(--ink); font-weight: 650; font-size: 16px; letter-spacing: -0.015em;
+  }
+  .brand img { height: 26px; width: auto; display: block; }
+  .topbar nav { margin-left: auto; display: flex; flex-wrap: wrap; gap: 19px; font-size: 14px; }
+  .topbar nav a { color: #454545; text-decoration: none; }
+  .topbar nav a:hover { color: var(--accent); }
+  .topbar nav a[aria-current] { color: var(--accent); font-weight: 600; }
+
   .masthead { border-bottom: 1px solid var(--line); background: #fff; }
   .masthead .inner { max-width: 1120px; margin: 0 auto; padding: 28px 24px 24px; }
   .crumb { font-size: 13.5px; color: var(--muted); margin: 0 0 12px; }
@@ -33,7 +49,7 @@
     max-width: 1120px; margin: 0 auto; padding: 0 24px 72px;
     display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 30px; align-items: start;
   }
-  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13px; }
+  nav.toc { position: sticky; top: 56px; padding: 32px 0; font-size: 13px; }
   nav.toc h2 {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
     margin: 0 0 10px; font-weight: 600;
@@ -75,9 +91,22 @@
 </head>
 <body>
 
+<header class="topbar">
+  <div class="inner">
+    <!-- The logo drops in here when it exists:
+         <img src="logo.svg" alt="" /> before the wordmark. -->
+    <a class="brand" href="./">cng-map-widgets</a>
+    <nav aria-label="Site">
+      <a href="./">Widgets</a>
+      <a href="agents.html">Build with an agent</a>
+      <a href="developers.html" aria-current="page">Developer setup</a>
+      <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a>
+    </nav>
+  </div>
+</header>
+
 <header class="masthead">
   <div class="inner">
-    <p class="crumb"><a href="./">cng-map-widgets</a> → Developer setup</p>
     <h1>Developer setup</h1>
     <p class="lede">
       How to wire the <code>@cngeo/*</code> packages into a page, a Node script or a bundled app,
@@ -344,6 +373,7 @@ python3 serve.py 8000 &amp;                  <span class="c"># real Range suppor
 
 <footer>
   <a href="./">The widget catalogue</a> ·
+  <a href="agents.html">Build with an agent</a> ·
   <a href="llms.txt">llms.txt</a> ·
   <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> ·
   <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·

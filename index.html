@@ -26,17 +26,28 @@
   code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
   :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
 
-  /* ---- masthead ------------------------------------------------------ */
-  .masthead { border-bottom: 1px solid var(--line); background: #fff; }
-  .masthead .inner { max-width: var(--page-max); margin: 0 auto; padding: 26px 24px 22px; }
-  .masthead .inner {
-    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 40px; align-items: start;
+  /* ---- top bar: a wordmark and the few links that matter -------------- */
+  .topbar { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid var(--line); }
+  .topbar .inner {
+    max-width: var(--page-max); margin: 0 auto; padding: 0 24px;
+    height: 56px; display: flex; align-items: center; gap: 20px;
   }
-  .intro { min-width: 0; }
-  h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
-  .lede { color: #333; margin: 0 0 6px; font-size: 16px; max-width: 64ch; }
-  .lede.sub { color: var(--muted); font-size: 14px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 0; align-items: center; }
+  .brand {
+    display: flex; align-items: center; gap: 9px; text-decoration: none;
+    color: var(--ink); font-weight: 650; font-size: 16px; letter-spacing: -0.015em;
+  }
+  .brand img { height: 26px; width: auto; display: block; }
+  .topbar nav { margin-left: auto; display: flex; flex-wrap: wrap; gap: 19px; font-size: 14px; }
+  .topbar nav a { color: #454545; text-decoration: none; }
+  .topbar nav a:hover { color: var(--accent); }
+  .topbar nav a[aria-current] { color: var(--accent); font-weight: 600; }
+
+  /* ---- the about block that opens the page ---------------------------- */
+  #about { padding: 6px 0 4px; }
+  h1 { font-size: 30px; margin: 0 0 10px; letter-spacing: -0.022em; }
+  .lede { color: #333; margin: 0 0 8px; font-size: 16.5px; max-width: 68ch; }
+  .lede.sub { color: var(--muted); font-size: 14.5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 0; align-items: center; }
   .cta {
     display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
     padding: 8px 15px; border-radius: 7px; font-weight: 600; font-size: 14px;
@@ -45,37 +56,12 @@
   .cta.ghost { background: none; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
   .cta.ghost:hover { background: var(--tint); }
 
-  /* ---- the prompt to paste into an agent ------------------------------ */
-  .prompt { border: 1px solid var(--line); border-radius: 9px; background: var(--card); overflow: hidden; }
-  .prompt header {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 10px 8px 13px; border-bottom: 1px solid var(--line); background: var(--tint);
-  }
-  .prompt header span {
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
-    color: var(--tint-ink); font-weight: 600;
-  }
-  .prompt pre {
-    /* Light, against the dark `pre` the code blocks further down use: this is
-       text to read and copy, not a terminal. */
-    margin: 0; padding: 12px 14px; max-height: 320px; overflow: auto;
-    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
-    white-space: pre-wrap; color: #2b2b2b; background: var(--card); border-radius: 0;
-  }
-  .copy {
-    border: 1px solid var(--line); background: var(--card); color: var(--accent);
-    border-radius: 6px; padding: 4px 11px; font-size: 12.5px; font-weight: 600;
-    cursor: pointer; font-family: inherit; white-space: nowrap;
-  }
-  .copy:hover { background: #fff; border-color: var(--accent); }
-  .copy[data-copied] { color: #1d7a3d; border-color: #b7dcc2; background: #f1faf3; }
-
   /* ---- page body: sidebar + content ---------------------------------- */
   .page {
     max-width: var(--page-max); margin: 0 auto; padding: 0 24px 72px;
     display: grid; grid-template-columns: var(--toc-width) minmax(0, 1fr); gap: 30px; align-items: start;
   }
-  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13px; }
+  nav.toc { position: sticky; top: 56px; padding: 32px 0; font-size: 13px; }
   nav.toc h2 {
     font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
     margin: 0 0 10px; font-weight: 600;
@@ -168,61 +154,25 @@
     nav.toc { position: static; padding: 28px 0 0; }
     nav.toc ol ol { display: none; }  /* the demo names are noise once the groups are inline */
     h1 { font-size: 24px; }
-    .masthead .inner { padding: 22px 16px 20px; grid-template-columns: 1fr; gap: 20px; }
+    .topbar .inner { padding: 0 16px; gap: 14px; height: auto; flex-wrap: wrap; padding-bottom: 10px; }
+    .topbar nav { margin-left: 0; width: 100%; gap: 14px; font-size: 13.5px; }
     .page, footer { padding-left: 16px; padding-right: 16px; }
   }
 </style>
 </head>
 <body>
 
-<header class="masthead">
+<header class="topbar">
   <div class="inner">
-    <div class="intro">
-      <h1>cng-map-widgets</h1>
-      <p class="lede">
-        Browser widgets for cloud-native geospatial data. Find an area — search a published
-        gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
-        download it, clip a raster, or draw the whole thing on a map.
-      </p>
-      <p class="lede sub">
-        No API, no server, no build step. Every widget reads static files on object storage
-        over HTTP range requests. An import map is the entire setup.
-      </p>
-
-      <div class="actions">
-        <a class="cta" href="#find-an-area">See the widgets ↓</a>
-        <a class="cta ghost" href="llms.txt">llms.txt</a>
-        <a class="cta ghost" href="developers.html">Developer setup</a>
-        <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
-      </div>
-
-      <div class="status-note">
-        <strong>Status: experimental.</strong> The packages are published to npm as
-        <code>@cngeo/*</code>. The APIs work and are verified against live data on every
-        change, but they are not frozen.
-      </div>
-    </div>
-
-    <!-- A prompt someone can paste whole, rather than a link to a file they
-         would have to turn into one themselves. It names the widgets the app
-         needs, so the agent reads the right recipes: the gazetteer search of
-         recipe 1, the timeline of recipe 9, and the download of recipes 3-4. -->
-    <div class="prompt">
-      <header>
-        <span>Paste this into your agent</span>
-        <button type="button" class="copy" data-copy="#agent-prompt">Copy</button>
-      </header>
-      <!-- No hard line breaks inside a sentence: `pre-wrap` wraps to the box,
-           and a text already wrapped at 60 columns then wraps twice. -->
-      <pre id="agent-prompt">Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it points to, then build me a single-page wildfire browser with the @cngeo/* widgets:
-
-- a MapLibre map with the LayerManager and the basemap chooser
-- a gazetteer search box that jumps to any US county
-- NASA FIRMS active fires on a timeline under the map, scrubbable over the last year
-- a button that downloads the detections in view as GeoParquet, with the estimate shown first
-
-One static HTML file, an import map, no build step. Follow the recipes, and keep the attribution each widget reports.</pre>
-    </div>
+    <!-- The logo drops in here when it exists:
+         <img src="logo.svg" alt="" /> before the wordmark. -->
+    <a class="brand" href="./">cng-map-widgets</a>
+    <nav aria-label="Site">
+      <a href="./" aria-current="page">Widgets</a>
+      <a href="agents.html">Build with an agent</a>
+      <a href="developers.html">Developer setup</a>
+      <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a>
+    </nav>
   </div>
 </header>
 
@@ -231,6 +181,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 <nav class="toc" aria-label="Widgets">
   <h2>Widgets</h2>
   <ol>
+    <li><a href="#about">About</a></li>
     <li>
       <a href="#find-an-area">Find an area</a>
       <ol>
@@ -271,12 +222,37 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
   <h2>Reference</h2>
   <ol>
     <li><a href="#packages">The packages</a></li>
-    <li><a href="#for-agents">Build with an agent</a></li>
+    <li><a href="agents.html">Build with an agent</a></li>
     <li><a href="developers.html">Developer setup</a></li>
   </ol>
 </nav>
 
 <main>
+
+<section id="about">
+  <h1>cng-map-widgets</h1>
+  <p class="lede">
+    Browser widgets for cloud-native geospatial data. Find an area — search a published
+    gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
+    download it, clip a raster, or draw the whole thing on a map.
+  </p>
+  <p class="lede sub">
+    No API, no server, no build step. Every widget reads static files on object storage
+    over HTTP range requests. An import map is the entire setup.
+  </p>
+
+  <div class="actions">
+    <a class="cta" href="#find-an-area">See the widgets ↓</a>
+    <a class="cta ghost" href="agents.html">Build with an agent</a>
+    <a class="cta ghost" href="developers.html">Developer setup</a>
+  </div>
+
+  <div class="status-note">
+    <strong>Status: experimental.</strong> The packages are published to npm as
+    <code>@cngeo/*</code>. The APIs work and are verified against live data on every
+    change, but they are not frozen.
+  </div>
+</section>
 
 <!-- This replaces the "View source" dialog the old gallery carried. The
      demos are plain static files, so the browser's own view-source is the
@@ -633,34 +609,11 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
   </table>
 </section>
 
-<section id="for-agents">
-  <h2>Build with an agent</h2>
-  <div class="panel agents">
-    <h3>Point it at these two files</h3>
-    <p>
-      <a href="llms.txt"><code>llms.txt</code></a> says what is here: what each package is, the
-      import map, which live catalogs and tables you can read today, and where every recipe lives.
-      <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
-      is the long version: ten executable recipes, the manifest contract, and a list of pitfalls
-      ordered by how badly they bite. Every snippet in it is run against live data by
-      <code>docs/verify-snippets.mjs</code>, so it does not drift.
-    </p>
-    <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
-points to, then build me a page that &lt;what you want&gt;.</code></pre>
-    <p style="margin-top:14px">
-      Each demo is one static HTML file with its own comments: view source in your browser to
-      read one, or fetch its URL to hand your agent a working page to copy.
-      <code>examples/quickstart/index.html</code> is the
-      smallest; <code>examples/layers-demo/index.html</code> is the one that shows the layer
-      stack, the panel and the basemap chooser together.
-    </p>
-  </div>
-</section>
-
 </main>
 </div>
 
 <footer>
+  <a href="agents.html">Build with an agent</a> ·
   <a href="developers.html">Developer setup</a> ·
   <a href="llms.txt">llms.txt</a> ·
   <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a> ·
@@ -672,31 +625,5 @@ points to, then build me a page that &lt;what you want&gt;.</code></pre>
   geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
 </footer>
 
-<script>
-// The copy button. `navigator.clipboard` needs a secure context, which
-// localhost and the published site both are; anywhere else the button says so
-// rather than silently doing nothing.
-for (const button of document.querySelectorAll('.copy')) {
-  button.addEventListener('click', async () => {
-    const text = document.querySelector(button.dataset.copy)?.textContent ?? '';
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = 'Copied';
-      button.dataset.copied = '';
-    } catch {
-      button.textContent = 'Press ⌘C';
-      const range = document.createRange();
-      range.selectNodeContents(document.querySelector(button.dataset.copy));
-      const selection = getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-    }
-    setTimeout(() => {
-      button.textContent = 'Copy';
-      delete button.dataset.copied;
-    }, 2200);
-  });
-}
-</script>
 </body>
 </html>
