@@ -2390,6 +2390,12 @@ npm test                              # 1,400+ unit tests. Offline, but for two 
                                       # fail when that host does: re-run before believing them.
 npm run check:deck                    # the committed deck.gl bundle equals a fresh build
 npm run check:icebird                 # the committed icebird bundle equals a fresh build
+npm run check:types                   # every JSDoc `import('...').Type` resolves. Reports ONLY
+                                      # TS2307/TS2694/TS2305 -- a reference to a type that does
+                                      # not exist. The ~470 other errors tsc finds in plain JS
+                                      # are out of scope and do not fail it. `-- --all` to see
+                                      # the raw output. This is the ONLY typecheck; there is no
+                                      # TypeScript build step and types are JSDoc typedefs.
 node docs/verify-snippets.mjs         # every snippet in every doc, against live data
 node docs/verify-snippets.mjs agents  # just this file's recipes 1, 1b and 2-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
