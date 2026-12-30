@@ -6,9 +6,11 @@
 // `@cngeo/maplibre`'s `GeocoderControl`.
 
 /**
- * How an `OlGeocoderControl` is configured. `target`/`element` are OL
- * `Control` constructor options (an existing DOM node, or its id, to
- * render into instead of the default floating control). `featureProjection`
+ * How an `OlGeocoderControl` is configured. `target` is the OL `Control`
+ * constructor option (an existing DOM node, or its id, to render into
+ * instead of the default floating control); `element` is not accepted,
+ * because the control always builds its own container and passes that as
+ * OL's `element` itself. `featureProjection`
  * is the map view's projection code (e.g. `'EPSG:3857'`), forwarded to
  * `addAreaLayer`/`viewportProvider` so geometry drawn or read through this
  * control reprojects correctly; everything else mirrors

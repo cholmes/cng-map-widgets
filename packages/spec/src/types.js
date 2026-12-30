@@ -14,21 +14,14 @@
 // is wrong.
 
 /**
- * A bounding box as `[west, south, east, north]` in lon/lat degrees.
- *
- * SIGNED: `west > east` means the box wraps the antimeridian, so arithmetic
- * like `east - west` is wrong for Fiji and Russia. Use `Area.bboxes`, which
- * is split so that every entry has `west <= east`.
- * @typedef {[number, number, number, number]} BBox
- */
-
-/**
  * What a filter does with the area's geometry.
  *
  * `'bbox'` tests each row against the box alone; `'intersects'` (the
  * default downstream) tests the row's own geometry; `'clip'` is accepted by
  * the spec and refused by this build with `FILTER_REQUIRES_ENGINE`.
- * @typedef {{ mode?: 'bbox'|'intersects'|'clip' }} SpatialFilter
+ * `includeBboxTouch` is forwarded to `rowMatchesArea`, which reads it to
+ * decide whether a row whose bbox only touches the area's edge counts.
+ * @typedef {{ mode?: 'bbox'|'intersects'|'clip', includeBboxTouch?: boolean }} SpatialFilter
  */
 
 /**
@@ -60,13 +53,36 @@
  */
 
 /**
- * How a table's per-row bounding box can be read, for pruning.
+ * How a table's per-row(-group) bounding box can be read, for pruning.
  *
- * `'struct'` names a plain struct column with `xmin`/`ymin`/`xmax`/`ymax`
- * members. `'none'` means there is no readable covering -- which no longer
- * implies a full scan, since a GeoParquet 2.0 geometry column carries
- * per-row-group statistics in the footer instead.
- * @typedef {{ kind: 'struct'|'none', column?: string }} BboxCovering
+ * Four kinds, all four of which this package's own `conditions.js` reads:
+ * `'struct'` names a struct column (`fields` renames its members from the
+ * `xmin`/`ymin`/`xmax`/`ymax` default); `'columns'` names four separate
+ * top-level columns; `'native'` means the geometry column itself carries
+ * per-row-group bounds in the Parquet footer (GeoParquet 2.0's native
+ * `GEOMETRY` logical type); `'none'` means there is no readable covering,
+ * which no longer implies a full scan now that the native-statistics
+ * fallback exists. `bboxWithin` builds SQL from the first two, and
+ * `compileConditions` refuses `within` on the other two
+ * (`'no-bbox-covering'`).
+ *
+ * `@cngeo/extract-core` re-exports this rather than declaring its own: its
+ * `deriveCovering` is what PRODUCES the `'columns'` kind, and
+ * `queryCopy` hands the result straight back to `compileConditions` here,
+ * so the two must be the same type or the round trip does not typecheck.
+ * @typedef {{
+ *   kind: 'struct',
+ *   column: string,
+ *   fields?: { xmin: string, ymin: string, xmax: string, ymax: string },
+ * } | {
+ *   kind: 'columns',
+ *   xmin: string, ymin: string, xmax: string, ymax: string,
+ * } | {
+ *   kind: 'native',
+ *   column: string,
+ * } | {
+ *   kind: 'none',
+ * }} BboxCovering
  */
 
 /**
@@ -76,11 +92,22 @@
  * carries `arg`. This is the one predicate vocabulary in the system: a typed
  * query panel compiles to it, a published CQL2 selection rule parses to it,
  * and both `evaluatePredicate` and the row-group pruner read it.
+ *
+ * The operand lives in a different field per `op`, which is the trap here:
+ * the comparisons and `like` family carry `value`, but `in`/`not_in` carry
+ * `values` (an array) and `between` carries `low`/`high`. Putting an `in`
+ * list on `value` makes `evaluatePredicate` throw on `predicate.values`
+ * and the pruner match nothing -- see `cql2.js`'s parser, which is what
+ * emits these, and `predicate.js`'s evaluator, which is what reads them.
+ * `is_null`/`is_not_null` carry no operand at all.
  * @typedef {{
  *   col?: string,
  *   op: '='|'!='|'<'|'<='|'>'|'>='|'is_null'|'is_not_null'|'in'|'not_in'
  *      |'between'|'like'|'ilike'|'not_like'|'and'|'or'|'not',
  *   value?: unknown,
+ *   values?: (string|number|boolean|null)[],
+ *   low?: string|number,
+ *   high?: string|number,
  *   args?: Predicate[],
  *   arg?: Predicate,
  * }} Predicate
@@ -89,16 +116,25 @@
 /**
  * A request to narrow a dataset: `cng-filter/1.0`. Plain JSON.
  *
- * `area` is either an inline `AreaDocument` or `{ ref: 'area' }`, deferring
- * to the `Area` passed at call time.
+ * `area` is either an inline `AreaDocument` -- the WIRE form, a GeoJSON
+ * Feature, which `downloadRequest` passes through `fromAreaDocument` --
+ * or `{ ref: 'area' }`, deferring to the `Area` passed at call time. It is
+ * not an `Area`: handing a live `Area` over yields an object with no
+ * `bboxes` and an `AREA_EMPTY` refusal.
+ *
+ * `partitions` is the explicit per-key escape hatch (design doc §2.2),
+ * read by `@cngeo/extract-core`'s partition pruning cascade; its values
+ * are that package's `PartitionValueFilter`, which this package has no
+ * need to name.
  * @typedef {{
  *   spec?: 'cng-filter/1.0',
- *   area?: Area|{ ref: 'area' }|null,
+ *   area?: AreaDocument|{ ref: 'area' }|null,
  *   spatial?: SpatialFilter,
  *   time?: TimeFilter,
  *   where?: Predicate[],
  *   whereSql?: string,
  *   columns?: ColumnProjection,
+ *   partitions?: Record<string, unknown>,
  *   limit?: number|null,
  * }} FilterSpec
  */
@@ -158,6 +194,21 @@
  * }} Area
  */
 
+/**
+ * An `Area` in its wire form: a GeoJSON `Feature` whose extras live under
+ * namespaced `area:*` properties, snake_cased (design doc §1.6). This is
+ * what `toAreaDocument` writes and `fromAreaDocument` validates on the way
+ * back in -- and what opens unchanged in geojson.io, QGIS and `ogr2ogr`,
+ * which is the whole point of the shape.
+ * @typedef {{
+ *   type: 'Feature',
+ *   bbox: BBox,
+ *   geometry: AreaGeometry,
+ *   properties: Record<string, unknown>,
+ * }} AreaDocument
+ */
+
+/** @typedef {import('./bbox.js').BBox} BBox */
 /** @typedef {import('./area.js').AreaGeometry} AreaGeometry */
 /** @typedef {import('./area.js').AreaAttribution} AreaAttribution */
 

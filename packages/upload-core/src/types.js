@@ -11,12 +11,18 @@
  * or GeoPackage upload hands in its own rather than making this package
  * depend on a parser. `read()` is loose on purpose: it may return bare
  * geometries as well as features, and the repair pass accepts both.
+ *
+ * The resolved key is `features`, which `areaFromFile` destructures and
+ * renames (`const { features: rawFeatures, declaredCrs } = await
+ * reader.read(...)`). A reader that resolves `{ rawFeatures }` instead
+ * hands over `undefined` and fails as `AREA_EMPTY`, which names nothing
+ * about the real mistake -- so the key matters more than its looseness.
  * @typedef {{
  *   id: string,
  *   extensions: string[],
  *   mediaTypes: string[],
  *   read: (file: File, signal?: AbortSignal) => Promise<{
- *     rawFeatures: unknown[],
+ *     features: unknown[],
  *     declaredCrs?: string|null,
  *   }>,
  * }} GeometryReader
@@ -46,6 +52,7 @@
  * back to the bounding boxes.
  * @typedef {{
  *   code: 'repaired'|'overlapping-features'|'simplified'|'degraded-to-bbox'|'assumed-4326',
+ *   count?: number,
  *   detail?: unknown,
  *   declared?: string|null,
  *   repairs?: AreaRepair[],

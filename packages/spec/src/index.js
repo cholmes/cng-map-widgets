@@ -22,6 +22,7 @@
 /** @typedef {import('./layer.js').LayerAttribution} LayerAttribution */
 /** @typedef {import('./errors.js').CngErrorCode} CngErrorCode */
 /** @typedef {import('./types.js').Area} Area */
+/** @typedef {import('./types.js').AreaDocument} AreaDocument */
 /** @typedef {import('./types.js').AreaSimplification} AreaSimplification */
 /** @typedef {import('./types.js').Predicate} Predicate */
 /** @typedef {import('./types.js').FilterSpec} FilterSpec */

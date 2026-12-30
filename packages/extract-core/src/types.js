@@ -3,14 +3,19 @@
 // Declares no runtime value. See `@cngeo/spec`'s `types.js` for why this
 // file exists. Several of these are `@cngeo/spec`'s own vocabulary --
 // `FilterSpec`, `Predicate`, `SpatialFilter`, `TimeFilter`,
-// `ColumnProjection` -- and are re-exported rather than duplicated, since
-// this package already depends on `@cngeo/spec` at runtime and the shapes
-// are identical. `BboxCovering` looks the same at a glance but is NOT:
-// this package's covering handles a `'columns'` kind (four separate
-// top-level columns) and a reserved `'native'` kind that `@cngeo/spec`'s
-// narrower `Area`-era version never needed, so it gets its own definition
-// here (see `dataset-resolve.js`'s `deriveCovering` and `prune.js`'s
-// `coveringPaths`).
+// `ColumnProjection`, `BboxCovering` -- and are re-exported rather than
+// duplicated, since this package already depends on `@cngeo/spec` at
+// runtime and the shapes are identical.
+//
+// `BboxCovering` was briefly declared here instead, on the theory that
+// spec's version was a narrower `Area`-era one that never needed the
+// `'columns'` and `'native'` kinds. That was wrong in a way worth
+// recording: spec's OWN `conditions.js` reads all four kinds, and
+// `working-copy.js`'s `queryCopy` hands a covering this package derived
+// (`dataset-resolve.js`'s `deriveCovering`, which is what emits
+// `'columns'`) straight back into spec's `compileConditions`. Two
+// same-named types across that call boundary cannot both be right. One
+// definition, in the lower layer.
 //
 // The rest are read off the code that builds and consumes them:
 // `dataset-resolve.js` for `DatasetDescriptor`/`DatasetTable`/the source
@@ -26,34 +31,7 @@
 /** @typedef {import('@cngeo/spec').SpatialFilter} SpatialFilter */
 /** @typedef {import('@cngeo/spec').TimeFilter} TimeFilter */
 /** @typedef {import('@cngeo/spec').ColumnProjection} ColumnProjection */
-
-/**
- * How a table's per-row(-group) bounding box can be read, for pruning.
- *
- * `'struct'` names a struct column (`fields` renames its members from the
- * `xmin`/`ymin`/`xmax`/`ymax` default); `'columns'` names four separate
- * top-level columns directly; `'native'` means the geometry column itself
- * carries per-row-group bounds in the Parquet footer (a GeoParquet 2.0 /
- * native `GEOMETRY` logical type) -- reserved for a covering built from
- * that detection, though today's pruning cascade reaches the same native
- * statistics as its own fallback without ever constructing one (see
- * `prune.js` and the `'native geometry statistics'` basis string); `'none'`
- * means there is no readable covering, which does not by itself imply a
- * full scan now that the native-statistics fallback exists.
- * @typedef {{
- *   kind: 'struct',
- *   column: string,
- *   fields?: { xmin: string, ymin: string, xmax: string, ymax: string },
- * } | {
- *   kind: 'columns',
- *   xmin: string, ymin: string, xmax: string, ymax: string,
- * } | {
- *   kind: 'native',
- *   column: string,
- * } | {
- *   kind: 'none',
- * }} BboxCovering
- */
+/** @typedef {import('@cngeo/spec').BboxCovering} BboxCovering */
 
 /**
  * One partition key a hive-style or STAC-GeoParquet source is split on.
@@ -109,12 +87,18 @@
  * explicit `null` means "there is none, do not look" (see
  * `indexUrlForPart`). `notes` carries informational planning facts (today,
  * only `data-asset-skipped`) that `estimate()` turns into warnings.
+ * `rowCount`/`bytes` -- and the numbers inside `keys`/`bbox` -- can arrive
+ * as `bigint`, because a derived part carries them verbatim off a decoded
+ * parquet row and hyparquet decodes `INT64` that way. One `bigint`
+ * anywhere makes `JSON.stringify` throw, and a `typeof v === 'number'`
+ * test drops the value silently; coerce with `number|bigint` instead, as
+ * `raw.js`'s `toNumber`/`coerceBigInts` do.
  * @typedef {{
  *   url: string|undefined,
- *   keys?: Record<string, string|number>,
+ *   keys?: Record<string, string|number|bigint>,
  *   bbox?: import('@cngeo/spec').BBox,
- *   rowCount?: number,
- *   bytes?: number,
+ *   rowCount?: number|bigint,
+ *   bytes?: number|bigint,
  *   interval?: [string|null, string|null],
  *   indexUrl?: string|null,
  *   notes?: { code: string, url?: string, assets?: string[] }[],
@@ -134,7 +118,7 @@
  * @typedef {{
  *   kind: 'parquet',
  *   url: string,
- *   indexUrl?: string|string[],
+ *   indexUrl?: string|null,
  *   indexes?: Record<string, string>,
  *   indexNaming?: string,
  * }} ParquetSource
@@ -149,7 +133,7 @@
  *   kind: 'parquet-set',
  *   urls: string[],
  *   parts?: Pick<DatasetPart, 'url'|'bbox'|'rowCount'|'interval'|'indexUrl'>[],
- *   indexUrl?: string|string[],
+ *   indexUrl?: string|null,
  *   indexes?: Record<string, string>,
  *   indexNaming?: string,
  * }} ParquetSetSource
@@ -167,12 +151,22 @@
  *   keys: PartitionKey[],
  *   strategy?: string,
  *   fileCount?: number,
- *   enumeration: PartitionEnumeration,
+ *   enumeration?: PartitionEnumeration,
  *   parts?: DatasetPart[],
- *   indexUrl?: string|string[],
+ *   indexUrl?: string|null,
  *   indexes?: Record<string, string>,
  *   indexNaming?: string,
  * }} HivePartitionedSource
+ */
+
+/*
+ * Two shapes above are looser than they read, and only a HAND-WRITTEN
+ * descriptor meets either: an absent `enumeration` is treated as
+ * `{ kind: 'declared' }`, and both that path and `'values'` fill their
+ * URLs from `glob`, which is optional here -- so a descriptor with no
+ * enumeration AND no glob enumerates nothing. `resolveDataset` always
+ * sets both; AGENTS.md's standing advice is to derive rather than
+ * hand-write one, and this is part of why.
  */
 
 /**
@@ -184,9 +178,9 @@
  *   kind: 'stac-geoparquet',
  *   glob?: string,
  *   keys: PartitionKey[],
- *   enumeration: PartitionEnumeration,
+ *   enumeration?: PartitionEnumeration,
  *   parts?: DatasetPart[],
- *   indexUrl?: string|string[],
+ *   indexUrl?: string|null,
  *   indexes?: Record<string, string>,
  *   indexNaming?: string,
  * }} StacGeoparquetSource
@@ -317,7 +311,27 @@
  *   noIndex?: boolean,
  *   throughputBytesPerSecond?: number,
  *   largeDownloadBytes?: number,
+ *   estimateOverride?: Estimate,
+ *   onProgress?: (progress: Record<string, unknown>) => void,
+ *   onRows?: (rows: unknown[]) => void,
+ *   onPlan?: (plan: unknown) => void,
+ *   deliveryOrder?: 'file'|'completion',
+ *   waitToContinue?: () => Promise<unknown>,
+ *   startCursor?: unknown,
+ *   schema?: readonly unknown[],
+ *   geometry?: Record<string, unknown>,
  * }} DownloadCoreOptions
+ */
+
+/*
+ * `deliveryOrder` is the one of those worth a sentence (AGENTS.md pitfall
+ * 9). The default, `'file'`, delivers each batch in row-group order, which
+ * a file's row order has to be stable for; `'completion'` fires the moment
+ * each row group's OWN read finishes, so one slow early group stops
+ * holding up scenes already read. `filter.limit` under `'completion'` is
+ * honoured by completion order, not file order -- right for a search's
+ * scan limit, wrong for a download's page of rows, which is why
+ * `download()` and every format writer keep the default.
  */
 
 /**
@@ -423,7 +437,7 @@
  *     memoryFactor?: number,
  *     maxOutputBytes?: number,
  *   },
- *   estimateBytes: (schema: readonly { name: string, type?: string }[], rows: import('./bounded.js').Bounded, ctx?: { avgGeometryBytes?: number|null, geometryColumn?: string }) => import('./bounded.js').Bounded,
+ *   estimateBytes: (schema: readonly { name: string, type?: string }[], rows: import('./bounded.js').Bounded, ctx?: { avgGeometryBytes: number|null, geometryColumn: string }) => import('./bounded.js').Bounded,
  *   open: (ctx: FormatOpenContext) => Promise<FormatWriter>,
  * }} FormatPlugin
  */
@@ -466,15 +480,23 @@
  * where a count is exact by construction. `metadataSource` says whether the
  * plan was built from footers, a published `cng-pqidx/1.0` index, or both
  * across different parts.
+ *
+ * Two fields go soft on the raw-passthrough path (`output.format:
+ * 'parquet-raw'`), which plans from part metadata and opens no footer at
+ * all: `rows` is `null` whenever any selected file declares no row count --
+ * an honest "don't know" on the one path whose point is exactness, so do
+ * not call `.max`/`.estimate` on it unconditionally -- and `coalesce` and
+ * `metadataSource` are both simply absent rather than `null`, so test them
+ * with `?.`/`== null`, not `=== null`.
  * @typedef {{
  *   requestDigest: string,
- *   rows: import('./bounded.js').Bounded,
+ *   rows: import('./bounded.js').Bounded|null,
  *   readBytes: import('./bounded.js').Bounded,
  *   outputBytes: import('./bounded.js').Bounded,
  *   files: { total: number, selected: number },
  *   rowGroups: { total: number, selected: number },
  *   requests: number,
- *   coalesce: { wasteBytes: number, requestsWithout: number, [key: string]: unknown }|null,
+ *   coalesce?: { wasteBytes: number, requestsWithout: number, [key: string]: unknown }|null,
  *   metadataSource?: 'footer'|'index'|'mixed',
  *   prune: PruneStage[],
  *   columns: string[],
@@ -488,9 +510,11 @@
  * What `download()`'s handle resolves to on `'done'`. `sink` names which
  * kind of sink actually ran and what it produced -- `chunks`/`blob`/`handle`
  * line up with `Sink.chunks`/`.blob`/`.handle` on whichever kind was used.
- * `truncated` is `true` only when `filter.limit` is what stopped the read.
+ * `truncated` is `true` only when `filter.limit` is what stopped the read,
+ * and stays `false` on the raw path however much came back. `rows` is
+ * `null` there whenever the estimate's own `rows` was (see `Estimate`).
  * @typedef {{
- *   rows: number,
+ *   rows: number|null,
  *   bytes: number,
  *   format: string,
  *   filename: string,

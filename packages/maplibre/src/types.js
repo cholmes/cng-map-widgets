@@ -13,9 +13,13 @@
  * `fitBounds` takes a MapLibre `fitBounds` options object, or `true`/
  * `undefined` for its defaults, or `false` to skip fitting altogether.
  * `renderItem`'s `result` is left as `any` for the same reason `geocoder`
- * is: this package never depends on `@cngeo/geocoder-core`, so it cannot
- * name that package's `SearchResult` type, only shape-match it at runtime
- * (`featureId`, `name`, `rank`, …, as `renderDefaultOption` reads them).
+ * is: a host supplies the instance, and this package declares
+ * `@cngeo/geocoder-core` in neither `dependencies` nor `devDependencies`,
+ * so naming that package's `SearchResult` here would be a reference
+ * nothing installs. (`geocoder-control.js` does name it in one `@param`,
+ * which is the same gap this effort closed for `FormatPlugin` in the
+ * format packages -- left open here deliberately, and tracked, rather
+ * than papered over with a dependency the runtime does not have.)
  * @typedef {{
  *   geocoder?: { search: Function, select?: Function, state?: string, info?: { strategy?: string }, [key: string]: unknown },
  *   placeholder?: string,
