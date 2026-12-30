@@ -6,20 +6,30 @@
 <title>cng-map-widgets E4 demo — upload + OpenLayers</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.11.0/ol.css" />
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; }
   #map { position: absolute; inset: 0; }
   #panel {
     position: absolute; top: 10px; right: 10px; z-index: 5; width: 320px;
-    background: rgba(255,255,255,0.96); border: 1px solid #ccc; border-radius: 6px;
-    padding: 10px 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); max-height: 70vh; overflow-y: auto;
+    background: rgba(255,255,255,0.96); border: 1px solid var(--tint-line); border-radius: 6px;
+    padding: 10px 12px; box-shadow: 0 2px 8px rgba(32, 56, 250, 0.14); max-height: 70vh; overflow-y: auto;
   }
-  #panel h2 { font-size: 13px; margin: 0 0 6px; }
-  #status { font-size: 12px; color: #333; margin-bottom: 8px; }
+  #panel h2 { font-size: 13px; margin: 0 0 6px; color: var(--tint-ink); }
+  #status {
+    font-size: 12px; color: #333; margin-bottom: 8px; padding: 5px 8px;
+    border-left: 3px solid var(--cyan); background: var(--tint); border-radius: 0 4px 4px 0;
+  }
   #dropzone {
     border: 2px dashed #999; border-radius: 6px; padding: 14px; text-align: center;
     font-size: 12px; color: #555; margin-bottom: 8px; transition: background 0.15s, border-color 0.15s;
   }
-  #dropzone.dragover { background: #eef5ff; border-color: #1a73e8; color: #1a73e8; }
+  #dropzone:hover { border-color: var(--cyan); background: var(--tint); }
+  #dropzone:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  #dropzone.dragover { background: var(--tint); border-color: var(--cyan); color: var(--cyan-ink); }
   #notices { font-size: 12px; }
   #notices ul { margin: 4px 0; padding-left: 18px; }
   #notices li { margin-bottom: 2px; }

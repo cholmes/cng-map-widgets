@@ -10,219 +10,23 @@
      loads no library, no import map and no module -- the catalogue should be
      on screen before a tile server could have answered. -->
 
-<style>
-  :root {
-    --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
-    --line: #e2e2df; --accent: #1a56b8; --accent-dark: #164a9f;
-    --tint: #f1f3f7; --tint-ink: #41506b; --tint-line: #dde2ec;
-    --page-max: 1360px; --toc-width: 164px;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--ink);
-    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
-  a { color: var(--accent); }
-  code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
-  :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
-
-  /* ---- masthead ------------------------------------------------------ */
-  .masthead { border-bottom: 1px solid var(--line); background: #fff; }
-  .masthead .inner { max-width: var(--page-max); margin: 0 auto; padding: 26px 24px 22px; }
-  .masthead .inner {
-    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 40px; align-items: start;
-  }
-  .intro { min-width: 0; }
-  h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: -0.02em; }
-  .lede { color: #333; margin: 0 0 6px; font-size: 16px; max-width: 64ch; }
-  .lede.sub { color: var(--muted); font-size: 14px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 0; align-items: center; }
-  .cta {
-    display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
-    padding: 8px 15px; border-radius: 7px; font-weight: 600; font-size: 14px;
-  }
-  .cta:hover { background: var(--accent-dark); }
-  .cta.ghost { background: none; color: var(--accent); border: 1px solid var(--line); font-weight: 500; }
-  .cta.ghost:hover { background: var(--tint); }
-
-  /* ---- the prompt to paste into an agent ------------------------------ */
-  .prompt { border: 1px solid var(--line); border-radius: 9px; background: var(--card); overflow: hidden; }
-  .prompt header {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 10px 8px 13px; border-bottom: 1px solid var(--line); background: var(--tint);
-  }
-  .prompt header span {
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
-    color: var(--tint-ink); font-weight: 600;
-  }
-  .prompt pre {
-    /* Light, against the dark `pre` the code blocks further down use: this is
-       text to read and copy, not a terminal. */
-    margin: 0; padding: 12px 14px; max-height: 320px; overflow: auto;
-    font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
-    white-space: pre-wrap; color: #2b2b2b; background: var(--card); border-radius: 0;
-  }
-  .copy {
-    border: 1px solid var(--line); background: var(--card); color: var(--accent);
-    border-radius: 6px; padding: 4px 11px; font-size: 12.5px; font-weight: 600;
-    cursor: pointer; font-family: inherit; white-space: nowrap;
-  }
-  .copy:hover { background: #fff; border-color: var(--accent); }
-  .copy[data-copied] { color: #1d7a3d; border-color: #b7dcc2; background: #f1faf3; }
-
-  /* ---- page body: sidebar + content ---------------------------------- */
-  .page {
-    max-width: var(--page-max); margin: 0 auto; padding: 0 24px 72px;
-    display: grid; grid-template-columns: var(--toc-width) minmax(0, 1fr); gap: 30px; align-items: start;
-  }
-  nav.toc { position: sticky; top: 0; padding: 32px 0; font-size: 13px; }
-  nav.toc h2 {
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
-    margin: 0 0 10px; font-weight: 600;
-  }
-  nav.toc ol { list-style: none; margin: 0; padding: 0; }
-  nav.toc > ol > li { margin-bottom: 11px; }
-  nav.toc > ol > li > a { font-weight: 600; text-decoration: none; display: block; padding: 2px 0; }
-  nav.toc > ol > li > a:hover { text-decoration: underline; }
-  nav.toc ol ol { margin: 3px 0 0; padding: 0 0 0 1px; border-left: 2px solid var(--line); }
-  nav.toc ol ol a {
-    display: block; padding: 2px 0 2px 10px; color: var(--muted); text-decoration: none;
-    font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  nav.toc ol ol a:hover { color: var(--accent); }
-  nav.toc .divider { border-top: 1px solid var(--line); margin: 14px 0; }
-
-  main { padding: 32px 0 0; min-width: 0; }
-  section { scroll-margin-top: 20px; }
-  main h2 {
-    font-size: 21px; margin: 0 0 6px; letter-spacing: -0.01em;
-  }
-  main section + section { margin-top: 44px; }
-  .group-note { color: var(--muted); margin: 0 0 18px; font-size: 14px; max-width: 72ch; }
-  .source-hint {
-    margin: 0 0 30px; padding: 10px 14px; font-size: 13.5px; color: var(--muted);
-    background: var(--tint); border: 1px solid var(--tint-line); border-radius: 7px;
-    max-width: none;
-  }
-  p { max-width: 74ch; }
-
-  /* ---- cards ---------------------------------------------------------- */
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 18px; }
-  .card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
-    overflow: hidden; display: flex; flex-direction: column; scroll-margin-top: 20px;
-  }
-  .card:hover { border-color: #c9ccc7; box-shadow: 0 1px 10px rgba(0,0,0,0.05); }
-  .shot {
-    display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left;
-    background: #eee; border-bottom: 1px solid var(--line);
-  }
-  .card .body { padding: 13px 15px 15px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
-  .card h3 { margin: 0; font-size: 15.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .card h3 a { text-decoration: none; }
-  .card h3 a:hover { text-decoration: underline; }
-  .card p { margin: 0; font-size: 13.5px; color: #333; max-width: none; }
-  .pkgs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; padding-top: 8px; }
-  .pkg {
-    font: 11px/1 ui-monospace, Menlo, monospace; background: var(--tint); color: var(--tint-ink);
-    border: 1px solid var(--tint-line); border-radius: 10px; padding: 4px 7px;
-  }
-  .open { font-size: 13px; }
-  .badge {
-    display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.03em;
-    text-transform: uppercase; background: #fff1e8; color: #8a4616; border: 1px solid #f2cdb3;
-    border-radius: 10px; padding: 3px 8px; vertical-align: 2px; margin-left: 6px;
-  }
-  .card .warn {
-    background: #fff8e6; border-top: 1px solid #f0dca8; margin: 8px -15px -15px;
-    padding: 10px 15px; font-size: 12.5px; color: #5c4a1c;
-  }
-  .card .warn code { background: rgba(0,0,0,0.06); }
-
-  /* ---- panels --------------------------------------------------------- */
-  .panel {
-    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
-    padding: 18px 20px; margin: 0 0 18px;
-  }
-  .panel.agents { background: #f4f7fb; border-color: var(--tint-line); }
-  .panel h3 { margin: 0 0 8px; font-size: 16px; }
-  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
-  td code { white-space: nowrap; }
-  pre {
-    margin: 10px 0 0; padding: 13px 15px; overflow: auto; background: #1d1f21; color: #e6e6e6;
-    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  .status-note {
-    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
-    padding: 8px 12px; font-size: 12.5px; margin: 14px 0 0; max-width: 78ch;
-  }
-  footer {
-    max-width: var(--page-max); margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
-    font-size: 13.5px; color: var(--muted);
-  }
-
-  @media (max-width: 860px) {
-    .page { grid-template-columns: 1fr; gap: 0; }
-    nav.toc { position: static; padding: 28px 0 0; }
-    nav.toc ol ol { display: none; }  /* the demo names are noise once the groups are inline */
-    h1 { font-size: 24px; }
-    .masthead .inner { padding: 22px 16px 20px; grid-template-columns: 1fr; gap: 20px; }
-    .page, footer { padding-left: 16px; padding-right: 16px; }
-  }
-</style>
+<link rel="stylesheet" href="site.css" />
+<link rel="icon" href="favicon.ico" sizes="any" />
+<link rel="icon" href="assets/favicon-32.png" type="image/png" sizes="32x32" />
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+<meta name="theme-color" content="#2038fa" />
 </head>
 <body>
 
-<header class="masthead">
+<header class="topbar">
   <div class="inner">
-    <div class="intro">
-      <h1>cng-map-widgets</h1>
-      <p class="lede">
-        Browser widgets for cloud-native geospatial data. Find an area — search a published
-        gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
-        download it, clip a raster, or draw the whole thing on a map.
-      </p>
-      <p class="lede sub">
-        No API, no server, no build step. Every widget reads static files on object storage
-        over HTTP range requests. An import map is the entire setup.
-      </p>
-
-      <div class="actions">
-        <a class="cta" href="#find-an-area">See the widgets ↓</a>
-        <a class="cta ghost" href="llms.txt">llms.txt</a>
-        <a class="cta ghost" href="developers.html">Developer setup</a>
-        <a class="cta ghost" href="https://github.com/cholmes/cng-map-widgets">Source on GitHub</a>
-      </div>
-
-      <div class="status-note">
-        <strong>Status: experimental.</strong> The packages are published to npm as
-        <code>@cngeo/*</code>. The APIs work and are verified against live data on every
-        change, but they are not frozen.
-      </div>
-    </div>
-
-    <!-- A prompt someone can paste whole, rather than a link to a file they
-         would have to turn into one themselves. It names the widgets the app
-         needs, so the agent reads the right recipes: the gazetteer search of
-         recipe 1, the timeline of recipe 9, and the download of recipes 3-4. -->
-    <div class="prompt">
-      <header>
-        <span>Paste this into your agent</span>
-        <button type="button" class="copy" data-copy="#agent-prompt">Copy</button>
-      </header>
-      <!-- No hard line breaks inside a sentence: `pre-wrap` wraps to the box,
-           and a text already wrapped at 60 columns then wraps twice. -->
-      <pre id="agent-prompt">Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it points to, then build me a single-page wildfire browser with the @cngeo/* widgets:
-
-- a MapLibre map with the LayerManager and the basemap chooser
-- a gazetteer search box that jumps to any US county
-- NASA FIRMS active fires on a timeline under the map, scrubbable over the last year
-- a button that downloads the detections in view as GeoParquet, with the estimate shown first
-
-One static HTML file, an import map, no build step. Follow the recipes, and keep the attribution each widget reports.</pre>
-    </div>
+    <a class="brand" href="./"><img src="assets/logo-64.png" alt="" width="27" height="27" />cng-map-widgets</a>
+    <nav aria-label="Site">
+      <a href="./" aria-current="page">Widgets</a>
+      <a href="agents.html">Build with an agent</a>
+      <a href="developers.html">Developer setup</a>
+      <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a>
+    </nav>
   </div>
 </header>
 
@@ -231,10 +35,11 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 <nav class="toc" aria-label="Widgets">
   <h2>Widgets</h2>
   <ol>
+    <li><a href="#about">About</a></li>
     <li>
       <a href="#find-an-area">Find an area</a>
       <ol>
-        <li><a href="#quickstart">quickstart</a></li>
+        <li><a href="#geocoder-simple">geocoder-simple</a></li>
         <li><a href="#geocoder-demo">geocoder-demo</a></li>
         <li><a href="#address-search">address-search</a></li>
         <li><a href="#upload-demo">upload-demo</a></li>
@@ -271,45 +76,56 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
   <h2>Reference</h2>
   <ol>
     <li><a href="#packages">The packages</a></li>
-    <li><a href="#for-agents">Build with an agent</a></li>
+    <li><a href="agents.html">Build with an agent</a></li>
     <li><a href="developers.html">Developer setup</a></li>
   </ol>
 </nav>
 
 <main>
 
-<!-- This replaces the "View source" dialog the old gallery carried. The
-     demos are plain static files, so the browser's own view-source is the
-     whole feature; what a reader needs is to be told that, once, where the
-     cards are. -->
-<p class="source-hint">
-  Fifteen demos, each one static HTML file you can read. Open a demo, then view source in
-  your browser — nothing is bundled or minified, and the comments explain the choices.
-</p>
+<section id="about">
+  <h1>cng-map-widgets</h1>
+  <p class="lede">
+    Map widgets for Cloud-Native Geospatial (CNG) data. This is a collection of
+    components that demonstrate the power of CNG, demonstrating most everything mapping
+    applications have relied on APIs and servers for.
+  </p>
+  <p class="lede sub">
+    Every interaction uses HTTP range requests of static files on object storage. Use the
+    code or just borrow the pattern.
+  </p>
+
+  <div class="actions">
+    <a class="cta" href="#find-an-area">See the widgets ↓</a>
+    <a class="cta ghost" href="agents.html">Build with an agent</a>
+    <a class="cta ghost" href="developers.html">Developer setup</a>
+  </div>
+
+  <div class="status-note">
+    <strong>Status: experimental.</strong> The packages are published to npm as
+    <code>@cngeo/*</code>. The API is not settled yet, so expect changes until 1.0.
+  </div>
+</section>
 
 <section id="find-an-area">
   <h2>Find an area</h2>
   <p class="group-note">
-    Every widget here produces the same plain JSON <code>Area</code>: a name, a geometry to
-    draw, a geometry to filter with, a bbox that is honest about the antimeridian, and the
-    attribution you owe. What produced it does not matter downstream.
+    Search for areas and addresses, replace your geocoder with static files.
   </p>
   <div class="grid">
 
-    <div class="card" id="quickstart">
-      <img class="shot" src="examples/quickstart/screenshot.png" alt="A world map with a search box; Contra Costa County outlined in blue." loading="lazy" />
+    <div class="card" id="geocoder-simple">
+      <img class="shot" src="examples/geocoder-simple/screenshot.png" alt="A world map with a search box; Contra Costa County outlined in blue." loading="lazy" />
       <div class="body">
-        <h3><a href="examples/quickstart/index.html">quickstart</a></h3>
+        <h3><a href="examples/geocoder-simple/index.html">geocoder-simple</a></h3>
         <p>
-          The whole idea in one file: an import map, one <code>Geocoder</code> over the
-          live geoBoundaries gazetteer of 52,398 names, one <code>GeocoderControl</code>. Type
-          “contra costa”, get an outline.
+          A geocoder that returns shapes: type “contra costa” and get an outline.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
           <span class="pkg">@cngeo/maplibre</span>
         </div>
-        <a class="open" href="examples/quickstart/index.html">Open demo →</a>
+        <a class="open" href="examples/geocoder-simple/index.html">Open demo →</a>
       </div>
     </div>
 
@@ -318,9 +134,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/geocoder-demo/index.html">geocoder-demo</a></h3>
         <p>
-          The geocoder at full depth: three admin levels, a simplified outline on screen at once
-          while the full-resolution geometry arrives behind it, and a picker that swaps in the
-          5.6-million-name Overture gazetteer. Typos still resolve.
+          The geocoder at full depth: three admin levels, outlines that sharpen as detail
+          arrives, and a 5.6-million-name gazetteer you can switch to.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
@@ -335,9 +150,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/address-search/index.html">address-search</a></h3>
         <p>
-          Street addresses, from a static file. St. Louis publishes 786,159 rows in one 35.7 MB
-          sorted Parquet, read by range request. <code>2108 Blair Ave</code> is not a row in it,
-          so the search finds the parcel range that holds it and shows its arithmetic.
+          Street address geocoder, with number interpolation, all from a static file.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/geocoder-core</span>
@@ -352,9 +165,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/upload-demo/index.html">upload-demo</a></h3>
         <p>
-          The same <code>Area</code> from a dropped GeoJSON file, drawn through the OpenLayers
-          adapter. Repairs are reported rather than hidden — unclosed ring, wrong winding, a
-          stray Z — and searching “fiji” shows the antimeridian split.
+          Drag and drop a GeoJSON file to create your own area.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/upload-core</span>
@@ -370,9 +181,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 <section id="get-the-data-out">
   <h2>Get the data out</h2>
   <p class="group-note">
-    Hand an <code>Area</code> and a dataset to <code>@cngeo/extract-core</code> or
-    <code>@cngeo/raster-core</code> and get a file. You are told what a request will cost
-    before it runs, and which filters were applied to get there.
+    Interact with data online, or download in your favorite legacy format, clipped to your
+    search area.
   </p>
   <div class="grid">
 
@@ -381,9 +191,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/download-demo/index.html">download-demo</a></h3>
         <p>
-          Search an area, estimate, download. Three real remote datasets, both bundled writers,
-          a progress bar, a cancel, and the ceiling that refuses a download too big for the
-          browser. The estimate reads Parquet footers only: Liechtenstein costs two requests.
+          Download GeoPackage, Shapefile, FlatGeobuf, etc. from an area on the map.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -399,9 +207,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/raster-demo/index.html">raster-demo</a></h3>
         <p>
-          The same <code>Area</code>, pointed at pixels. Open a remote Sentinel-2 COG or a STAC
-          item and one header read gives you its size, dtype, CRS, overviews and bands. Pick
-          bands, get an exact size, save a clipped GeoTIFF.
+          The same area, pointed at pixels. Open a remote satellite scene, pick the bands
+          you want, and save a clipped GeoTIFF.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/raster-core</span>
@@ -417,9 +224,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/parquet-query/index.html">parquet-query</a></h3>
         <p>
-          Build a query over a published GeoParquet file — a column, an operator, a value — and
-          run it with no query server and no database. The conditions compile to the predicate
-          the download path uses, so row groups prune from the file's own statistics first.
+          Build a query over a published file — column, operator, value — and run it with no
+          database and no query server.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -435,9 +241,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 <section id="show-it-on-a-map">
   <h2>Show it on a map</h2>
   <p class="group-note">
-    A <code>LayerSpec</code> is plain JSON saying how to draw one thing. <code>@cngeo/stac</code>
-    makes them from STAC; <code>LayerManager</code> draws them in one ordered stack. Vector
-    tiles, COGs, GeoJSON, Iceberg tables and timelines all go in the same list.
+    Search imagery, catalogs, add a timeline, view iceberg data and global mosaics.
   </p>
   <div class="grid">
 
@@ -446,11 +250,9 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/layers-demo/index.html">layers-demo</a></h3>
         <p>
-          One stack, three kinds of layer: a satellite image read straight from object storage and
-          reprojected in the browser, vector tiles drawn with their collection's own style, and a
-          GeoJSON box. The panel toggles, fades, reorders and removes them, and takes a pasted URL.
-          The basemap chooser is here too: pick Positron, Paper, Bright, Dark or Satellite, the
-          last of those drawn from a published Sentinel-2 mosaic.
+          One stack, three kinds of layer: a satellite image, vector tiles with their own
+          style, and a GeoJSON box. Toggle, fade, reorder, or paste in a URL. The basemap
+          chooser lives here too.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/maplibre</span>
@@ -465,10 +267,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/imagery-search/index.html">imagery-search</a></h3>
         <p>
-          Find satellite and aerial scenes with no search server: the collection's STAC-GeoParquet
-          index is read from object storage and pruned by the map view, a date range and properties
-          such as cloud cover. One page searches Sentinel-2, NAIP and OpenAerialMap, which agree on
-          almost nothing about how they are published.
+          Find satellite and aerial scenes with no search server. Narrow by map view, date
+          and cloud cover. One page searches Sentinel-2, NAIP and OpenAerialMap.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -487,10 +287,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
           <span class="badge" title="The registry index this demo reads is returning 404">Data source down</span>
         </h3>
         <p>
-          Search thousands of published collections in the browser. A registry publishes its index
-          as one <code>collections.parquet</code>; a search reads only the couple of megabytes of it
-          that hold titles, descriptions and extents. Narrow by words, by the map view, by catalog
-          or licence, then add what you find to the map.
+          Search thousands of published collections in the browser. Narrow by words, map
+          view, catalog or licence, then add what you find to the map.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -512,10 +310,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/seamless-raster/index.html">seamless-raster</a></h3>
         <p>
-          A whole raster collection as one map. Zoom in and the ladder switches itself: the
-          collection's overview COG, then footprints read from its item mirror, then the items'
-          own GeoTIFFs at full resolution. Where a tile service publishes a mosaic, all of that
-          collapses to one XYZ source.
+          A whole raster collection as one map. Zoom in and it switches itself: overview
+          first, then footprints, then the full-resolution images.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -531,10 +327,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/timeline-firms/index.html">timeline-firms</a></h3>
         <p>
-          Twenty-six years of NASA fire detections under a timeline. The data is 29 tile archives —
-          one a year, a rolling week, a monthly overview — and the timeline loads the two or three
-          the view needs. Drag the selection and the map recolours with no request. What is not
-          loaded is hatched, never drawn as zero.
+          Twenty-six years of NASA fire detections under a timeline. Drag the selection and
+          the map recolours instantly.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/timeline</span>
@@ -549,10 +343,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/iceberg-viewer/index.html">iceberg-viewer</a></h3>
         <p>
-          Apache Iceberg tables on a map, read over range requests — no catalog service, no query
-          engine. Paste a <code>metadata.json</code>, a bare table folder, a STAC collection or a
-          whole catalog. Then move through the table's snapshots: each one re-reads and redraws.
-          A sample says it is a sample rather than passing for the answer.
+          Apache Iceberg tables on a map — view smaller files or check out subsets of large
+          datasets. Paste a table or a whole catalog, then step back through its snapshots.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/stac</span>
@@ -568,8 +360,7 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 <section id="at-scale">
   <h2>At scale</h2>
   <p class="group-note">
-    The same widgets, where what is worth seeing is the size of the data rather than the
-    control on the map.
+    Examples of using the same widgets with larger datasets.
   </p>
   <div class="grid">
 
@@ -578,9 +369,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/firms-explorer/index.html">firms-explorer</a></h3>
         <p>
-          NASA FIRMS active fire detections: 632 million rows across 27 partitions, resolved
-          straight from the collection JSON. The pruning cascade is narrated stage by stage —
-          27 files to one on the time filter alone, before a byte of data is read.
+          632 million NASA fire detections. Watch the filters throw away 26 of the 27 files
+          before a byte of data is read.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -596,9 +386,8 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
       <div class="body">
         <h3><a href="examples/s2-footprints/index.html">s2-footprints</a></h3>
         <p>
-          Type a country, download every Sentinel-2 scene footprint over it: 30.4 million
-          STAC-GeoParquet rows. A whole country with no time window trips the ceiling and waits
-          for an explicit override, and the fat <code>assets</code> column stays out by default.
+          Type a country and download every Sentinel-2 scene footprint over it. Ask for too
+          much and it stops and waits for you to confirm.
         </p>
         <div class="pkgs">
           <span class="pkg">@cngeo/extract-core</span>
@@ -614,11 +403,6 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
 
 <section id="packages">
   <h2>The packages</h2>
-  <p class="group-note">
-    Two plain JSON objects are the only coupling. An <code>Area</code> says where; a
-    <code>LayerSpec</code> says how to draw one thing. Anything that emits one can be swapped
-    for anything else that emits one.
-  </p>
   <table>
     <tr><th>Package</th><th>What it does</th></tr>
     <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/spec/README.md"><code>@cngeo/spec</code></a></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry helpers.</td></tr>
@@ -633,34 +417,11 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
   </table>
 </section>
 
-<section id="for-agents">
-  <h2>Build with an agent</h2>
-  <div class="panel agents">
-    <h3>Point it at these two files</h3>
-    <p>
-      <a href="llms.txt"><code>llms.txt</code></a> says what is here: what each package is, the
-      import map, which live catalogs and tables you can read today, and where every recipe lives.
-      <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
-      is the long version: ten executable recipes, the manifest contract, and a list of pitfalls
-      ordered by how badly they bite. Every snippet in it is run against live data by
-      <code>docs/verify-snippets.mjs</code>, so it does not drift.
-    </p>
-    <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
-points to, then build me a page that &lt;what you want&gt;.</code></pre>
-    <p style="margin-top:14px">
-      Each demo is one static HTML file with its own comments: view source in your browser to
-      read one, or fetch its URL to hand your agent a working page to copy.
-      <code>examples/quickstart/index.html</code> is the
-      smallest; <code>examples/layers-demo/index.html</code> is the one that shows the layer
-      stack, the panel and the basemap chooser together.
-    </p>
-  </div>
-</section>
-
 </main>
 </div>
 
 <footer>
+  <a href="agents.html">Build with an agent</a> ·
   <a href="developers.html">Developer setup</a> ·
   <a href="llms.txt">llms.txt</a> ·
   <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a> ·
@@ -672,31 +433,5 @@ points to, then build me a page that &lt;what you want&gt;.</code></pre>
   geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
 </footer>
 
-<script>
-// The copy button. `navigator.clipboard` needs a secure context, which
-// localhost and the published site both are; anywhere else the button says so
-// rather than silently doing nothing.
-for (const button of document.querySelectorAll('.copy')) {
-  button.addEventListener('click', async () => {
-    const text = document.querySelector(button.dataset.copy)?.textContent ?? '';
-    try {
-      await navigator.clipboard.writeText(text);
-      button.textContent = 'Copied';
-      button.dataset.copied = '';
-    } catch {
-      button.textContent = 'Press ⌘C';
-      const range = document.createRange();
-      range.selectNodeContents(document.querySelector(button.dataset.copy));
-      const selection = getSelection();
-      selection.removeAllRanges();
-      selection.addRange(range);
-    }
-    setTimeout(() => {
-      button.textContent = 'Copy';
-      delete button.dataset.copied;
-    }, 2200);
-  });
-}
-</script>
 </body>
 </html>

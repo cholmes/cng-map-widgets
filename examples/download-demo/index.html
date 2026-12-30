@@ -7,6 +7,20 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    /* Palette taken from the project logo (site.css carries the full
+       version); each demo keeps its own copy, no shared stylesheet. */
+    --accent: #2038fa;
+    --accent-dark: #1b2fd1;
+    --cyan: #06b6d4;
+    --cyan-soft: #a5eaf5;
+    --cyan-ink: #0e7490;
+    --tint: #f2f4ff;
+    --tint-line: #dce1ff;
+    --tint-ink: #2a3a8f;
+    --muted: #666;
+  }
+
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   .maplibregl-ctrl .cng-geocoder { margin: 10px; }
@@ -16,33 +30,41 @@
     overflow-y: auto; background: rgba(255,255,255,0.97); border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.25);
     padding: 14px; box-sizing: border-box;
   }
-  #panel h1 { font-size: 15px; margin: 0 0 8px; }
-  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: #555; }
+  #panel h1 { font-size: 15px; margin: 0 0 8px; padding-bottom: 8px; color: var(--tint-ink); border-bottom: 1px solid var(--tint-line); }
+  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: var(--tint-ink); }
   #panel select, #panel button, #panel input[type="number"] { width: 100%; font-size: 13px; padding: 6px; box-sizing: border-box; }
-  #panel button { margin-top: 6px; cursor: pointer; border: 1px solid #888; border-radius: 4px; background: #f4f4f4; }
+  #panel select, #panel input[type="number"] { border: 1px solid var(--tint-line); border-radius: 4px; }
+  #panel button { margin-top: 6px; cursor: pointer; border: 1px solid var(--tint-line); border-radius: 4px; background: var(--tint); color: var(--tint-ink); }
+  #panel button:hover:not(:disabled) { background: var(--tint-line); border-color: var(--cyan); }
   #panel button:disabled { opacity: 0.5; cursor: default; }
-  #panel button.primary { background: #2563eb; color: white; border-color: #1d4ed8; }
-  #panel button.active { background: #0f766e; color: white; border-color: #0d5f59; }
+  #panel button.primary { background: var(--accent); color: white; border-color: var(--accent-dark); }
+  #panel button.primary:hover:not(:disabled) { background: var(--accent-dark); border-color: var(--accent-dark); }
+  #panel button.active { background: var(--cyan-ink); color: white; border-color: var(--cyan-ink); }
+  #panel select:focus-visible, #panel button:focus-visible, #panel input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   .cng-draw-ctrl button { font: 12px/1 system-ui, sans-serif; padding: 0 8px; cursor: pointer; }
-  .cng-draw-ctrl button.armed { background: #1a73e8; color: #fff; }
-  #areaInfo, #estimateInfo, #downloadInfo { font-size: 12px; background: #f7f7f7; border: 1px solid #ddd; border-radius: 4px; padding: 8px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
-  #ceilingBox { display: none; background: #fff3cd; border: 1px solid #c99; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
+  .cng-draw-ctrl button.armed { background: var(--accent); color: #fff; }
+  #areaInfo, #estimateInfo, #downloadInfo {
+    font-size: 12px; background: var(--tint); border: 1px solid var(--tint-line); border-left: 3px solid var(--cyan);
+    border-radius: 4px; padding: 8px; margin-top: 6px; white-space: pre-wrap; word-break: break-word;
+  }
+  #ceilingBox { display: none; background: #fff8e6; border: 1px solid #f0dca8; border-left: 3px solid #e0a93b; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
   #confirmBox { display: none; background: #fde2e2; border: 1px solid #c33; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
-  #prominentWarnings { display: none; background: #fff3cd; border: 1px solid #c99; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; font-weight: 600; color: #7a4a00; white-space: pre-wrap; word-break: break-word; }
+  #prominentWarnings { display: none; background: #fff8e6; border: 1px solid #f0dca8; border-left: 3px solid #e0a93b; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; font-weight: 600; color: #7a4a00; white-space: pre-wrap; word-break: break-word; }
   #rawSourceUrls { margin: 0 6px 6px 24px; }
-  #rawSourceUrls textarea { width: 100%; font-size: 10px; font-family: ui-monospace, monospace; box-sizing: border-box; }
+  #rawSourceUrls textarea { width: 100%; font-size: 10px; font-family: ui-monospace, monospace; box-sizing: border-box; border: 1px solid var(--tint-line); border-radius: 4px; }
   .row { display: flex; gap: 6px; }
   .row > button { flex: 1; }
-  progress { width: 100%; margin-top: 6px; }
-  a.download-link { display: block; margin-top: 6px; font-size: 12px; }
-  #datasetNote { font-size: 11px; color: #666; margin-top: 4px; }
+  progress { width: 100%; margin-top: 6px; accent-color: var(--accent); }
+  a.download-link { display: block; margin-top: 6px; font-size: 12px; color: var(--accent); }
+  #datasetNote { font-size: 11px; color: var(--muted); margin-top: 4px; }
 
   #formatPicker { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
-  .format-option { display: flex; align-items: baseline; gap: 6px; font-size: 12px; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
-  .format-option:hover { background: #f0f0f0; }
+  .format-option { display: flex; align-items: baseline; gap: 6px; font-size: 12px; padding: 4px 6px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; }
+  .format-option:hover { background: var(--tint); border-color: var(--tint-line); }
+  .format-option:has(input:checked) { background: var(--tint); border-color: var(--cyan); }
   .format-option input { margin: 0; }
   .format-option .format-label { font-weight: 600; }
-  .format-option .format-weight { color: #777; font-size: 11px; }
+  .format-option .format-weight { color: var(--muted); font-size: 11px; }
   .format-option.loading { background: #fff8e1; }
   .format-option.loading .format-weight { color: #92610a; font-weight: 600; }
   .format-option.failed { background: #fde2e2; }

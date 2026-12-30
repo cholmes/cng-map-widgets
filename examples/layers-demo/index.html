@@ -7,20 +7,36 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   #info {
     position: absolute; left: 10px; top: 10px; z-index: 5; width: 330px; padding: 12px 14px; border-radius: 8px;
-    background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    background: rgba(255, 255, 255, 0.96); border: 1px solid var(--tint-line); box-shadow: 0 2px 10px rgba(32, 56, 250, 0.18);
   }
-  #info h1 { font-size: 15px; margin: 0 0 4px; }
+  #info h1 { font-size: 15px; margin: 0 0 4px; color: var(--tint-ink); }
   #info p { font-size: 12px; color: #555; margin: 0 0 8px; }
-  #info label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; color: #555; margin-bottom: 3px; }
-  #addUrl { width: 100%; box-sizing: border-box; padding: 6px; font-size: 12px; }
-  #status { font-size: 12px; color: #555; margin-top: 8px; }
+  #info label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; color: var(--tint-ink); margin-bottom: 3px; }
+  #addUrl {
+    width: 100%; box-sizing: border-box; padding: 6px; font-size: 12px;
+    border: 1px solid var(--tint-line); border-radius: 4px; background: #fff;
+  }
+  #addUrl:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; border-color: var(--cyan); }
+  #status {
+    font-size: 12px; color: #555; margin-top: 8px; padding-left: 8px;
+    border-left: 3px solid var(--cyan); background: var(--tint); border-radius: 0 4px 4px 0; padding: 4px 8px;
+  }
   @media (prefers-color-scheme: dark) {
-    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; border-color: #3a3f55; }
     #info p, #info label, #status { color: #a3a3a0; }
+    #info h1 { color: var(--cyan-soft); }
+    #info label { color: var(--cyan-soft); }
+    #status { background: rgba(6, 182, 212, 0.1); }
+    #addUrl { background: #26272b; border-color: #3a3f55; color: #e8e8e6; }
   }
 </style>
 <!--

@@ -89,7 +89,7 @@ for raw WKB; `area.filterGeometry` can be `null`; `INT64` columns decode as `Big
 
 Each is one static HTML file with its own comments, so fetching the URL gives you the source.
 
-- https://cholmes.github.io/cng-map-widgets/examples/quickstart/index.html — the smallest complete page: import map, `Geocoder`, `GeocoderControl`
+- https://cholmes.github.io/cng-map-widgets/examples/geocoder-simple/index.html — the smallest complete page: import map, `Geocoder`, `GeocoderControl`
 - https://cholmes.github.io/cng-map-widgets/examples/geocoder-demo/index.html — three admin levels, progressive geometry upgrade, a gazetteer picker
 - https://cholmes.github.io/cng-map-widgets/examples/address-search/index.html — addresses, including interpolation inside a published parcel range
 - https://cholmes.github.io/cng-map-widgets/examples/upload-demo/index.html — a dropped GeoJSON as an `Area`, on OpenLayers

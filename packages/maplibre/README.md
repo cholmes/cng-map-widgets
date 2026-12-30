@@ -82,7 +82,7 @@ because you already have it.
 ## Minimal example
 
 Complete, runnable, and verified:
-[`examples/quickstart/index.html`](../../examples/quickstart/index.html).
+[`examples/geocoder-simple/index.html`](../../examples/geocoder-simple/index.html).
 
 ```js
 import { Geocoder } from '@cngeo/geocoder-core';
@@ -1366,7 +1366,7 @@ map instance, which is better verified for real.
 
 ```bash
 python3 serve.py 8000 &
-node examples/quickstart/verify.mjs 8000       # control renders, loads on focus, selects, draws, attributes
+node examples/geocoder-simple/verify.mjs 8000       # control renders, loads on focus, selects, draws, attributes
 node examples/geocoder-demo/verify-live.mjs 8000   # ADM0/1/2, progressive upgrade, 0 console errors
 node examples/download-demo/verify.mjs 8000    # the control feeding @cngeo/extract-core
 ```

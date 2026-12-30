@@ -61,8 +61,8 @@ async function searchArea(page, query) {
 
 const RECIPES = [
   {
-    name: 'quickstart',
-    out: 'examples/quickstart/screenshot.png',
+    name: 'geocoder-simple',
+    out: 'examples/geocoder-simple/screenshot.png',
     async shot(page) {
       await pickPlace(page, 'contra costa', 'ADM');
     },

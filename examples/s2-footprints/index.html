@@ -7,6 +7,11 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   .maplibregl-ctrl .cng-geocoder { margin: 10px; }
@@ -18,19 +23,28 @@
   }
   #panel h1 { font-size: 15px; margin: 0 0 4px; }
   #panel p.sub { font-size: 11px; color: #666; margin: 0 0 10px; }
-  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: #555; }
+  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: var(--tint-ink); }
   #panel select, #panel button, #panel input[type="number"], #panel input[type="date"] { width: 100%; font-size: 13px; padding: 6px; box-sizing: border-box; }
   #panel button { margin-top: 6px; cursor: pointer; border: 1px solid #888; border-radius: 4px; background: #f4f4f4; }
   #panel button:disabled { opacity: 0.5; cursor: default; }
-  #panel button.primary { background: #0b6e4f; color: white; border-color: #084f38; }
-  #areaInfo, #estimateInfo, #downloadInfo, #pruneInfo { font-size: 12px; background: #f7f7f7; border: 1px solid #ddd; border-radius: 4px; padding: 8px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
+  #panel button:not(:disabled):not(.primary):hover { background: var(--tint); border-color: var(--cyan); }
+  #panel button.primary { background: var(--accent); color: white; border-color: var(--accent-dark); }
+  #panel button.primary:not(:disabled):hover { background: var(--accent-dark); }
+  #panel select:focus-visible, #panel input:focus-visible, #panel button:focus-visible {
+    outline: 2px solid var(--cyan); outline-offset: 1px;
+  }
+  #areaInfo, #estimateInfo, #downloadInfo, #pruneInfo {
+    font-size: 12px; background: var(--tint); color: #1a1a1a; border: 1px solid var(--tint-line);
+    border-left: 3px solid var(--cyan); border-radius: 4px; padding: 8px; margin-top: 6px;
+    white-space: pre-wrap; word-break: break-word;
+  }
   #pruneInfo { font-family: ui-monospace, monospace; font-size: 11px; }
   #ceilingBox { display: none; background: #fff3cd; border: 1px solid #c99; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
   .row { display: flex; gap: 6px; }
   .row > * { flex: 1; }
   .row > button { flex: 1; }
   progress { width: 100%; margin-top: 6px; }
-  a.download-link { display: block; margin-top: 6px; font-size: 12px; }
+  a.download-link { display: block; margin-top: 6px; font-size: 12px; color: var(--accent); }
   #datasetNote { font-size: 11px; color: #666; margin-top: 4px; }
   .checkrow { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
   .checkrow input { width: auto; }

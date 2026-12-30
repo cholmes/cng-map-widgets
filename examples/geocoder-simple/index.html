@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>cng-map-widgets quickstart — geocoder on a map, no build, no server</title>
+<title>cng-map-widgets geocoder-simple — geocoder on a map, no build, no server</title>
 
 <!-- A map library. Any MapLibre 4 or 5 build works; this one is pinned. -->
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
@@ -31,13 +31,19 @@
 </script>
 
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; }
   #map { position: absolute; inset: 0; }
   /* Top-right, below the ⚙ gazetteer picker. Bottom-left belongs to the
      GeocoderControl's ⓘ attribution widget, bottom-right to MapLibre's. */
   #status {
     position: absolute; top: 50px; right: 12px; z-index: 5;
-    background: rgba(255, 255, 255, 0.92); padding: 6px 10px;
+    background: var(--tint); color: var(--tint-ink); padding: 6px 10px;
+    border: 1px solid var(--tint-line); border-left: 3px solid var(--cyan);
     border-radius: 4px; font-size: 12px; max-width: 460px;
   }
   .maplibregl-ctrl .cng-geocoder { margin: 10px; }

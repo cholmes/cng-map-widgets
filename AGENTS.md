@@ -2397,7 +2397,7 @@ node docs/verify-snippets.mjs iceberg # recipe 10, against the live Iceberg v3 f
 node docs/verify-snippets.mjs copy    # the working copy, against the same live fixtures
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
-node examples/quickstart/verify.mjs 8000
+node examples/geocoder-simple/verify.mjs 8000
 node examples/address-search/verify.mjs 8000   # recipe 1b, in a browser
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6

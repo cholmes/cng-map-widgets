@@ -7,6 +7,16 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    --accent: #2038fa;
+    --accent-dark: #1b2fd1;
+    --cyan: #06b6d4;
+    --cyan-soft: #a5eaf5;
+    --cyan-ink: #0e7490;
+    --tint: #f2f4ff;
+    --tint-line: #dce1ff;
+    --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   /* The Iceberg control sits top-left and grows with the table it opened, so
@@ -15,42 +25,69 @@
   #info {
     position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 340px; max-width: calc(100vw - 20px);
     max-height: 52vh; overflow: auto; overscroll-behavior: contain;
-    padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.96);
+    border: 1px solid var(--tint-line); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
   }
   /* And the control takes the top half, so the two never meet. The library
      caps it to the viewport; this page caps it to its own share of it. */
   .maplibregl-ctrl-top-left .cng-iceberg { max-height: 44vh; }
-  #info h1 { font-size: 15px; margin: 0 0 4px; }
+  #info h1 {
+    font-size: 15px; margin: 0 0 8px; padding-bottom: 6px;
+    color: var(--tint-ink); border-bottom: 1px solid var(--tint-line);
+  }
   #info p { font-size: 12px; color: #555; margin: 0 0 8px; }
-  #info a { color: inherit; }
+  #info a { color: var(--accent); }
   #about { margin: 0 0 8px; }
   #about summary { font-size: 12px; color: #555; cursor: pointer; }
+  #about summary:hover { color: var(--accent); }
+  #about summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   #about p:last-child { margin-bottom: 0; }
   #tables { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
-  #tables button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 6px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
-  #tables button:hover { background: #f0f0f0; }
+  #tables button {
+    font: 11px/1.2 system-ui, sans-serif; padding: 3px 6px; border: 1px solid var(--tint-line);
+    border-radius: 10px; background: var(--tint); color: var(--tint-ink); cursor: pointer;
+  }
+  #tables button:hover { background: var(--cyan-soft); border-color: var(--cyan); color: var(--cyan-ink); }
+  #tables button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #status { font-size: 12px; color: #555; }
   #status.is-error { color: #b00020; }
-  #copy { margin-top: 8px; border-top: 1px solid #e3e3e3; padding-top: 8px; display: none; }
+  #copy { margin-top: 8px; border-top: 1px solid var(--tint-line); padding-top: 8px; display: none; }
   #copy.is-open { display: block; }
-  #copy-scope { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
-  #copy-scope.is-sample { color: #8a5a00; }
+  #copy-scope {
+    font-size: 12px; font-weight: 600; margin-bottom: 6px; padding-left: 8px;
+    border-left: 3px solid var(--cyan); color: var(--tint-ink);
+  }
+  #copy-scope.is-sample { color: #8a5a00; border-left-color: #e0a93b; }
   .row { display: flex; gap: 4px; align-items: center; margin-bottom: 5px; }
   .row label { font-size: 11px; color: #666; width: 44px; flex: none; }
-  .row select, .row input { font: 11px/1.2 system-ui, sans-serif; padding: 2px 4px; border: 1px solid #ccc; border-radius: 3px; background: #fff; color: inherit; min-width: 0; }
+  .row select, .row input { font: 11px/1.2 system-ui, sans-serif; padding: 2px 4px; border: 1px solid var(--tint-line); border-radius: 3px; background: #fff; color: inherit; min-width: 0; }
   .row select { flex: 1 1 auto; }
   .row input { flex: 1 1 60px; }
-  #copy button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 7px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
+  .row select:focus-visible, .row input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
+  #copy button {
+    font: 11px/1.2 system-ui, sans-serif; padding: 3px 7px; border: 1px solid var(--tint-line);
+    border-radius: 3px; background: #fff; color: var(--tint-ink); cursor: pointer;
+  }
+  #copy button:hover { background: var(--tint); border-color: var(--cyan); }
+  #copy button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 1px; }
   #copy button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+  #copy button#copy-update {
+    background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600;
+  }
+  #copy button#copy-update:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
+  #copy button#copy-update[aria-disabled="true"] { background: #fff; color: var(--tint-ink); border-color: var(--tint-line); }
   #requests { font-size: 11px; color: #666; margin-top: 6px; font-variant-numeric: tabular-nums; }
   #requests b { color: #1a1a1a; }
   @media (prefers-color-scheme: dark) {
     #copy { border-top-color: #3a3b3f; }
     .row select, .row input, #copy button { background: #26272b; color: #e8e8e6; border-color: #444; }
+    #copy-scope { color: #c9d4ff; }
+    #copy-scope.is-sample { color: #e0a93b; }
     #requests b { color: #e8e8e6; }
   }
   @media (prefers-color-scheme: dark) {
     #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info h1 { color: #e8e8e6; }
     #info p, #status { color: #a3a3a0; }
     #tables button { background: #26272b; color: #e8e8e6; border-color: #444; }
     #about summary { color: #a3a3a0; }

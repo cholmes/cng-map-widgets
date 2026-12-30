@@ -18,7 +18,7 @@ const consoleErrors = [];
 page.on('pageerror', (e) => consoleErrors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 
-for (const pagePath of ['examples/geocoder-demo/index.html', 'examples/quickstart/index.html']) {
+for (const pagePath of ['examples/geocoder-demo/index.html', 'examples/geocoder-simple/index.html']) {
   await page.goto(`http://localhost:${port}/${pagePath}`);
   await page.waitForSelector('.cng-gaz-gear', { timeout: 45_000 });
 

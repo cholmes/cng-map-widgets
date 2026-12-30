@@ -65,7 +65,7 @@ From npm: `npm i @cngeo/geocoder-core`, or the CDN form
 
 Measured with `cat src/*.js | gzip -9`; there is no minified build yet, so the
 stripped column is the honest stand-in. **Measured on the wire:** the first
-`load()` of the quickstart page pulls **30 files / ≈324 KB from
+`load()` of the geocoder-simple page pulls **30 files / ≈324 KB from
 cdn.jsdelivr.net**, 27 of them hyparquet's own modules — because hyparquet is
 loaded as its unbundled `src/index.js`. If that waterfall matters, repoint
 `hyparquet` at a single prebundled file with one import-map line, or inject it
@@ -794,6 +794,6 @@ path, join-key resolution, the generation guard, and index projection.
 a network and a browser-capable `import()` of an `https:` URL, so the suite
 substitutes fakes through an internal `options.__deps` seam (never public API)
 and the real end-to-end path is covered by
-[`examples/quickstart/verify.mjs`](../../examples/quickstart/verify.mjs),
+[`examples/geocoder-simple/verify.mjs`](../../examples/geocoder-simple/verify.mjs),
 [`examples/geocoder-demo/verify-live.mjs`](../../examples/geocoder-demo/verify-live.mjs)
 and `docs/verify-snippets.mjs`.
