@@ -35,6 +35,7 @@ import { geojsonRenderer } from './renderers/geojson.js';
 import { cogRenderer } from './renderers/cog.js';
 import { rasterTilesRenderer } from './renderers/raster-tiles.js';
 import { timelineRenderer } from './timeline/timeline-renderer.js';
+import { icebergRenderer } from './renderers/iceberg.js';
 
 registerLayerRenderer('pmtiles-vector', pmtilesVectorRenderer);
 // A plain MapLibre raster source: no deck.gl, so a page whose collection
@@ -42,10 +43,18 @@ registerLayerRenderer('pmtiles-vector', pmtilesVectorRenderer);
 registerLayerRenderer('raster-tiles', rasterTilesRenderer);
 registerLayerRenderer('geojson', geojsonRenderer);
 registerLayerRenderer('cog', cogRenderer);
+// `@cngeo/stac` (and icebird, which it fetches) are loaded only when an
+// Iceberg layer is added.
+registerLayerRenderer('iceberg', icebergRenderer);
 // `@cngeo/timeline` itself is fetched only when a timeline layer is added.
 registerLayerRenderer('timeline', timelineRenderer);
 export { registerChunkFormat } from './timeline/timeline-renderer.js';
 export { TimelineControl } from './timeline-control.js';
+export { IcebergControl } from './iceberg-control.js';
+export { createIcebergModel, icebergSpecFromTable, snapshotLabel, icebergStatusOf, copyStatusOf, entriesFromDataTransfer } from './iceberg-model.js';
+export { icebergAddProvider } from './add-providers.js';
+export { loadIcebergReader, loadCopyEngine, loadIcebergCopy, setIcebergModules, setCopyEngineModules, clearIcebergModules, ICEBERG_REQUIRED_EXPORTS, ICEBERG_COPY_EXPORTS, COPY_ENGINE_EXPORTS } from './iceberg-loader.js';
+export { icebergRenderer, provideIcebergTable, providedIcebergTable, viewBbox, readOptionsFrom, copyOptionsFrom, sampleNote, copyNote, featureFromCopyRow, COPY_SCOPES, COPY_COVERAGE, DEFAULT_MAX_FEATURES, VIEW_DEBOUNCE_MS, DRAW_THROTTLE_MS } from './renderers/iceberg.js';
 export { createTimelineModel, timelineStatusOf, presetsFor, inputsFor, selectionTotal, notLoadedBuckets } from './timeline-model.js';
 export {
   DECK_BUNDLE_URL,

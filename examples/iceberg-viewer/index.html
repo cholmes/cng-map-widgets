@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cng-map-widgets — Apache Iceberg viewer</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
+  #map { position: absolute; inset: 0; }
+  /* The Iceberg control sits top-left and grows with the table it opened, so
+     this panel is capped and scrolls rather than reaching up into it, and the
+     prose that is only read once lives in a <details> that starts closed. */
+  #info {
+    position: absolute; left: 10px; bottom: 10px; z-index: 5; width: 340px; max-width: calc(100vw - 20px);
+    max-height: 52vh; overflow: auto; overscroll-behavior: contain;
+    padding: 10px 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  }
+  /* And the control takes the top half, so the two never meet. The library
+     caps it to the viewport; this page caps it to its own share of it. */
+  .maplibregl-ctrl-top-left .cng-iceberg { max-height: 44vh; }
+  #info h1 { font-size: 15px; margin: 0 0 4px; }
+  #info p { font-size: 12px; color: #555; margin: 0 0 8px; }
+  #info a { color: inherit; }
+  #about { margin: 0 0 8px; }
+  #about summary { font-size: 12px; color: #555; cursor: pointer; }
+  #about p:last-child { margin-bottom: 0; }
+  #tables { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  #tables button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 6px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
+  #tables button:hover { background: #f0f0f0; }
+  #status { font-size: 12px; color: #555; }
+  #status.is-error { color: #b00020; }
+  #copy { margin-top: 8px; border-top: 1px solid #e3e3e3; padding-top: 8px; display: none; }
+  #copy.is-open { display: block; }
+  #copy-scope { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+  #copy-scope.is-sample { color: #8a5a00; }
+  .row { display: flex; gap: 4px; align-items: center; margin-bottom: 5px; }
+  .row label { font-size: 11px; color: #666; width: 44px; flex: none; }
+  .row select, .row input { font: 11px/1.2 system-ui, sans-serif; padding: 2px 4px; border: 1px solid #ccc; border-radius: 3px; background: #fff; color: inherit; min-width: 0; }
+  .row select { flex: 1 1 auto; }
+  .row input { flex: 1 1 60px; }
+  #copy button { font: 11px/1.2 system-ui, sans-serif; padding: 3px 7px; border: 1px solid #ccc; border-radius: 3px; background: #fff; cursor: pointer; }
+  #copy button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+  #requests { font-size: 11px; color: #666; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  #requests b { color: #1a1a1a; }
+  @media (prefers-color-scheme: dark) {
+    #copy { border-top-color: #3a3b3f; }
+    .row select, .row input, #copy button { background: #26272b; color: #e8e8e6; border-color: #444; }
+    #requests b { color: #e8e8e6; }
+  }
+  @media (prefers-color-scheme: dark) {
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info p, #status { color: #a3a3a0; }
+    #tables button { background: #26272b; color: #e8e8e6; border-color: #444; }
+    #about summary { color: #a3a3a0; }
+  }
+</style>
+<!--
+  Zero-build ESM. An `iceberg` layer is read by @cngeo/stac, which
+  @cngeo/maplibre imports lazily the first time one is added -- so an Iceberg
+  page must map @cngeo/stac AND the packages it imports (@cngeo/extract-core,
+  @cngeo/spec), or the layer fails when it is added rather than at load.
+
+  icebird itself is NOT in this map: @cngeo/stac imports its own committed
+  bundle (packages/stac/vendor/icebird.js) the first time a table is opened,
+  which shares extract-core's pinned hyparquet. Nor is proj4, which it
+  fetches only for a table in a projected CRS -- several of the tables below
+  are (EPSG:2263 and EPSG:3566 in US survey feet, EPSG:4269).
+-->
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec": "../../packages/spec/src/index.js",
+    "@cngeo/extract-core": "../../packages/extract-core/src/index.js",
+    "@cngeo/stac": "../../packages/stac/src/index.js",
+    "@cngeo/maplibre": "../../packages/maplibre/src/index.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="info">
+  <h1>Apache Iceberg on a map</h1>
+  <p>
+    Tables from the <a href="https://github.com/cholmes/iceberg-testbed">Iceberg testbed</a>, read in the browser
+    over range requests — no server, no build step. Each one is <strong>checked out</strong> into a working copy:
+    one read, and then filtering, sorting and panning are local and exact.
+  </p>
+  <details id="about">
+    <summary>How to open another table</summary>
+    <p>
+      Paste a table's <code>metadata.json</code>, a table folder's URL, a STAC collection, a whole catalog or an
+      Iceberg REST catalog in the panel top-left, or drop a table folder on the map. Then travel through the table's snapshots: each one
+      redraws. Watch the request counter below stay still while you filter, sort and pan.
+    </p>
+  </details>
+  <div id="tables"></div>
+  <div id="status" role="status">Loading…</div>
+
+  <div id="copy">
+    <div id="copy-scope"></div>
+    <div class="row">
+      <label for="filter-column">Filter</label>
+      <select id="filter-column" aria-label="Filter column"></select>
+      <select id="filter-op" aria-label="Filter operator"></select>
+      <input id="filter-value" aria-label="Filter value" placeholder="value" />
+    </div>
+    <div class="row">
+      <label for="sort-column">Sort</label>
+      <select id="sort-column" aria-label="Sort column"><option value="">— none —</option></select>
+      <select id="sort-direction" aria-label="Sort direction">
+        <option value="asc">ascending</option>
+        <option value="desc">descending</option>
+      </select>
+    </div>
+    <div class="row">
+      <button type="button" id="copy-update">Update the copy to this view</button>
+      <button type="button" id="copy-clear">Clear</button>
+    </div>
+    <div id="requests">data requests: <b id="request-count">0</b> <span id="request-note"></span></div>
+  </div>
+</div>
+
+<script type="module">
+import { layerSlug } from '@cngeo/spec';
+import { layersFromCollection } from '@cngeo/stac';
+import { LayerManager, LayerControl, IcebergControl, icebergAddProvider, urlAddProvider, areaFromBounds, copyStatusOf } from '@cngeo/maplibre';
+
+// Every request this page makes FOR DATA, counted. The claim a working copy
+// makes -- one read, then nothing -- is the kind that should be measured on
+// the page itself rather than asserted in a README.
+//
+// Basemap tiles are not data: panning fetches a dozen of them whatever the
+// data layer is doing, and counting those would bury the number this is
+// about. Nor is icebird, which is code, fetched once.
+const NOT_DATA = /^https:\/\/(tiles\.openfreemap\.org|[a-z0-9.-]*esm\.sh|unpkg\.com|fonts\.|demotiles\.maplibre\.org)/;
+let requests = 0;
+const realFetch = window.fetch.bind(window);
+window.fetch = (...args) => {
+  const url = typeof args[0] === 'string' ? args[0] : args[0]?.url ?? '';
+  if (!NOT_DATA.test(String(url))) requests += 1;
+  return realFetch(...args);
+};
+
+const statusEl = document.getElementById('status');
+const setStatus = (text, bad = false) => {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('is-error', bad);
+};
+const verifying = new URLSearchParams(location.search).has('verify');
+
+const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const TESTBED = 'https://data.source.coop/portolan-mirrors/iceberg-testbed';
+/** The testbed's `standalone` group: 13 unrelated tables, each read from its own metadata.json. */
+const FIXTURES = `${TESTBED}/standalone/catalog.json`;
+/** The tables the buttons open, each a different thing worth seeing. */
+const QUICK = [
+  ['6 snapshots', `${TESTBED}/standalone/airports-edits/collection.json`],
+  ['87 points', `${TESTBED}/standalone/ch-aerodromes/collection.json`],
+  ['EPSG:2263', `${TESTBED}/standalone/east-hampton-flood-zones/collection.json`],
+  ['106k parcels', `${TESTBED}/standalone/sandy-parcels/collection.json`],
+  ['mixed geometry', `${TESTBED}/standalone/osm-airfield-features/collection.json`],
+  ['58 M rows', `${TESTBED}/standalone/firms-detections-2025/collection.json`],
+  ['grows daily', `${TESTBED}/standalone/firms-detections-live/collection.json`],
+  ['13 tables at once', FIXTURES],
+  // Not STAC at all: an Iceberg REST catalog, served as static JSON files
+  // answering the protocol's read endpoints. 15 NHDPlus HR tables.
+  ['a REST catalog', `${TESTBED}/hydrography/iceberg-rest/v1/config`],
+  // A table ROOT, with no metadata file named: its current metadata is found
+  // through metadata/version-hint.text.
+  ['a bare table root', `${TESTBED}/standalone/ch-aerodromes/table`],
+];
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: STYLE_URL,
+  center: [-98, 39.5],
+  zoom: 3.2,
+  // Only so verify.mjs can read pixels back; a real page leaves this off.
+  ...(verifying ? { canvasContextAttributes: { preserveDrawingBuffer: true }, fadeDuration: 0 } : {}),
+});
+
+try {
+  await new Promise((resolve) => map.once('load', resolve));
+
+  const manager = new LayerManager(map);
+  /** @type {CngError[]} every failure the page saw, for verify.mjs. */
+  const errors = [];
+  const iceberg = new IcebergControl({
+    manager,
+    // CHECK THE TABLE OUT, rather than re-reading it on every pan: one read
+    // fills a working copy, and filtering, sorting and panning are local from
+    // then on. The rails are the copy's, not the view's -- `maxRows` is what
+    // one keystroke can filter without a stutter, `budget` is what the tab
+    // will hold.
+    copy: { budget: 48 * 1024 * 1024, maxRows: 200000 },
+    // A table can hold millions of rows; this is how many features one read
+    // draws. The panel says when what is drawn is a sample.
+    maxFeatures: 2000,
+    // And a row limit is no protection when the rows themselves are
+    // megabytes: the testbed's Pakistan flood table is 45 rows in 554 MB,
+    // one row per 14.6 MB row group, which pulled 416 MB and killed the tab
+    // before this cap existed.
+    maxBytes: 48 * 1024 * 1024,
+    onError: (err) => {
+      errors.push({ code: err.code, message: err.message });
+      setStatus(`${err.code}: ${err.message}`, true);
+    },
+  });
+  map.addControl(iceberg, 'top-left');
+  // The layer panel's "Add" button leads to the Iceberg panel, beside the
+  // plain URL provider.
+  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [icebergAddProvider(iceberg), urlAddProvider({ layersFromCollection })] }), 'top-right');
+
+  manager.on('error', ({ id, error }) => {
+    errors.push({ code: error.code, message: error.message, id });
+    setStatus(`${error.code} — ${id}: ${error.message}`, true);
+  });
+
+  const quick = document.getElementById('tables');
+  for (const [label, url] of QUICK) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      setStatus(`opening ${label}…`);
+      iceberg.openUrl(url);
+    });
+    quick.appendChild(button);
+  }
+
+  // --- the working-copy panel ----------------------------------------------
+  const el = (id) => document.getElementById(id);
+  const copyPanel = el('copy');
+  const requestCount = el('request-count');
+  const requestNote = el('request-note');
+  const filterColumn = el('filter-column');
+  const filterOp = el('filter-op');
+  const filterValue = el('filter-value');
+  const sortColumn = el('sort-column');
+  const sortDirection = el('sort-direction');
+  const updateButton = el('copy-update');
+  const clearButton = el('copy-clear');
+
+  /** The ops a column's kind can be asked, in the vocabulary `@cngeo/spec` compiles. */
+  const OPS = {
+    text: [['contains', 'contains'], ['eq', 'is'], ['ne', 'is not'], ['notNull', 'has a value']],
+    number: [['gte', '≥'], ['lte', '≤'], ['eq', '='], ['notNull', 'has a value']],
+    date: [['gte', 'on or after'], ['lte', 'on or before'], ['notNull', 'has a value']],
+    boolean: [['eq', 'is'], ['notNull', 'has a value']],
+  };
+  const kindOf = (field) => {
+    const type = String(field?.type ?? '').toLowerCase();
+    if (/int|long|float|double|decimal/.test(type)) return 'number';
+    if (/timestamp|date/.test(type)) return 'date';
+    if (/bool/.test(type)) return 'boolean';
+    return 'text';
+  };
+
+  /** The layer the panel drives: the one the Iceberg control last touched. */
+  const activeLayer = () => {
+    const state = iceberg.model.state;
+    return state.layers.find((l) => l.id === state.activeId) ?? state.layers.find((l) => l.copy) ?? null;
+  };
+  const activeSession = () => {
+    const layer = activeLayer();
+    return layer ? manager.handle(layer.id) : null;
+  };
+
+  let columnsFor = null;   // the layer id whose columns the selects hold
+  const fillColumns = (layer) => {
+    if (columnsFor === layer.id) return;
+    columnsFor = layer.id;
+    const session = manager.handle(layer.id);
+    const fields = (session?.state?.schema?.fields ?? []).filter((f) => f.name !== session?.state?.schema?.geometry?.name);
+    filterColumn.replaceChildren(...fields.map((f) => new Option(f.name, f.name)));
+    sortColumn.replaceChildren(new Option('— none —', ''), ...fields.map((f) => new Option(f.name, f.name)));
+    fillOps();
+  };
+  const fieldByName = (name) => {
+    const session = activeSession();
+    return (session?.state?.schema?.fields ?? []).find((f) => f.name === name) ?? null;
+  };
+  const fillOps = () => {
+    const kind = kindOf(fieldByName(filterColumn.value));
+    filterOp.replaceChildren(...OPS[kind].map(([value, label]) => new Option(label, value)));
+  };
+
+  /** The one condition the panel builds. Local: `setConditions` reads nothing. */
+  const applyFilter = () => {
+    const session = activeSession();
+    if (!session?.state?.copy) return;
+    const column = filterColumn.value;
+    const op = filterOp.value;
+    const value = filterValue.value.trim();
+    const kind = kindOf(fieldByName(column));
+    const before = requests;
+    if (!column || (!value && op !== 'notNull')) session.setConditions([]);
+    else session.setConditions([{ id: 1, column, kind, op, value }]);
+    noteLocal(before);
+  };
+  const applySort = () => {
+    const session = activeSession();
+    if (!session?.state?.copy) return;
+    const before = requests;
+    session.setSort(sortColumn.value ? { column: sortColumn.value, direction: sortDirection.value } : null);
+    noteLocal(before);
+  };
+  /** Say whether the last action touched the network -- the whole claim. */
+  const noteLocal = (before) => {
+    requestNote.textContent = requests === before ? '— that last change was free' : '';
+    renderCopy();
+  };
+
+  filterColumn.addEventListener('change', () => { fillOps(); applyFilter(); });
+  filterOp.addEventListener('change', applyFilter);
+  filterValue.addEventListener('input', applyFilter);
+  sortColumn.addEventListener('change', applySort);
+  sortDirection.addEventListener('change', applySort);
+  clearButton.addEventListener('click', () => {
+    filterValue.value = '';
+    sortColumn.value = '';
+    applyFilter();
+    applySort();
+  });
+
+  // The ONE network action after the first read: re-read for the view the map
+  // is now looking at. Offered when the copy cannot answer for that view.
+  updateButton.addEventListener('click', async () => {
+    const session = activeSession();
+    if (!session || updateButton.getAttribute('aria-disabled') === 'true') return;
+    const b = map.getBounds();
+    setStatus('updating the copy to this view…');
+    try {
+      await session.updateCopy({ area: areaFromBounds([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]) });
+      requestNote.textContent = '';
+    } catch (err) {
+      setStatus(`${err?.code ?? 'UNEXPECTED'}: ${err?.message ?? err}`, true);
+    }
+  });
+
+  const renderCopy = () => {
+    const layer = activeLayer();
+    const copy = layer?.copy ?? null;
+    copyPanel.classList.toggle('is-open', Boolean(copy));
+    requestCount.textContent = String(requests);
+    if (!copy) return;
+    fillColumns(layer);
+
+    // The sentence is the library's, not the page's: one honesty surface.
+    el('copy-scope').textContent = copyStatusOf(layer) ?? '';
+    el('copy-scope').classList.toggle('is-sample', copy.scope === 'sample');
+
+    // "Update" is for a view the copy cannot answer for. A copy of the whole
+    // table answers every view, so the button has nothing to offer there.
+    const stale = layer.coverage === 'partial' || layer.coverage === 'outside';
+    updateButton.setAttribute('aria-disabled', String(!stale));
+    updateButton.textContent = layer.coverage === 'outside'
+      ? 'This view was never read — read it'
+      : 'Update the copy to this view';
+  };
+
+  const report = () => {
+    const list = manager.list().filter((e) => e.kind === 'iceberg');
+    if (list.some((e) => e.status === 'error')) return;
+    if (!list.length) return setStatus('ready: pick a table above, or paste a URL top-left.');
+    setStatus(list.map((e) => `${e.title}: ${e.status}${e.note ? ` — ${e.note}` : ''}`).join(' | '));
+  };
+  manager.on('change', () => { report(); renderCopy(); });
+  iceberg.model.on?.(() => renderCopy());
+  map.on('moveend', renderCopy);
+  report();
+  renderCopy();
+
+  // --- Hooks for verify.mjs ---------------------------------------------------
+  const sourceId = (id) => `cng-layer-${layerSlug(id)}--data`;
+  /**
+   * The GeoJSON MapLibre really holds for a layer. MapLibre 5 keeps a
+   * geojson source's data wrapped (`_data` is `{ geojson }` after a
+   * `setData`), so reading `_data` alone gives an object with no `features`
+   * -- which is how the first version of this hook "found" an empty map.
+   */
+  const dataOf = (id) => {
+    const raw = map.getSource(sourceId(id))?._data;
+    return raw?.geojson ?? raw?.data ?? raw ?? null;
+  };
+  const settle = () => new Promise((resolve) => {
+    map.triggerRepaint();
+    const done = () => requestAnimationFrame(() => requestAnimationFrame(resolve));
+    const timer = setTimeout(done, 2000);
+    map.once('idle', () => { clearTimeout(timer); done(); });
+  });
+
+  window.DEMO = {
+    map, manager, iceberg, settle, errors,
+    catalog: FIXTURES,
+    quick: Object.fromEntries(QUICK),
+    open: (url) => iceberg.openUrl(url),
+    /** The model's state, with its CngError flattened: an Error does not survive page.evaluate. */
+    model: () => {
+      const state = iceberg.model.state;
+      return { ...state, error: state.error ? { code: state.error.code, message: state.error.message } : null, tables: state.tables.map((t) => ({ ...t, table: undefined })) };
+    },
+    status: () => statusEl.textContent,
+    panelStatus: () => document.querySelector('.cng-ib-status')?.textContent ?? '',
+    /** What the panel's snapshot picker offers, and which one is chosen. */
+    snapshotPicker: () => {
+      const select = document.querySelector('.cng-ib-layer select[aria-label="Snapshot"]');
+      return select ? { value: select.value, options: [...select.options].map((o) => ({ value: o.value, label: o.textContent })) } : null;
+    },
+    /** Choose a snapshot the way a user does: through the panel's <select>. */
+    pickSnapshot: (id) => {
+      const select = document.querySelector('.cng-ib-layer select[aria-label="Snapshot"]');
+      if (!select) return false;
+      select.value = String(id);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    },
+    /** The REAL data MapLibre holds for a layer -- not the library's bookkeeping. */
+    sourceData: (id) => {
+      const data = dataOf(id);
+      return data?.features ? { type: data.type, features: data.features.length, first: data.features[0] ?? null } : null;
+    },
+    /** The bounding box of everything drawn for a layer, from the map's own source data. */
+    featureBbox: (id) => {
+      const data = dataOf(id);
+      if (!data?.features?.length) return null;
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      const visit = (coords) => {
+        if (typeof coords[0] === 'number') {
+          box[0] = Math.min(box[0], coords[0]); box[1] = Math.min(box[1], coords[1]);
+          box[2] = Math.max(box[2], coords[0]); box[3] = Math.max(box[3], coords[1]);
+          return;
+        }
+        for (const part of coords) visit(part);
+      };
+      for (const feature of data.features) visit(feature.geometry.coordinates);
+      return box;
+    },
+    layers: () =>
+      manager.list().map((e) => ({ id: e.id, title: e.title, kind: e.kind, status: e.status, note: e.note ?? null, error: e.error?.code ?? null })),
+    /** The session behind one iceberg layer: snapshots, counts, what was read. */
+    session: (id) => {
+      const state = manager.handle(id)?.state;
+      if (!state) return null;
+      return {
+        status: state.status,
+        snapshotId: state.snapshotId,
+        snapshots: state.snapshots.map((s) => ({ id: s.id, rows: s.rows, operation: s.operation, current: s.current })),
+        geometry: state.schema?.geometry ?? null,
+        /** The columns AT THE SNAPSHOT being read -- a table can rename and drop. */
+        fields: state.schema?.fields?.map((f) => f.name) ?? [],
+        unusableFields: state.result?.unusableFields ?? [],
+        budgetStopped: state.result?.budgetStopped ?? null,
+        counts: state.result?.counts ?? null,
+        complete: state.result?.complete ?? null,
+        reason: state.result?.reason ?? null,
+        read: state.result?.read ?? null,
+        crs: state.result?.crs ?? null,
+        reprojectedFrom: state.result?.reprojectedFrom ?? null,
+        extent: state.extent ?? null,
+        followView: state.followView,
+        error: state.error?.code ?? null,
+      };
+    },
+    setFollowView: (on, id) => iceberg.model.setFollowView(on, id),
+
+    // --- the working copy ---------------------------------------------------
+    /** Every fetch this page has made. The copy's claim is that this stops moving. */
+    requests: () => requests,
+    /** What the copy holds and what it promises, for one layer. */
+    copy: (id) => {
+      const layer = (id ? iceberg.model.state.layers.find((l) => l.id === id) : activeLayer()) ?? null;
+      if (!layer?.copy) return null;
+      return {
+        ...layer.copy,
+        view: layer.view,
+        coverage: layer.coverage,
+        conditions: layer.conditions.length,
+        sort: layer.sort,
+        missingColumns: layer.missingColumns,
+        unsupportedConditions: layer.unsupportedConditions,
+        definition: layer.definition ? { area: Boolean(layer.definition.area), conditions: layer.definition.conditions.length } : null,
+        sentence: copyStatusOf(layer),
+      };
+    },
+    /** Filter the way a reader does: through the panel's own controls. */
+    setFilter: ({ column, op, value }) => {
+      if (column !== undefined) { filterColumn.value = column; filterColumn.dispatchEvent(new Event('change', { bubbles: true })); }
+      if (op !== undefined) { filterOp.value = op; filterOp.dispatchEvent(new Event('change', { bubbles: true })); }
+      if (value !== undefined) { filterValue.value = value; filterValue.dispatchEvent(new Event('input', { bubbles: true })); }
+      return { column: filterColumn.value, op: filterOp.value, value: filterValue.value };
+    },
+    setSort: (column, direction = 'asc') => {
+      sortDirection.value = direction;
+      sortColumn.value = column ?? '';
+      sortColumn.dispatchEvent(new Event('change', { bubbles: true }));
+      return { column: sortColumn.value, direction: sortDirection.value };
+    },
+    clearQuery: () => clearButton.click(),
+    /** The panel a reader reads: the sentence, and whether a re-read is offered. */
+    copyPanel: () => ({
+      open: copyPanel.classList.contains('is-open'),
+      scope: document.getElementById('copy-scope').textContent,
+      update: { label: updateButton.textContent, disabled: updateButton.getAttribute('aria-disabled') === 'true' },
+      note: requestNote.textContent,
+      columns: [...filterColumn.options].map((o) => o.value),
+      ops: [...filterOp.options].map((o) => o.value),
+    }),
+    updateCopy: () => updateButton.click(),
+    /** What the LAYER PANEL shows under a row -- the third-party panel's own DOM. */
+    panelNote: () => [...document.querySelectorAll('.cng-layer-note')].map((n) => n.textContent),
+    /**
+     * Re-read for the current view whatever the button is offering. The
+     * button is deliberately not offered for a copy of a WHOLE table (it
+     * already answers every view), so a test that wants a bounded copy of a
+     * small table has to ask the session, not the panel.
+     */
+    updateCopyToView: async (id) => {
+      const session = id ? manager.handle(id) : activeSession();
+      const b = map.getBounds();
+      await session.updateCopy({ area: areaFromBounds([b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]) });
+      return true;
+    },
+    /** The ids drawn right now, in draw order -- a sort is visible here. */
+    drawnIds: (id, column = 'id') => {
+      const data = dataOf(id);
+      return (data?.features ?? []).map((f) => f.properties?.[column] ?? null);
+    },
+    /** The two file inputs -- the only drop path automation can drive. */
+    fileInputs: () => [...document.querySelectorAll('.cng-ib-file')].map((el) => ({ directory: el.hasAttribute('webkitdirectory'), multiple: el.multiple })),
+  };
+  if (verifying) window.DEMO.ready = true;
+} catch (err) {
+  setStatus(`${err?.code ?? 'UNEXPECTED'} — ${err?.message ?? err}`, true);
+  throw err;
+}
+</script>
+</body>
+</html>

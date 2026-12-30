@@ -23,6 +23,7 @@ import { CngError, LAYER_SPEC, validateLayerSpec } from '@cngeo/spec';
 import { attributionFromCollection } from '@cngeo/extract-core';
 import { httpUrl } from './url.js';
 import { baseMediaType, isTiffType } from './media-type.js';
+import { icebergLayerSource, isIcebergAsset } from './iceberg-asset.js';
 
 const PMTILES_TYPE = 'application/vnd.pmtiles';
 const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -119,9 +120,11 @@ function pickItemsAsset(candidates, columns) {
  *   2. scenes         -- an imagery item table: a `collection-mirror` asset,
  *                        or STAC item columns over hive partitions or a
  *                        `data` parquet asset.
- *   3. cog            -- each collection-level Cloud-Optimized GeoTIFF.
- *   4. table          -- parquet with no geometry column: described, not drawn.
- *   5. unsupported    -- anything else, with the reason and the types found.
+ *   3. iceberg        -- an Apache Iceberg table (the Portolan `iceberg:`
+ *                        extension, or an untyped `*.metadata.json` asset).
+ *   4. cog            -- each collection-level Cloud-Optimized GeoTIFF.
+ *   5. table          -- parquet with no geometry column: described, not drawn.
+ *   6. unsupported    -- anything else, with the reason and the types found.
  *
  * Only assets reachable over http(s) count: a collection whose tiles are at
  * `s3://…` is `unsupported`, and says so.
@@ -220,14 +223,24 @@ export function layersFromCollection(collection, options = {}) {
     });
   }
 
-  // --- 3. Collection-level COGs ---------------------------------------------
+  // --- 3. An Apache Iceberg table -------------------------------------------
+  // After the tiles: a collection that publishes both is drawn from its tiles
+  // first (one request, every zoom) and offers the table as a second layer
+  // (the live rows, the snapshot history, a sample of what the tiles
+  // generalise). A collection that publishes only a table -- which is what
+  // the Iceberg extension is usually used for -- gets one `iceberg` layer
+  // carrying the collection's own id and title.
+  const iceberg = icebergLayerSource(collection, { baseUrl });
+  if (iceberg) push(iceberg.key, { kind: 'iceberg', source: iceberg.source });
+
+  // --- 4. Collection-level COGs ---------------------------------------------
   for (const asset of assets.filter((a) => a.href && isCog(a))) {
     push(asset.key, { kind: 'cog', source: { url: asset.href }, title: asset.title });
   }
 
   if (out.length) return out.map(validateLayerSpec);
 
-  // --- 4 and 5. Nothing to draw: say what this is ------------------------------
+  // --- 5 and 6. Nothing to draw: say what this is ------------------------------
   const assetTypes = [...new Set(assets.map((a) => a.type).filter((t) => typeof t === 'string' && t))];
   const unsupported = (key, reason) => {
     push(key, { kind: 'unsupported', source: { reason, assetTypes } });
@@ -251,7 +264,12 @@ export function layersFromCollection(collection, options = {}) {
   }
 
   // Something drawable is published, but not where a browser can fetch it.
-  const blocked = assets.filter((a) => !a.href && a.raw && (isPmtiles(a) || isCog(a) || isParquet(a))).map((a) => a.raw);
+  // An Iceberg asset counts here too: the extension allows an `s3://` href
+  // with the fetchable location in `iceberg:metadata_location`, so an asset
+  // that reaches `icebergLayerSource` and comes back null is a table that
+  // exists and cannot be opened from a page -- which is exactly what the
+  // `unsupported` reason is for.
+  const blocked = assets.filter((a) => !a.href && a.raw && (isPmtiles(a) || isCog(a) || isParquet(a) || isIcebergAsset(a))).map((a) => a.raw);
   const blockedLink = pmtilesLink && !httpUrl(pmtilesLink.href, baseUrl) && text(pmtilesLink.href) ? [pmtilesLink.href] : [];
   const notReachable = [...new Set([...blockedLink, ...blocked])];
   if (notReachable.length) {

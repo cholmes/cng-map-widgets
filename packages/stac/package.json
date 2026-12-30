@@ -1,7 +1,7 @@
 {
   "name": "@cngeo/stac",
   "version": "0.5.0",
-  "description": "STAC for the map: turn a collection into layer specs, search STAC-GeoParquet imagery, and search a collections.parquet index. Headless; no DOM, no map library.",
+  "description": "STAC for the map: turn a collection into layer specs, search STAC-GeoParquet imagery, search a collections.parquet index, and read an Apache Iceberg table. Headless; no DOM, no map library.",
   "keywords": [
     "stac",
     "stac-geoparquet",
@@ -10,7 +10,10 @@
     "catalog-search",
     "portolan",
     "cloud-native",
-    "cng"
+    "cng",
+    "iceberg",
+    "apache-iceberg",
+    "icebird"
   ],
   "license": "MIT",
   "type": "module",
@@ -22,6 +25,7 @@
   },
   "files": [
     "src",
+    "vendor",
     "README.md",
     "LICENSE"
   ],
@@ -42,6 +46,7 @@
     "url": "https://github.com/cholmes/cng-map-widgets/issues"
   },
   "devDependencies": {
+    "icebird": "0.10.0",
     "minisearch": "7.2.0"
   }
 }

@@ -1,41 +1,43 @@
 {
-  "name": "cng-map-widgets",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "description": "Composable, zero-build browser widgets for cloud-native geospatial data: find an area - search a published gazetteer, upload a GeoJSON, draw one - then act on it, filtering and downloading datasets or clipping rasters, entirely over HTTP range requests against object storage. MapLibre and OpenLayers adapters.",
-  "keywords": [
-    "cloud-native",
-    "geospatial",
-    "gazetteer",
-    "geocoder",
-    "geoparquet",
-    "hyparquet",
-    "maplibre",
-    "openlayers",
-    "stac",
-    "portolan",
-    "zero-build",
-    "cng",
-    "raster",
-    "cog",
-    "widgets",
-    "range-requests"
-  ],
-  "license": "MIT",
-  "workspaces": [
-    "packages/*",
-    "examples/*"
-  ],
-  "scripts": {
-    "test": "node --test packages/spec/test/*.test.js packages/geocoder-core/test/*.test.js packages/upload-core/test/*.test.js packages/maplibre/test/*.test.js packages/openlayers/test/*.test.js packages/extract-core/test/*.test.js packages/format-gpkg/test/*.test.js packages/format-shapefile/test/*.test.js packages/format-flatgeobuf/test/*.test.js packages/format-extras/test/*.test.js packages/raster-core/test/*.test.js packages/stac/test/*.test.js packages/timeline/test/*.test.js",
-    "serve": "python3 serve.py",
-    "build:deck": "node tools/build-deck-bundle.mjs",
-    "check:deck": "node tools/build-deck-bundle.mjs --check",
-    "verify:docs": "node docs/verify-snippets.mjs"
-  },
-  "devDependencies": {
-    "esbuild": "0.28.2",
-    "playwright": "1.65.0"
-  }
+ "name": "cng-map-widgets",
+ "version": "0.1.0",
+ "private": true,
+ "type": "module",
+ "description": "Composable, zero-build browser widgets for cloud-native geospatial data: find an area - search a published gazetteer, upload a GeoJSON, draw one - then act on it, filtering and downloading datasets or clipping rasters, entirely over HTTP range requests against object storage. MapLibre and OpenLayers adapters.",
+ "keywords": [
+  "cloud-native",
+  "geospatial",
+  "gazetteer",
+  "geocoder",
+  "geoparquet",
+  "hyparquet",
+  "maplibre",
+  "openlayers",
+  "stac",
+  "portolan",
+  "zero-build",
+  "cng",
+  "raster",
+  "cog",
+  "widgets",
+  "range-requests"
+ ],
+ "license": "MIT",
+ "workspaces": [
+  "packages/*",
+  "examples/*"
+ ],
+ "scripts": {
+  "test": "node --test packages/spec/test/*.test.js packages/geocoder-core/test/*.test.js packages/upload-core/test/*.test.js packages/maplibre/test/*.test.js packages/openlayers/test/*.test.js packages/extract-core/test/*.test.js packages/format-gpkg/test/*.test.js packages/format-shapefile/test/*.test.js packages/format-flatgeobuf/test/*.test.js packages/format-extras/test/*.test.js packages/raster-core/test/*.test.js packages/stac/test/*.test.js packages/timeline/test/*.test.js",
+  "serve": "python3 serve.py",
+  "build:deck": "node tools/build-deck-bundle.mjs",
+  "check:deck": "node tools/build-deck-bundle.mjs --check",
+  "build:icebird": "node tools/build-icebird-bundle.mjs",
+  "check:icebird": "node tools/build-icebird-bundle.mjs --check",
+  "verify:docs": "node docs/verify-snippets.mjs"
+ },
+ "devDependencies": {
+  "esbuild": "0.28.2",
+  "playwright": "1.65.0"
+ }
 }

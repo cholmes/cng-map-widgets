@@ -28,6 +28,12 @@ And, since 0.4.0, for **showing** published data rather than extracting it:
   collections, searched in the browser, each result one click from the map.
 - **A timeline** — a histogram of time under the map with a selection and
   play / pause, over data published as chunks of any size.
+- **Apache Iceberg tables** — a published table read in the browser over
+  range requests: travel through its snapshots, and never read the whole
+  table. No catalog service and no query engine; `metadata.json` names every
+  file, and the manifests say which of them a map view can rule out. Paste a
+  table, a STAC collection or a catalog — or drop a table folder on the map
+  and read it from disk with no upload.
 
 Those are what exists today, not the boundary of the idea: anything that
 can consume an `Area` is a widget this library can grow.
@@ -236,7 +242,7 @@ setGeocoderModules({ hyparquet, compressors });
 setDownloadModules({ hyparquet, compressors, writer });   // `writer` only for GeoParquet output
 ```
 
-Pinned versions: `hyparquet@1.33.0`, `hyparquet-compressors@1.1.3`,
+Pinned versions: `hyparquet@1.34.1`, `hyparquet-compressors@1.1.3`,
 `hyparquet-writer@0.18.0`.
 
 ---
@@ -313,7 +319,7 @@ Three ideas carry the design:
 | [`@cngeo/extract-core`](packages/extract-core/README.md) | Collection resolution, the metadata-only pruning cascade, estimates with a ceiling, streaming sinks, `geojson` + `geoparquet` writers. | 41.1 KiB |
 | [`@cngeo/maplibre`](packages/maplibre/README.md) | MapLibre adapter: search combobox control, `Area` outline layer, draw and edit tools, viewport provider, antimeridian-aware fitBounds — and the widgets that show data: `LayerManager` and its panel, the imagery-search, catalog-search and timeline controls, and the renderers behind them. | 72.9 KiB, + a 0.43 MiB (gz) deck.gl bundle the first time a COG or a timeline is drawn |
 | [`@cngeo/openlayers`](packages/openlayers/README.md) | The geocoder control, outline layer and fit in OpenLayers, plus the EPSG:4326 ⇄ view-projection bridge. (The 0.4.0 widgets are MapLibre only.) | 10.6 KiB |
-| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items. | 22.2 KiB |
+| [`@cngeo/stac`](packages/stac/README.md) | STAC for the map, headless: a collection → layer specs; imagery search over STAC-GeoParquet; search of a `collections.parquet` index; timeline chunks from a collection's items; the stac-mosaic reader and the seamless raster ladder; and an Apache Iceberg table read over [icebird](https://github.com/hyparam/icebird). | 22.2 KiB, + icebird (310 KB as fetched) the first time a table is opened |
 | [`@cngeo/timeline`](packages/timeline/README.md) | A timeline over chunked data, with no map library: bucket keys and axis arithmetic, the rules for which chunks a view needs, the orchestrator, a playback clock and the canvas track. Any chunk format plugs in. | 16.3 KiB |
 
 Output-format plugins. Each registers itself with its **weight declared up
@@ -353,7 +359,7 @@ under `packages/` is work in flight and gets a row here once it has one.
 
 ## Examples
 
-Thirteen working demos, every one driven by a Playwright script against live
+Fifteen working demos, every one driven by a Playwright script against live
 data. Open [`examples/index.html`](examples/index.html) for the gallery with
 screenshots and readable source.
 
@@ -373,6 +379,7 @@ screenshots and readable source.
 | [`parquet-query`](examples/parquet-query/) | Build a query over a published GeoParquet or stac-geoparquet file and run it with no query server: conditions compile to the one structured predicate model, prune row groups from the file's own statistics, and land in a table and on the map. |
 | [`seamless-raster`](examples/seamless-raster/) | A whole raster collection as one map: an overview COG at low zoom, footprints read from the item mirror's bbox covering, the items' own GeoTIFFs at full resolution with a link to each scene — or, where the tile service publishes a mosaic for the collection, one XYZ source that is already seamless. |
 | [`address-search`](examples/address-search/) | Street addresses from a 786,159-row gazetteer, including house numbers that exist only inside a parcel range — with the retry rung and the interpolation arithmetic shown for every result. |
+| [`iceberg-viewer`](examples/iceberg-viewer/) | Apache Iceberg v3 tables on a map: paste a `metadata.json`, a table folder, a STAC collection or a whole catalog, then move through the snapshots — each one redraws. Drop a table folder to read it with no upload. |
 
 The quickstart and geocoder-demo carry a ⚙ **gazetteer picker** (top
 right): pick geoBoundaries, Overture or Who's On First — or paste any
@@ -589,7 +596,9 @@ you — but everything here tells you.
 **Third-party code** loaded at runtime from a CDN:
 [hyparquet](https://github.com/hyparam/hyparquet) (MIT),
 [hyparquet-compressors](https://github.com/hyparam/hyparquet-compressors) (MIT),
-[hyparquet-writer](https://github.com/hyparam/hyparquet-writer) (MIT).
+[hyparquet-writer](https://github.com/hyparam/hyparquet-writer) (MIT),
+[icebird](https://github.com/hyparam/icebird) (MIT), [proj4js](https://github.com/proj4js/proj4js)
+(MIT, fetched only for an Iceberg table in a projected CRS).
 Peer dependencies: [MapLibre GL JS](https://maplibre.org/) (BSD-3-Clause),
 [OpenLayers](https://openlayers.org/) (BSD-2-Clause).
 
@@ -605,3 +614,12 @@ implementation is a from-scratch JS port of those measured decisions, not
 of the code — see
 [`packages/geocoder-core/src/fuzzy.js`](packages/geocoder-core/src/fuzzy.js)
 for exactly what was taken and where it deviates.
+
+The three local icebird patches are ported from
+[portolan-browser](https://github.com/portolan-sdi/portolan-browser) (ISC),
+PR
+[portolan-sdi/portolan-browser#150](https://github.com/portolan-sdi/portolan-browser/pull/150),
+with their analysis kept: the defects are the same here, and one of them —
+Avro `deflate` manifests — is what every iceberg-go and DuckDB table fails
+on without it. What was taken, and how to tell when each can go, is in
+[`packages/stac/src/icebird-patches/README.md`](packages/stac/src/icebird-patches/README.md).

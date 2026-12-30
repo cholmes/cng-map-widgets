@@ -21,6 +21,34 @@ export { ImagerySearch, sortScenes, rescaleFromAsset } from './imagery-search.js
 export { CatalogIndex } from './catalog-index.js';
 export { RENDER_FIELDS, renderFromLayers, layersFromRender } from './render-column.js';
 export { chunksFromStac } from './chunks-from-stac.js';
+export { openIcebergTable, openIcebergTableWith, IcebergTable, splitMetadataUrl, geometryBbox, boxesIntersect, decodeGeoBound, rowRangesForBbox,
+  clipRanges, settleIntegers, WKB_COLUMN_NAMES, DEFAULT_FEATURE_LIMIT, DEFAULT_BYTE_BUDGET } from './iceberg-table.js';
+export { ICEBERG_MEDIA_TYPE, isIcebergAsset, icebergAssetOf, icebergLayerSource, openIcebergFromCollection } from './iceberg-asset.js';
+export {
+  crsOfGeoType,
+  isLonLat,
+  lonLatTransform,
+  reprojectGeometry,
+  bboxToCrs,
+  projectBox,
+  BOX_EDGE_SAMPLES,
+  lookupCrsDefinition,
+  setCrsRegistry,
+  clearCrsRegistry,
+  LONLAT_CRS,
+  PROJ4_CDN,
+  EPSG_DEFINITION_URL,
+  loadProj4,
+  setProj4Module,
+  clearProj4Module,
+} from './iceberg-crs.js';
+// The Iceberg half of the working copy (`@cngeo/extract-core`'s
+// `working-copy.js`): an open table as a `CopySource`, pinned to one snapshot.
+export { icebergCopySource, ICEBERG_COPY_SOURCE_ID } from './iceberg-copy.js';
+export { classifyIcebergDocument, resolveIcebergInput, walkStacCatalog, walkIcebergRest, metadataFileNamesFor } from './iceberg-input.js';
+export { localEntries, classifyLocalDrop, localIcebergSource, rangeFetchResolver, MAX_LOCAL_BYTES } from './iceberg-local.js';
+export { ICEBIRD_VERSION, ICEBIRD_URLS, ICEBIRD_REQUIRED_EXPORTS, loadIcebird, setIcebirdModules, clearIcebirdModules } from './icebird-loader.js';
+
 // The seamless raster layer's headless half (issue #19): the stac-mosaic
 // extension read off a collection, its default-selection rule evaluated into
 // the one predicate model, the tiles service's raster branch, and the tier

@@ -324,6 +324,31 @@
   </div>
 
   <div class="card">
+    <img class="shot" src="iceberg-viewer/screenshot.png" alt="A map of the United States covered in blue dam points, with an Iceberg panel showing a snapshot picker and a notice that 2,000 of 20,000 rows are drawn." loading="lazy" />
+    <div class="body">
+      <h3><a href="iceberg-viewer/index.html">iceberg-viewer</a></h3>
+      <p>
+        Apache Iceberg v3 tables on a map, read in the browser over range requests &mdash; no catalog
+        service, no query engine. Paste a table's <code>metadata.json</code>, a bare table folder, a STAC
+        collection or a whole catalog; the panel works out which it is from what comes back. Then move
+        through the table's snapshots: each one re-reads and redraws. A table bigger than the row limit
+        says it is showing a sample rather than reporting the sample as the answer, and data files whose
+        manifest bounds miss the view are never opened. Drop a table folder on the map to read it from
+        disk with no upload at all.
+      </p>
+      <div class="links">
+        <a href="iceberg-viewer/index.html">Open demo &rarr;</a>
+        <button class="srcbtn" data-src="iceberg-viewer/index.html">View source</button>
+      </div>
+      <div class="pkgs">
+        <span class="pkg">@cngeo/maplibre</span>
+        <span class="pkg">@cngeo/stac</span>
+        <span class="pkg">@cngeo/spec</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <img class="shot" src="catalog-search/screenshot.png" alt="A map of Berlin covered in green dots for trees, with a search panel listing collections found for the word Bäume in the Portolan registry, one of them added." loading="lazy" />
     <div class="body">
       <h3><a href="catalog-search/index.html">catalog-search</a></h3>
@@ -466,6 +491,7 @@
     <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, every row shown satisfying them, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
     <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days &harr; months, play, a failed chunk retried.</td></tr>
     <tr><td><code>node examples/seamless-raster/verify.mjs 8000</code></td><td>One raster collection as one map: the overview COG, footprints read from the item mirror's bbox covering, the items' own GeoTIFFs, and a mocked tile service whose mosaic collapses the ladder to one XYZ source &mdash; each checked as pixels and as bytes over the wire.</td></tr>
+    <tr><td><code>node examples/iceberg-viewer/verify.mjs 8000</code></td><td>icebird loaded from its pinned CDN, a live Iceberg v3 table drawn from its own manifests, a snapshot picked and the map redrawn, a sample declared as one, a bare table root resolved through <code>version-hint.text</code>, a catalog walked to seven tables, and a dropped table folder read with no request for the table at all.</td></tr>
   </tbody>
 </table>
 

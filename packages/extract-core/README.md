@@ -1314,6 +1314,98 @@ produces). Folding that back into `@cngeo/spec` is a known follow-up.
 
 ---
 
+## The working copy
+
+Every recipe above reads, writes a file, and forgets. A **working copy** keeps
+what a read paid for: rows held in memory so that filtering, sorting and
+narrowing the extent cost nothing afterwards and answer **exactly**, because
+the copy is the denominator. The model is
+[portolan-browser PR #201](https://github.com/portolan-sdi/portolan-browser/pull/201)'s,
+framework-free, with one abstraction that PR does not have — a format provides
+a `CopySource`, so Iceberg and GeoParquet are two implementations of one thing
+rather than two parallel viewers.
+
+```js
+import { openIcebergTable, icebergCopySource } from '@cngeo/stac';
+import { fillWorkingCopy, createCopyDefinition, queryCopy, coversBbox, copyRowAt, COPY_BYTES } from '@cngeo/extract-core';
+
+const table = await openIcebergTable(METADATA_URL);
+const definition = createCopyDefinition({});           // the whole table
+const { copy } = await fillWorkingCopy(icebergCopySource(table), definition, { budget: COPY_BYTES });
+
+copy.provenance.complete;        // true -- 20,000 points fit under the budget
+copy.provenance.scope;           // 'entire'
+copy.rows.length;                // 20000
+copy.provenance.totalRowsExact;  // true
+
+// From here the network is not touched again.
+const before = table.stats.requests;
+const all = queryCopy(copy, {});
+const west = queryCopy(copy, { bbox: [-180, -90, 0, 90] });
+const sorted = queryCopy(copy, { sort: { column: 'id', direction: 'desc' } });
+table.stats.requests === before;  // true: three more questions, no further requests
+
+all.count;                 // 20000 -- exact, not modelled
+west.bounds;               // the bounds of what MATCHED, not of the copy
+copyRowAt(copy, sorted.indexes[0]);
+coversBbox(copy, [-10, -10, 10, 10]);   // 'inside': it holds everything there is
+```
+
+Measured live against the 20,000-point fixture: **1.3 MB and 11 requests** for
+the copy, and 100,000 rows filter-and-sort in **~8 ms**, so a keystroke is
+free.
+
+### What a copy promises, and what it does not
+
+`provenance` is the whole honesty surface, and `scope` is the part a UI must
+render:
+
+| scope | what it means |
+|---|---|
+| `entire` | the read finished and nothing narrowed it: this is the table |
+| `subset` | the read finished under a definition: every row that definition selects |
+| `sample` | the read stopped short with nothing to show for the boundary — the first rows, and no promise |
+
+Completeness is the axis, not geometry: a copy holding **every row its filter
+selects** is a subset, not a sample. Beside it, `complete`, `rows`,
+`totalRows`/`totalRowsExact`, `bytes`, and `byteLimited`/`rowLimited` — which
+rail stopped a short read, because "the first 2 of 45 rows" reads as a bug
+until you know those two rows were 30 MB.
+
+**`coversBbox` is the guard that keeps the rest honest.** `inside` is a
+promise — every row of the table in this box is in the copy, so a count from
+the copy is the real count — so **an incomplete copy never says `inside`**,
+however the geometry works out. `outside` needs no such care: a box that does
+not touch the copy's area holds none of its rows either way, including a box
+sitting in the notch of a concave boundary, where sending a reader to the
+network would buy nothing.
+
+### Rules worth knowing before you build on it
+
+- **There is no second evaluator.** `queryCopy` compiles conditions with
+  `compileConditions` and runs them through `evaluateWhere` — the same
+  predicate `prune.js` pushes down. A copy that re-implemented those null
+  rules would be a second answer to one question.
+- **A filter naming a column the copy does not hold matches nothing**, and
+  says so in `missingColumns`. Matching everything would show rows a filter
+  should have removed. `unsupported` and `warnings` come back the same way: a
+  query that matched nothing has to be able to say why.
+- **Sorting compares by the column's declared kind**, never the value's
+  runtime type, so a text column of `'10'`, `'9'`, `'007'` orders as text.
+  Ties fall back to read order, so re-sorting does not reshuffle.
+- `appendToWorkingCopy` returns a new wrapper over the **same** arrays,
+  grown geometrically — 286 batches reallocate the box array 6 times.
+  Rebuilding per batch is quadratic in rows.
+- A row with no geometry carries **NaN** in its box, which fails every
+  overlap test rather than matching everything, and never drags `bounds`
+  toward 0/0.
+- `decodedBytesOf` is a model, not a measurement, and that is the point: two
+  formats must charge the same thing or their copies cannot be compared.
+- `fillWorkingCopy` is the only function here that awaits anything. The
+  **first batch is always kept**, however big, so a table of megabyte rows
+  shows a feature rather than nothing; `waitToContinue` is a pause gate, and
+  the abort is re-checked after it resolves, so **stop beats resume**.
+
 ## Error codes
 
 Thrown as `CngError` with a stable `code`. **The code is the API; messages may
@@ -1379,7 +1471,7 @@ setHyparquetModules({ hyparquet, compressors, writer });   // once, before the f
 ```
 
 `writer` is only needed for GeoParquet output. `clearHyparquetModules()`
-restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.33.0`,
+restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.34.1`,
 `hyparquet-compressors@1.1.3`, `hyparquet-writer@0.18.0`.
 
 Inside a bundler this is not optional hygiene: `import(CDN.hyparquet)` is a
