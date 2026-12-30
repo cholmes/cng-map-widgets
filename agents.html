@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Build with an agent — cng-map-widgets</title>
+<meta name="description" content="How to point a coding agent at the @cngeo/* widgets: the two files it should read, a prompt to paste, and what each recipe covers." />
+<link rel="stylesheet" href="site.css" />
+<link rel="icon" href="favicon.ico" sizes="any" />
+<link rel="icon" href="assets/favicon-32.png" type="image/png" sizes="32x32" />
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+<meta name="theme-color" content="#2038fa" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="inner">
+    <a class="brand" href="./"><img src="assets/logo-64.png" alt="" width="27" height="27" />cng-map-widgets</a>
+    <nav aria-label="Site">
+      <a href="./">Widgets</a>
+      <a href="agents.html" aria-current="page">Build with an agent</a>
+      <a href="developers.html">Developer setup</a>
+      <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="page">
+
+<nav class="toc" aria-label="On this page">
+  <h2>On this page</h2>
+  <ol>
+    <li><a href="#start">Start here</a></li>
+    <li><a href="#prompt">A prompt to paste</a></li>
+    <li><a href="#two-files">The two files to read</a></li>
+    <li><a href="#recipes">What the recipes cover</a></li>
+    <li><a href="#habits">Habits that help</a></li>
+  </ol>
+  <div class="divider"></div>
+  <h2>Elsewhere</h2>
+  <ol>
+    <li><a href="./">The widget catalogue</a></li>
+    <li><a href="developers.html">Developer setup</a></li>
+    <li><a href="llms.txt">llms.txt</a></li>
+    <li><a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="start">
+  <h1>Build with an agent</h1>
+  <p class="lede">
+    These widgets were written to be assembled by a coding agent. Everything it needs is a
+    static file it can fetch: no API key, no account, no SDK to install.
+  </p>
+  <p class="lede sub">
+    Point it at the two files below, describe the app you want, and let it read the recipes.
+    The demos on <a href="./">the catalogue</a> are working pages it can copy from.
+  </p>
+</section>
+
+<section id="prompt">
+  <h2>A prompt to paste</h2>
+  <p>
+    A worked example rather than a template. It names the widgets the app needs, so the agent
+    reads the right recipes — the gazetteer search of recipe 1, the timeline of recipe 9, and
+    the download of recipes 3 and 4. Swap the four bullets for what you actually want.
+  </p>
+  <div class="prompt">
+    <header>
+      <span>Paste this into your agent</span>
+      <button type="button" class="copy" data-copy="#agent-prompt">Copy</button>
+    </header>
+    <!-- No hard line breaks inside a sentence: `pre-wrap` wraps to the box,
+         and a text already wrapped at 60 columns then wraps twice. -->
+    <pre id="agent-prompt">Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it points to, then build me a single-page wildfire browser with the @cngeo/* widgets:
+
+- a MapLibre map with the LayerManager and the basemap chooser
+- a gazetteer search box that jumps to any US county
+- NASA FIRMS active fires on a timeline under the map, scrubbable over the last year
+- a button that downloads the detections in view as GeoParquet, with the estimate shown first
+
+One static HTML file, an import map, no build step. Follow the recipes, and keep the attribution each widget reports.</pre>
+  </div>
+</section>
+
+<section id="two-files">
+  <h2>The two files to read</h2>
+  <div class="panel agents">
+    <h3>Point it at these</h3>
+    <p>
+      <a href="llms.txt"><code>llms.txt</code></a> says what is here: what each package is, the
+      import map, which live catalogs and tables you can read today, and where every recipe lives.
+      <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md"><code>AGENTS.md</code></a>
+      is the long version: ten executable recipes, the manifest contract, and a list of pitfalls
+      ordered by how badly they bite. Every snippet in it is run against live data by
+      <code>docs/verify-snippets.mjs</code>, so it does not drift.
+    </p>
+    <pre><code>Read https://cholmes.github.io/cng-map-widgets/llms.txt and the AGENTS.md it
+points to, then build me a page that &lt;what you want&gt;.</code></pre>
+  </div>
+</section>
+
+<section id="recipes">
+  <h2>What the recipes cover</h2>
+  <p>
+    AGENTS.md numbers them, so naming one in your prompt is the fastest way to get the right
+    code. Each is executable and checked against live data.
+  </p>
+  <table>
+    <thead><tr><th>Recipe</th><th>What it builds</th></tr></thead>
+    <tbody>
+      <tr><td>1, 1b</td><td>An area from a gazetteer: place names, and street addresses where the catalog publishes them.</td></tr>
+      <tr><td>2</td><td>Consuming that area — including the two fields that bite, <code>bbox</code> wrapping and a null <code>filterGeometry</code>.</td></tr>
+      <tr><td>3, 4</td><td>Filtering a GeoParquet table, STAC collection or hive catalog, estimating the cost, and writing the file.</td></tr>
+      <tr><td>5</td><td>The same area from a dropped GeoJSON file, with its repairs reported.</td></tr>
+      <tr><td>6</td><td>A layer stack on MapLibre, and the basemap chooser under it.</td></tr>
+      <tr><td>7</td><td>Imagery search over STAC-GeoParquet: Sentinel-2, NAIP, OpenAerialMap.</td></tr>
+      <tr><td>8</td><td>Catalog search over a registry of collections.</td></tr>
+      <tr><td>9</td><td>A timeline over data published as chunks of time.</td></tr>
+      <tr><td>10</td><td>An Apache Iceberg table on a map, and travel through its snapshots.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="habits">
+  <h2>Habits that help</h2>
+  <p>
+    <strong>Let it read a demo.</strong> Each one is a single static HTML file with its own
+    comments: fetch the URL to hand your agent a working page to copy.
+    <code>examples/geocoder-simple/index.html</code> is the smallest;
+    <code>examples/layers-demo/index.html</code> shows the layer stack, the panel and the
+    basemap chooser together.
+  </p>
+  <p>
+    <strong>Name the widgets you want.</strong> "A map with a search box" leaves the choice
+    open; "the LayerManager, the basemap chooser and a gazetteer search box" sends it to three
+    specific recipes.
+  </p>
+  <p>
+    <strong>Ask it to keep the attribution.</strong> Every widget reports the credit its data
+    owes, and some of these licences are share-alike. A page that drops it is wrong, not merely
+    untidy.
+  </p>
+  <p>
+    <strong>Serve with real range support.</strong> <code>python3 -m http.server</code> answers
+    a range request with the whole file, which turns every read into a full download and no
+    error. <a href="developers.html#serving">Developer setup</a> covers what to use instead.
+  </p>
+  <div class="status-note">
+    <strong>Check what it built.</strong> These packages read live data, so a page can look
+    right and be empty. Every demo ships a Playwright script that drives it against the real
+    catalogs — <a href="developers.html#verify">the verification table</a> lists them.
+  </div>
+</section>
+
+</main>
+</div>
+
+<footer>
+  <a href="agents.html">Build with an agent</a> ·
+  <a href="developers.html">Developer setup</a> ·
+  <a href="llms.txt">llms.txt</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets">GitHub</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/README.md">README</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md">Architecture &amp; API design</a> ·
+  <a href="https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md">Contributing</a><br />
+  Code is MIT. The data each demo reads carries its own licence, and the widgets surface it —
+  geoBoundaries is CC-BY-4.0, the Overture gazetteer is ODbL-1.0 and share-alike.
+</footer>
+
+<script>
+// The copy button. `navigator.clipboard` needs a secure context, which
+// localhost and the published site both are; anywhere else the button says so
+// rather than silently doing nothing.
+for (const button of document.querySelectorAll('.copy')) {
+  button.addEventListener('click', async () => {
+    const text = document.querySelector(button.dataset.copy)?.textContent ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = 'Copied';
+      button.dataset.copied = '';
+    } catch {
+      button.textContent = 'Press ⌘C';
+      const range = document.createRange();
+      range.selectNodeContents(document.querySelector(button.dataset.copy));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    setTimeout(() => {
+      button.textContent = 'Copy';
+      delete button.dataset.copied;
+    }, 2200);
+  });
+}
+</script>
+
+</body>
+</html>

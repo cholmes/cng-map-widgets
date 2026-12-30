@@ -6,20 +6,30 @@
 <title>cng-map-widgets E4 demo — upload + OpenLayers</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.11.0/ol.css" />
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; }
   #map { position: absolute; inset: 0; }
   #panel {
     position: absolute; top: 10px; right: 10px; z-index: 5; width: 320px;
-    background: rgba(255,255,255,0.96); border: 1px solid #ccc; border-radius: 6px;
-    padding: 10px 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); max-height: 70vh; overflow-y: auto;
+    background: rgba(255,255,255,0.96); border: 1px solid var(--tint-line); border-radius: 6px;
+    padding: 10px 12px; box-shadow: 0 2px 8px rgba(32, 56, 250, 0.14); max-height: 70vh; overflow-y: auto;
   }
-  #panel h2 { font-size: 13px; margin: 0 0 6px; }
-  #status { font-size: 12px; color: #333; margin-bottom: 8px; }
+  #panel h2 { font-size: 13px; margin: 0 0 6px; color: var(--tint-ink); }
+  #status {
+    font-size: 12px; color: #333; margin-bottom: 8px; padding: 5px 8px;
+    border-left: 3px solid var(--cyan); background: var(--tint); border-radius: 0 4px 4px 0;
+  }
   #dropzone {
     border: 2px dashed #999; border-radius: 6px; padding: 14px; text-align: center;
     font-size: 12px; color: #555; margin-bottom: 8px; transition: background 0.15s, border-color 0.15s;
   }
-  #dropzone.dragover { background: #eef5ff; border-color: #1a73e8; color: #1a73e8; }
+  #dropzone:hover { border-color: var(--cyan); background: var(--tint); }
+  #dropzone:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  #dropzone.dragover { background: var(--tint); border-color: var(--cyan); color: var(--cyan-ink); }
   #notices { font-size: 12px; }
   #notices ul { margin: 4px 0; padding-left: 18px; }
   #notices li { margin-bottom: 2px; }
@@ -39,6 +49,21 @@
   cng one -- pulled pre-bundled (its own `quickselect` dependency
   included) via jsdelivr's `+esm` endpoint, same technique
   @cngeo/geocoder-core's cdn.js already uses for hyparquet-compressors.
+
+  Portolan's vector style is drawn through ol-mapbox-style's apply()
+  instead of a raster OSM TileLayer. Its own src/ imports `ol/...` by bare
+  specifier, so it is mapped to its RAW jsdelivr source -- not the `+esm`
+  bundle -- so those imports resolve through the SAME "ol/" entry above
+  instead of pulling a second copy of `ol` under a different URL. Its
+  util.js also imports the bare `ol` package root (for an `instanceof
+  VectorTile` check), which needs its own exact-match entry alongside the
+  "ol/" prefix one. `@maplibre/maplibre-gl-style-spec` and
+  `mapbox-to-css-font` are ol-mapbox-style's own two dependencies, with no
+  `ol` import of their own, so each is pulled pre-bundled via jsdelivr's
+  `+esm` endpoint, same as `rbush` above. `pbf` is `ol`'s OWN transitive
+  dependency, not ol-mapbox-style's -- ol/format/MVT.js (the vector tile
+  decoder apply()'s VectorTileLayer pulls in) imports it by bare
+  specifier, which the raster-only version of this page never reached.
 -->
 <script type="importmap">
 {
@@ -47,7 +72,12 @@
     "@cngeo/geocoder-core": "../../packages/geocoder-core/src/index.js",
     "@cngeo/upload-core": "../../packages/upload-core/src/index.js",
     "@cngeo/openlayers": "../../packages/openlayers/src/index.js",
+    "ol": "https://cdn.jsdelivr.net/npm/ol@10.11.0/index.js",
     "ol/": "https://cdn.jsdelivr.net/npm/ol@10.11.0/",
+    "ol-mapbox-style": "https://cdn.jsdelivr.net/npm/ol-mapbox-style@13.12.1/src/index.js",
+    "@maplibre/maplibre-gl-style-spec": "https://cdn.jsdelivr.net/npm/@maplibre/maplibre-gl-style-spec@27.7.0/+esm",
+    "mapbox-to-css-font": "https://cdn.jsdelivr.net/npm/mapbox-to-css-font@3.3.0/+esm",
+    "pbf": "https://cdn.jsdelivr.net/npm/pbf@5.1.2/+esm",
     "rbush": "https://cdn.jsdelivr.net/npm/rbush@4.0.1/+esm"
   }
 }
@@ -70,8 +100,8 @@ import { GeocoderControl, addAreaLayer } from '@cngeo/openlayers';
 
 import Map from 'ol/Map.js';
 import View from 'ol/View.js';
-import TileLayer from 'ol/layer/Tile.js';
-import OSM from 'ol/source/OSM.js';
+import LayerGroup from 'ol/layer/Group.js';
+import { apply } from 'ol-mapbox-style';
 import { fromLonLat } from 'ol/proj.js';
 
 const statusEl = document.getElementById('status');
@@ -108,8 +138,27 @@ function renderWarnings(label, warnings) {
 
 const map = new Map({
   target: 'map',
-  layers: [new TileLayer({ source: new OSM() })],
   view: new View({ center: fromLonLat([-121.9, 37.9]), zoom: 7 }),
+});
+// The basemap goes into its own LayerGroup, added to the map SYNCHRONOUSLY
+// here -- before the GeocoderControl and addAreaLayer() calls below, which
+// call map.addLayer() of their own. apply() only inserts a style's flat
+// `background` layer at index 0; every other style layer it adds is
+// PUSHED to the end of whatever collection it's given, once the style
+// fetch resolves. If the basemap were added to `map` directly instead of
+// a group, and only once apply() resolves, the search and upload outline
+// layers (added synchronously, below) would already own the early
+// indices, and the style's later, opaque land/water/building layers would
+// land on top of them, painting over both highlights. An empty group
+// added now holds the bottom slot regardless of when the style arrives,
+// and apply() fills it in place once it does. (apply() also only takes a
+// style's own center/zoom when the map has no View yet -- ours is
+// already set above, so this demo keeps its Bay Area framing instead of
+// whatever portolan-positron declares.)
+const base = new LayerGroup();
+map.addLayer(base);
+apply(base, 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json').catch((err) => {
+  setStatus(`Basemap failed to load: ${err.message}`);
 });
 
 // -- Geocoder (search) half: proves @cngeo/openlayers' GeocoderControl +
@@ -178,7 +227,7 @@ fileInputEl.addEventListener('change', async () => {
   fileInputEl.value = '';
 });
 
-window.__cngUploadDemo = { map, geocoder, searchControl, uploadOutline };
+window.__cngUploadDemo = { map, geocoder, searchControl, uploadOutline, base };
 </script>
 </body>
 </html>

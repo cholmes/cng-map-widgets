@@ -696,6 +696,101 @@ test('an owner that lets go of its top layers keeps its place in the order', asy
   assert.deepEqual(order(), ['first', 'second'], 'declared first, still drawn first');
 });
 
+// --- the `role: 'basemap'` slot --------------------------------------------
+
+test('a basemap entry is pinned to index 0 and reported with its role', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('data'));
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'data']);
+  assert.equal(manager.list()[0].role, 'basemap');
+  assert.ok(!('role' in manager.list()[1]));
+});
+
+test('nothing can displace the basemap from index 0', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(vector('a'));
+  await manager.add(vector('b'));
+  manager.move('sat', 2);                       // the basemap's own move
+  assert.equal(manager.list()[0].id, 'sat');
+  manager.move('b', 0);                         // another entry claiming the bottom
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'b', 'a']);
+  await manager.add(vector('c'), { index: 0 }); // an add claiming the bottom
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'c', 'b', 'a']);
+});
+
+test('a basemap added under existing layers goes beneath them', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('a'));
+  await manager.add(vector('b'));
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'a', 'b']);
+});
+
+test("a basemap entry's deck layer is anchored beneath the whole style", async () => {
+  const map = createFakeMap();                  // basemap layers: background, water, labels
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('scene'));
+  const [sat, scene] = manager.deckLayers();
+  assert.equal(sat.beforeId, 'background');   // the style's FIRST layer
+  assert.equal(scene.beforeId, 'labels');     // the usual anchor, under the labels
+});
+
+// A style-layer-backed basemap (pmtiles-vector, raster-tiles) has no
+// `beforeId` prop to set -- `_applyOrder()`'s `moveLayer` loop is the only
+// thing that ever orders it, same as any other style entry, just anchored
+// at the floor instead of the running slot.
+test('a style-backed basemap is ordered under the whole style too, not just the deck case', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: styleRenderer(), cog: deckRenderer() } });
+  await manager.add(vector('base'), { role: 'basemap' });
+  await manager.add(vector('data'));
+  assert.equal(map.order()[0], 'cng-layer-base');
+});
+
+test('adding a second basemap replaces the first', async () => {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('other'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['other']);
+  assert.equal(manager.list()[0].role, 'basemap');
+});
+
+test('re-adding a basemap under the id it already has replaces it, rather than being refused as a duplicate', async () => {
+  // REVIEW FINDING 3. `add()`'s own docs say a `role: 'basemap'` add
+  // "replaces whatever basemap entry was already there" -- but the
+  // duplicate-id guard ran first, so the SAME id (what a chooser's fixed
+  // imagery id always is) threw `LAYER_INVALID` instead. Before the fix this
+  // rejected.
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat']);
+  assert.equal(manager.list()[0].role, 'basemap');
+  // And an ordinary add of an id in the stack is still a duplicate.
+  await assert.rejects(manager.add(raster('sat')), (e) => e.code === 'LAYER_INVALID' && e.context.reason === 'duplicate');
+});
+
+test('a basemap of a kind nothing can draw is refused without taking the working basemap down with it', async () => {
+  // The flip side of the reorder above: the replace must not happen before
+  // the kind/renderer check, or a refused add would leave the map bare.
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { cog: deckRenderer() } });
+  await manager.add(raster('sat'), { role: 'basemap' });
+  await assert.rejects(
+    manager.add({ spec: 'cng-layer/1.0', id: 'nope', title: 'A table', kind: 'table', source: { url: 'https://example.org/t.parquet' }, attribution: [] }, { role: 'basemap' }),
+    (e) => e.code === 'LAYER_UNSUPPORTED',
+  );
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat']);
+});
+
 test('a cog or timeline layer is refused where the browser has no WebGL2', async () => {
   clearDeckModules();
   const had = Object.prototype.hasOwnProperty.call(globalThis, 'document');

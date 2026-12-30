@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verifies examples/quickstart/index.html against the LIVE published
+// Verifies examples/geocoder-simple/index.html against the LIVE published
 // geoBoundaries gazetteer at data.source.coop. No fixtures, no local index.
 //
 // Then verifies the root README's quickstart block *itself*: the first
@@ -7,7 +7,7 @@
 // one, served, and driven the same way. That is what lets the README claim
 // its copy-paste example works -- not "a file like it" works.
 //
-// Usage: node examples/quickstart/verify.mjs [port]   (serve.py must be running)
+// Usage: node examples/geocoder-simple/verify.mjs [port]   (serve.py must be running)
 
 import { chromium } from 'playwright';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -16,7 +16,7 @@ import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const port = process.argv[2] ?? '8321';
-const url = `http://localhost:${port}/examples/quickstart/index.html`;
+const url = `http://localhost:${port}/examples/geocoder-simple/index.html`;
 
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
@@ -95,7 +95,7 @@ if (!fence) {
       if (msg.type() === 'log') blockLogs.push(msg.text());
     });
 
-    await blockPage.goto(`http://localhost:${port}/examples/quickstart/_readme-block.html`, { waitUntil: 'load' });
+    await blockPage.goto(`http://localhost:${port}/examples/geocoder-simple/_readme-block.html`, { waitUntil: 'load' });
     await blockPage.waitForSelector('input[role="combobox"]', { timeout: 20_000 });
     await blockPage.click('input[role="combobox"]');
     await blockPage.type('input[role="combobox"]', 'contra costa', { delay: 20 });
@@ -134,5 +134,5 @@ if (failures.length > 0) {
   console.error('\nFAILING:', failures.join('; '));
   process.exitCode = 1;
 } else {
-  console.log('\nAll quickstart checks passed.');
+  console.log('\nAll geocoder-simple checks passed.');
 }

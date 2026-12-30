@@ -1,0 +1,149 @@
+# cng-map-widgets
+
+> Zero-build browser widgets for cloud-native geospatial data. Find an area — a published
+> gazetteer, a dropped GeoJSON, a drawn box — then act on it: filter a dataset and download it,
+> clip a raster, or draw the whole thing on a map. Every widget reads static files on object
+> storage over HTTP range requests. There is no API, no server and no build step: an import map
+> is the entire setup.
+
+This file is the map. The territory is
+[AGENTS.md](https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md): ten executable
+recipes, the gazetteer manifest contract, the error taxonomy, and a list of pitfalls ordered
+by how badly they bite. Every snippet in it is run against live data by
+`docs/verify-snippets.mjs`, so it does not go stale. **Read it before writing code against
+these packages**, and prefer what it says to anything you remember about these APIs.
+
+Site: https://cholmes.github.io/cng-map-widgets/ (served under the `/cng-map-widgets/` path,
+not a domain root — relative links only).
+
+## Setup
+
+ES modules with no build step. Map every package you need **transitively**, including ones you
+never import by name: they cross-import each other by bare specifier, and an unmapped specifier
+fails at runtime with nothing to catch it. An import map is strict JSON, so a `//` comment
+inside the block silently disables every import in it.
+
+```html
+<script type="importmap">
+{
+  "imports": {
+    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js",
+    "@cngeo/geocoder-core":  "https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js",
+    "@cngeo/upload-core":    "https://cdn.jsdelivr.net/npm/@cngeo/upload-core@0.5.0/src/index.js",
+    "@cngeo/extract-core":   "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.5.0/src/index.js",
+    "@cngeo/stac":           "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.5.0/src/index.js",
+    "@cngeo/timeline":       "https://cdn.jsdelivr.net/npm/@cngeo/timeline@0.5.0/src/index.js",
+    "@cngeo/maplibre":       "https://cdn.jsdelivr.net/npm/@cngeo/maplibre@0.5.0/src/index.js"
+  }
+}
+</script>
+```
+
+Check `npm view @cngeo/<name> version` for what is released. The same lines can point at this
+site's own `packages/<name>/src/index.js` (tracks `main`) or at a git tag through
+`https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/<name>/src/index.js`.
+
+Do **not** put `hyparquet` in the import map: the packages `import()` it themselves from pinned
+CDN URLs. The same goes for deck.gl, PMTiles, MiniSearch, icebird and proj4. In Node or inside
+a bundler, inject those instead — see AGENTS.md, "In Node, or inside a bundler".
+
+Serve with real HTTP `Range` support. `python3 -m http.server` answers a range request with 200
+and the whole file, which turns every range read into a full download with no error. This
+repo's `serve.py`, `npx serve` and GitHub Pages all do it properly.
+
+## The packages
+
+- [@cngeo/spec](https://github.com/cholmes/cng-map-widgets/blob/main/packages/spec/README.md): the shared contracts. `Area` (where), `LayerSpec` (how to draw one thing), the error taxonomy, the geometry helpers. Nothing else couples.
+- [@cngeo/geocoder-core](https://github.com/cholmes/cng-map-widgets/blob/main/packages/geocoder-core/README.md): place-name and street-address search over a published gazetteer, by range reads of a sorted Parquet index. Emits an `Area`.
+- [@cngeo/upload-core](https://github.com/cholmes/cng-map-widgets/blob/main/packages/upload-core/README.md): the same `Area`, from a dropped GeoJSON file, with repairs reported as warnings.
+- [@cngeo/extract-core](https://github.com/cholmes/cng-map-widgets/blob/main/packages/extract-core/README.md): filters a GeoParquet table, STAC collection or hive catalog to an `Area` and writes a file. `estimate()` tells you the cost first.
+- [@cngeo/raster-core](https://github.com/cholmes/cng-map-widgets/blob/main/packages/raster-core/README.md): clips a COG to an `Area`, with band selection and an exact size estimate.
+- [@cngeo/stac](https://github.com/cholmes/cng-map-widgets/blob/main/packages/stac/README.md): STAC for the map. A collection as layers, imagery search over STAC-GeoParquet, catalog search over a `collections.parquet`, and Apache Iceberg tables.
+- [@cngeo/timeline](https://github.com/cholmes/cng-map-widgets/blob/main/packages/timeline/README.md): a histogram timeline over data published as chunks of time, with no map library.
+- [@cngeo/maplibre](https://github.com/cholmes/cng-map-widgets/blob/main/packages/maplibre/README.md): the MapLibre adapter. `LayerManager` and its panel, the basemap chooser, and the geocoder, imagery-search, catalog-search, timeline and Iceberg controls.
+- [@cngeo/openlayers](https://github.com/cholmes/cng-map-widgets/blob/main/packages/openlayers/README.md): the OpenLayers adapter: search control, area layer, viewport provider, antimeridian-aware fit.
+- `@cngeo/format-gpkg`, `@cngeo/format-shapefile`, `@cngeo/format-flatgeobuf`: optional output formats, registered before use.
+
+## Recipes
+
+All in [AGENTS.md](https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md), numbered,
+each runnable as written:
+
+- 1 and 1b — an `Area` from a live gazetteer; street addresses where the gazetteer publishes them
+- 2 — consuming an `Area` (read `bboxes`, never `bbox`; `filterGeometry` can be `null`)
+- 3 — a `DownloadRequest` per dataset kind: one Parquet file, hive-partitioned, STAC-GeoParquet, an explicit file list, raw passthrough
+- 4 — running a download: the estimate, the per-format ceiling, and the override
+- 5 — an uploaded `Area`, interchangeable with a searched one
+- 6 — a layer stack, from STAC or by hand, and the basemap chooser over it
+- 7 — imagery search over STAC-GeoParquet
+- 8 — catalog search over a `collections.parquet`
+- 9 — a timeline over chunks of any size
+- 10 — an Apache Iceberg table and its snapshots
+
+The pitfalls section of the same file is not optional reading. The first few cause silently
+wrong answers rather than errors: hyparquet needs both `geoparquet: false` and `utf8: false`
+for raw WKB; `area.filterGeometry` can be `null`; `INT64` columns decode as `BigInt` and make
+`JSON.stringify` throw; an Iceberg snapshot id does not survive `JSON.parse`.
+
+## Working demos to copy
+
+Each is one static HTML file with its own comments, so fetching the URL gives you the source.
+
+- https://cholmes.github.io/cng-map-widgets/examples/geocoder-simple/index.html — the smallest complete page: import map, `Geocoder`, `GeocoderControl`
+- https://cholmes.github.io/cng-map-widgets/examples/geocoder-demo/index.html — three admin levels, progressive geometry upgrade, a gazetteer picker
+- https://cholmes.github.io/cng-map-widgets/examples/address-search/index.html — addresses, including interpolation inside a published parcel range
+- https://cholmes.github.io/cng-map-widgets/examples/upload-demo/index.html — a dropped GeoJSON as an `Area`, on OpenLayers
+- https://cholmes.github.io/cng-map-widgets/examples/download-demo/index.html — estimate, download, ceiling, cancel
+- https://cholmes.github.io/cng-map-widgets/examples/raster-demo/index.html — a COG header read and a clipped GeoTIFF
+- https://cholmes.github.io/cng-map-widgets/examples/parquet-query/index.html — a query over a published GeoParquet file, with row-group pruning
+- https://cholmes.github.io/cng-map-widgets/examples/layers-demo/index.html — the layer stack, the panel and the basemap chooser together
+- https://cholmes.github.io/cng-map-widgets/examples/imagery-search/index.html — Sentinel-2, NAIP and OpenAerialMap from one search
+- https://cholmes.github.io/cng-map-widgets/examples/seamless-raster/index.html — a raster collection as one map, overview to item GeoTIFFs
+- https://cholmes.github.io/cng-map-widgets/examples/timeline-firms/index.html — 26 years of fire detections under a timeline
+- https://cholmes.github.io/cng-map-widgets/examples/iceberg-viewer/index.html — Iceberg tables and their snapshots
+- https://cholmes.github.io/cng-map-widgets/examples/firms-explorer/index.html — 632M rows across 27 partitions, pruning narrated
+- https://cholmes.github.io/cng-map-widgets/examples/s2-footprints/index.html — 30.4M STAC-GeoParquet rows and the ceiling
+- https://cholmes.github.io/cng-map-widgets/examples/catalog-search/index.html — catalog search. **The registry index it defaults to returns 404 as of 2026-12-29**, so the page loads and reports a fetch failure; pass `?index=<url of a collections.parquet>` to use another.
+
+## Live data you can read right now
+
+Gazetteers, for `new Geocoder({ indexUrl })` — a `collection.json` (a STAC Collection with the
+`gazetteer` extension) or an `index.json` manifest both work:
+
+- https://data.source.coop/portolan-mirrors/geoboundaries-catalog/names/collection.json — 52,398 names, ADM0/1/2, CC-BY-4.0, 3.9 MB index, fully loaded
+- https://data.source.coop/portolan-mirrors/cn-gazetteer-overture/names/collection.json — 5,604,021 names, five levels, multilingual, ODbL-1.0 and **share-alike**, 409 MB index read by range
+- https://data.source.coop/tge-labs/st-louis-open-data-mirror/government/stlouis-gazetteer/collection.json — 786,159 rows including street addresses as parcel ranges
+- https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json — 997,118 rows, one per address
+
+Datasets, for `resolveDataset()` / `estimate()` / `ImagerySearch`:
+
+- https://data.source.coop/portolan-mirrors/firms-catalog/detections/collection.json — NASA FIRMS, 632M rows, 27 `year=` partitions, with a PMTiles timeline beside it
+- https://data.source.coop/tge-labs/s2-stac-geoparquet/sentinel-2-c1-l2a/collection.json — Sentinel-2 L2A scene footprints, 30.4M rows, CC-BY-SA-3.0-IGO
+- https://data.source.coop/ftw/global-data/predictions/vectors/alpha/results-by-admin-conf/admin:country_code=LI/Liechtenstein.parquet — Fields of The World field boundaries, one small file
+
+Iceberg tables (format version 3, seven of them under one catalog):
+
+- https://data.source.coop/c-loftus/iceberg-geo-test-fixtures/catalog.json
+
+Basemaps, keyless and CORS-open. Twelve styles, all at
+`https://tiles.portolan-sdi.org/basemaps/styles/{name}.json`, listed at
+https://tiles.portolan-sdi.org/basemaps/ — seven `portolan-*` (`positron`, `light`, `paper`,
+`bright`, `dark`, `hybrid`, `paper-hybrid`) and five `protomaps-*` (`light`, `dark`, `white`,
+`black`, `grayscale`). The two hybrids ship no imagery of their own: they are overlays meant
+to draw over a satellite layer. `@cngeo/maplibre` offers five of the twelve through
+`createBasemapModel` and `BasemapControl` (`PORTOLAN_BASEMAPS`): Positron, Paper, Bright, Dark,
+and a Satellite that pairs `portolan-hybrid` with a pinned quarter of the Sentinel-2 cloudless
+mosaic. Add a descriptor of your own to offer any of the rest.
+
+- https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json
+
+## Also worth reading
+
+- [README.md](https://github.com/cholmes/cng-map-widgets/blob/main/README.md): the prose version of AGENTS.md.
+- [Architecture and API design](https://github.com/cholmes/cng-map-widgets/blob/main/docs/design/widgets-architecture.md): normative design. Where it and the code disagree, the per-package READMEs describe what is built and the design doc what it should be.
+- [Developer setup](https://cholmes.github.io/cng-map-widgets/developers.html): import maps, pinning, injection, serving, and the per-demo verification scripts.
+- [CONTRIBUTING.md](https://github.com/cholmes/cng-map-widgets/blob/main/CONTRIBUTING.md).
+
+Code is MIT. The data each demo reads carries its own licence; the widgets surface it on
+`area.provenance.attribution` and `layer.attribution`, and your UI is expected to display it.
+Some of it is share-alike.

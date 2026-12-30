@@ -57,6 +57,7 @@ import { attributionHtml } from './layer-attribution.js';
  * @property {boolean} visible
  * @property {number} opacity
  * @property {'loading'|'ready'|'error'} status
+ * @property {'basemap'} [role]
  * @property {CngError} [error]
  * @property {string} [note]
  * @property {[number, number, number, number]} [bbox]
@@ -135,7 +136,10 @@ export class LayerManager {
    * failure -- in which case the layer STAYS in the list with status
    * `'error'`, so a panel can show what went wrong.
    * @param {unknown} spec
-   * @param {{ visible?: boolean, opacity?: number, index?: number }} [options]
+   * @param {{ visible?: boolean, opacity?: number, index?: number, role?: 'basemap' }} [options]
+   *   `role: 'basemap'` pins the layer to index 0 -- under the whole style,
+   *   not just its labels -- and replaces whatever basemap entry was already
+   *   there. Any other value is ignored.
    * @returns {Promise<LayerEntry>}
    */
   add(spec, options = {}) {
@@ -189,12 +193,14 @@ export class LayerManager {
   move(id, toIndex) {
     const from = this._entries.findIndex((e) => e.id === id);
     if (from === -1) return;
+    // The basemap is pinned: it has no "move", and nothing displaces it.
+    if (this._entries[from].role === 'basemap') return;
     // A non-finite index -- `undefined`, `'top'`, NaN -- used to reach
     // `splice(NaN, 0, entry)`, which means index 0: a silent move to the
     // bottom of the stack. Ignore it instead, with no event.
     const index = Math.trunc(Number(toIndex));
     if (!Number.isFinite(index)) return;
-    const to = Math.min(this._entries.length - 1, Math.max(0, index));
+    const to = this._clampIndex(Math.min(this._entries.length - 1, Math.max(0, index)));
     if (to === from) return;
     const [entry] = this._entries.splice(from, 1);
     this._entries.splice(to, 0, entry);
@@ -289,6 +295,36 @@ export class LayerManager {
       throw new CngError('This LayerManager has been destroyed', 'LAYER_INVALID', { retryable: false, context: { reason: 'destroyed' } });
     }
     const spec = validateLayerSpec(input);
+    const factory = this._renderers[spec.kind] ?? REGISTRY.get(spec.kind);
+    if (!RENDERABLE_KINDS.includes(spec.kind) || !factory) {
+      const why =
+        spec.kind === 'unsupported'
+          ? String(spec.source.reason)
+          : spec.kind === 'table'
+            ? 'It is a table with no geometry: there is nothing to draw.'
+            : `No renderer is registered for layers of kind "${spec.kind}".`;
+      throw new CngError(`"${spec.title}" cannot be shown on the map. ${why}`, 'LAYER_UNSUPPORTED', {
+        retryable: false,
+        context: { kind: spec.kind, id: spec.id },
+      });
+    }
+
+    const role = options.role === 'basemap' ? 'basemap' : undefined;
+    // Only one basemap at a time: a second `role: 'basemap'` add replaces the
+    // first rather than stacking under it.
+    //
+    // This runs BEFORE the duplicate-id and slug guards, which is what makes
+    // "replaces whatever basemap entry was there before" true of the SAME id
+    // too -- re-adding a basemap under the id it already has (a chooser
+    // re-picking the style it is on, whose imagery carries one fixed id) met
+    // the duplicate guard and threw instead of replacing, contradicting this
+    // method's own documented contract. It still runs AFTER the
+    // kind/renderer check above, so a basemap that was never addable at all
+    // cannot take the working one down with it.
+    if (role === 'basemap') {
+      const existing = this._basemapEntry();
+      if (existing) this.remove(existing.id);
+    }
     if (this._find(spec.id)) {
       throw new CngError(`A layer with id "${spec.id}" is already in the stack`, 'LAYER_INVALID', {
         retryable: false,
@@ -307,20 +343,6 @@ export class LayerManager {
         { retryable: false, context: { reason: 'duplicate', id: spec.id, clashesWith: clash.id } },
       );
     }
-    const factory = this._renderers[spec.kind] ?? REGISTRY.get(spec.kind);
-    if (!RENDERABLE_KINDS.includes(spec.kind) || !factory) {
-      const why =
-        spec.kind === 'unsupported'
-          ? String(spec.source.reason)
-          : spec.kind === 'table'
-            ? 'It is a table with no geometry: there is nothing to draw.'
-            : `No renderer is registered for layers of kind "${spec.kind}".`;
-      throw new CngError(`"${spec.title}" cannot be shown on the map. ${why}`, 'LAYER_UNSUPPORTED', {
-        retryable: false,
-        context: { kind: spec.kind, id: spec.id },
-      });
-    }
-
     const entry = {
       id: spec.id,
       spec,
@@ -333,8 +355,13 @@ export class LayerManager {
       removed: false,
       beforeId: undefined,
       renderer: null,
+      role,
     };
-    const at = typeof options.index === 'number' ? Math.min(this._entries.length, Math.max(0, Math.trunc(options.index))) : this._entries.length;
+    // A basemap is always index 0; everything else is clamped off it.
+    const at =
+      role === 'basemap'
+        ? 0
+        : this._clampIndex(typeof options.index === 'number' ? Math.min(this._entries.length, Math.max(0, Math.trunc(options.index))) : this._entries.length);
     this._entries.splice(at, 0, entry);
     this._emit('change', { type: 'add', id: entry.id });
 
@@ -542,6 +569,16 @@ export class LayerManager {
   }
 
   /**
+   * The style's first layer of ANY type, ours excluded: not "under the
+   * labels" like `_anchor()`, but under the whole basemap -- background,
+   * water, everything. This is where a `role: 'basemap'` entry draws.
+   */
+  _basemapFloor() {
+    const layers = this._map.getStyle()?.layers ?? [];
+    return layers.find((l) => !String(l.id).startsWith('cng-layer-'))?.id;
+  }
+
+  /**
    * Declare MapLibre style layers that belong to someone else and must stay
    * just above the stack, under `anchor()` -- bottom first. The imagery
    * search's scene footprints are the case: outlines that have to stay
@@ -586,6 +623,24 @@ export class LayerManager {
     }
     for (let i = this._entries.length - 1; i >= 0; i--) {
       const entry = this._entries[i];
+      // The basemap sits under the whole style, not under the running slot,
+      // and -- unlike everything else here -- never moves the slot: it is
+      // always the bottommost thing, so it has nothing left to hand down.
+      // Both branches below exist for the same reason the main walk has
+      // both: a style-layer basemap (pmtiles-vector, raster-tiles) has no
+      // `beforeId` prop to set at all -- `moveLayer` is the ONLY thing that
+      // ever orders it, same as any other style entry, just anchored at the
+      // floor instead of the slot. Skipping that branch left such a basemap
+      // exactly where its renderer's own `addLayer` put it: on top of
+      // everything, the inversion this slot exists to prevent.
+      if (entry.role === 'basemap') {
+        if (entry.status === 'ready') {
+          const floor = this._basemapFloor();
+          if (entry.renderer.deckLayers) entry.beforeId = floor;
+          else for (const id of (entry.renderer.styleLayerIds?.() ?? []).filter((i) => this._map.getLayer(i))) this._map.moveLayer(id, floor);
+        }
+        continue;
+      }
       if (entry.status !== 'ready') continue;
       if (entry.renderer.deckLayers) {
         entry.beforeId = slot;
@@ -664,6 +719,20 @@ export class LayerManager {
     return this._entries.find((e) => e.id === id);
   }
 
+  /** The one entry in the `basemap` role, or `undefined`. */
+  _basemapEntry() {
+    return this._entries.find((e) => e.role === 'basemap');
+  }
+
+  /**
+   * The index-0 invariant has one owner: when a basemap entry exists, index 0
+   * is its seat and nothing else may land there. `_add()` and `move()` both
+   * run their own index through this before using it.
+   */
+  _clampIndex(index) {
+    return this._basemapEntry() ? Math.max(1, index) : index;
+  }
+
   _public(entry) {
     return {
       id: entry.id,
@@ -672,6 +741,7 @@ export class LayerManager {
       visible: entry.visible,
       opacity: entry.opacity,
       status: entry.status,
+      ...(entry.role ? { role: entry.role } : {}),
       ...(entry.error ? { error: entry.error } : {}),
       ...(entry.note ? { note: entry.note } : {}),
       ...(entry.spec.bbox ? { bbox: [...entry.spec.bbox] } : {}),

@@ -960,13 +960,18 @@ records the assumption), `UPLOAD_TOO_LARGE`, `UPLOAD_UNSUPPORTED_FORMAT`,
 
 ## The map widgets (recipes 6–10)
 
-Five widgets, each a headless half you can run anywhere and a MapLibre
+Six widgets, each a headless half you can run anywhere and a MapLibre
 control that drives it. The headless halves below are executed by
 `node docs/verify-snippets.mjs widgets` (and, for recipe 10,
 `… verify-snippets.mjs iceberg`); a control needs a browser, and is
 driven by the `examples/*/verify.mjs` named beside it (the manager methods
 shown with it are covered by `@cngeo/maplibre`'s unit tests, on a stand-in
 map).
+
+The sixth is the **basemap chooser**, which recipe 6 documents beside the
+layer stack it draws under. It is the one pair with no snippet here: both its
+halves are covered by `@cngeo/maplibre`'s unit tests and by
+`examples/layers-demo/verify.mjs`.
 
 **Add every control after the map's `load` event**, and give them all the
 **same `LayerManager`**: it is the one list of what is on the map.
@@ -977,7 +982,9 @@ A `LayerSpec` is plain JSON: `{ spec: 'cng-layer/1.0', id, title, kind,
 source, style?, bbox?, attribution[], group? }` (`group` is carried on the
 spec for a host's own use; the shipped layer panel does not group by it).
 `kind` is one of
-`pmtiles-vector`, `cog`, `geojson`, `iceberg`, `timeline` (drawable), `scenes` (a
+`pmtiles-vector`, `raster-tiles` (a server-rendered XYZ tileset, which a tiles
+service's mosaic resolves to — recipe 7's `preferServerTiles`), `cog`,
+`geojson`, `iceberg`, `timeline` (drawable), `scenes` (a
 collection of imagery: not one picture, so it is *searched* — recipe 7 — and
 each scene found becomes a `cog`), `table` and `unsupported` (nothing to
 draw). `add()` rejects the last three with `LAYER_UNSUPPORTED`.
@@ -999,20 +1006,29 @@ layer.attribution;       // what your UI MUST display
 validateLayerSpec(layer);   // throws a CngError (`LAYER_INVALID`) for a spec that is not one
 ```
 
-In a browser (`examples/layers-demo/verify.mjs`, 16 checks):
+In a browser (`examples/layers-demo/verify.mjs`, 22 checks):
 
 ```js
-import { LayerManager, LayerControl, urlAddProvider } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, urlAddProvider } from '@cngeo/maplibre';
 
 const manager = new LayerManager(map);                    // bottom-first; sits under the basemap's labels
-map.addControl(new LayerControl({ manager, addProviders: [urlAddProvider({ layersFromCollection })] }), 'top-right');
+const panel = new LayerControl({ manager, addProviders: [urlAddProvider({ layersFromCollection })] });
+map.addControl(panel, 'top-right');
+
+// The basemap chooser: five Portolan styles, keyless, from tiles.portolan-sdi.org.
+// `initial` is the style you already gave the map -- recorded, never applied.
+const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: panel });
+map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
 
 await manager.add(layer);                                 // drawn with the collection's own style
 await manager.add({ spec: 'cng-layer/1.0', id: 'image', kind: 'cog', source: { url: 'https://example.org/scene.tif' } });
 manager.move('image', 0);                                 // to the bottom; the map follows
 manager.setOpacity('image', 0.6);
-manager.list();          // [{ id, title, kind, visible, opacity, status, error?, note?, attribution, spec }]
+manager.list();          // [{ id, title, kind, visible, opacity, status, role?, error?, note?, attribution, spec }]
 manager.attribution();   // every credit owed for what is shown
+
+await basemaps.select('satellite');                       // a hybrid style + a Sentinel-2 COG, under the whole stack
+basemaps.state;          // { current: 'satellite', basemaps, status: 'ready', note, error }
 ```
 
 Hard rules:
@@ -1034,6 +1050,44 @@ Hard rules:
   not GeoJSON is `LAYER_LOAD_FAILED` rather than a layer that is `ready`
   with nothing drawn.
 - `source` is data. A function anywhere in it fails validation.
+- **`add(spec, { role: 'basemap' })` owns index 0.** It pins the layer under
+  the whole style, not just its labels, and replaces whatever basemap entry
+  was there before — there is at most one. While it exists nothing else can
+  reach index 0: `move(id, 0)` and `add(spec, { index: 0 })` both clamp to 1,
+  and the basemap itself has no move. It is also kept out of the layer
+  panel's rows, so a user cannot drag it over the data or remove it. The
+  chooser is what normally adds one; a host that wants a basemap of its own
+  can pass the role itself. Only `'basemap'` is read; any other value is
+  ignored.
+- **The chooser's five styles are the Portolan styles**, keyless from
+  `tiles.portolan-sdi.org`. `satellite` is the one with `imagery`: the
+  `portolan-hybrid` overlay, which ships no pictures of its own, over the
+  quarter of the Sentinel-2 cloudless mosaic pinned in `PORTOLAN_BASEMAPS` —
+  `quarter=2025.Q4` today, bumped by editing that descriptor against
+  `https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/mosaics/collection.json`.
+  The mosaic is an overview, sharp to about zoom 9, which the chooser says on
+  that row permanently.
+- **`select()` is safe to call again before the last one finishes**, and the
+  superseded pick never writes to the model or touches the map. A style that
+  will not fetch or parse reports `status: 'failed'` and leaves the previous
+  basemap on the map. A failure AFTER the swap was committed -- the
+  `style.load` backstop timing out, or the satellite's imagery failing to add
+  -- also reports `'failed'`, but with `state.current` already moved to the
+  NEW id: the old basemap is gone by then, so naming it would make the button
+  and the next pick wrong.
+- **`initial` is the style you already applied, so a descriptor with
+  `imagery` is not one.** Pass `satellite` as `initial` and the chooser
+  reports it as current over a map with no mosaic: the model records
+  `initial` and never adds a layer on construction. `model.destroy()` is the
+  other half of that bookkeeping -- it removes the imagery layer the model
+  itself added, which the panel never shows a row for and nothing else could
+  remove.
+- **A basemap switch does not make the data layers read their data again.**
+  `setStyle()` drops their sources and `LayerManager` adds them back from
+  what each renderer already holds. Measured on 2026-12-29 against
+  `layers-demo`'s OpenAerialMap `cog`: +0 requests to the COG's host across a
+  switch, against +4 for a zoom to 15 and +3 for a pan and zoom to 16 on the
+  same counter.
 
 ## Recipe 7 — imagery search over STAC-GeoParquet
 
@@ -1280,7 +1334,7 @@ chunks.length;   // 27 -- one request per item
 skipped;         // [{ href, reason }] for an item that is gone or has no tiles
 ```
 
-In a browser (`examples/timeline-firms/verify.mjs`, 26 checks):
+In a browser (`examples/timeline-firms/verify.mjs`, 27 checks):
 
 ```js
 import { LayerManager, LayerControl, TimelineControl, describePmtilesChunk } from '@cngeo/maplibre';
@@ -2343,7 +2397,7 @@ node docs/verify-snippets.mjs iceberg # recipe 10, against the live Iceberg v3 f
 node docs/verify-snippets.mjs copy    # the working copy, against the same live fixtures
 
 python3 serve.py 8000 &               # real Range support; -m http.server will not do
-node examples/quickstart/verify.mjs 8000
+node examples/geocoder-simple/verify.mjs 8000
 node examples/address-search/verify.mjs 8000   # recipe 1b, in a browser
 node examples/download-demo/verify.mjs 8000
 node examples/layers-demo/verify.mjs 8000        # recipe 6

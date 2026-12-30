@@ -10,7 +10,8 @@ map.on('load', () => map.addControl(control, 'top-left'));
 ```
 
 Since 0.4.0 it is also where data is **shown**: a [layer stack](#layers)
-with its panel, and the imagery-search, catalog-search and timeline controls,
+with its panel, a [basemap chooser](#the-basemap-chooser),
+and the imagery-search, catalog-search and timeline controls,
 each DOM and event wiring over a headless object from
 [`@cngeo/stac`](../stac/README.md) or
 [`@cngeo/timeline`](../timeline/README.md).
@@ -81,7 +82,7 @@ because you already have it.
 ## Minimal example
 
 Complete, runnable, and verified:
-[`examples/quickstart/index.html`](../../examples/quickstart/index.html).
+[`examples/geocoder-simple/index.html`](../../examples/geocoder-simple/index.html).
 
 ```js
 import { Geocoder } from '@cngeo/geocoder-core';
@@ -372,11 +373,11 @@ truth; the map is made to agree with it.
 
 | member | notes |
 |---|---|
-| `add(spec, { visible?, opacity?, index? })` | `Promise<LayerEntry>`. Rejects `LAYER_INVALID` (bad spec; an id already in the stack, or one that becomes the same map id, e.g. `"a b"` and `"a/b"`) or `LAYER_UNSUPPORTED` (a `table`, an `unsupported` layer, a kind with no renderer, a PMTiles archive of raster tiles). A load failure rejects with `LAYER_LOAD_FAILED`, and the layer **stays in the list** with `status: 'error'`. Called before the map's style has loaded, it waits for it. |
+| `add(spec, { visible?, opacity?, index?, role? })` | `Promise<LayerEntry>`. Rejects `LAYER_INVALID` (bad spec; an id already in the stack, or one that becomes the same map id, e.g. `"a b"` and `"a/b"`) or `LAYER_UNSUPPORTED` (a `table`, an `unsupported` layer, a kind with no renderer, a PMTiles archive of raster tiles). A load failure rejects with `LAYER_LOAD_FAILED`, and the layer **stays in the list** with `status: 'error'`. Called before the map's style has loaded, it waits for it. `role: 'basemap'` pins the layer to index 0, under the whole style rather than only its labels, and replaces whatever basemap entry was already there; any other value is ignored. |
 | `remove(id)` | Safe while the layer is still loading: the `add()` promise then resolves as removed (it does not reject), a renderer with a request in flight is told to `cancel()` it, and an add parked on the map's style is released rather than left pending. |
 | `setVisible(id, bool)` / `setOpacity(id, 0..1)` | Opacity is clamped, and always scaled from what the layer's style defined. |
-| `move(id, toIndex)` | Index in the bottom-first list, clamped. A non-finite index (`undefined`, `'top'`, `NaN`) is ignored: no reorder, no event. |
-| `list()` / `get(id)` | Copies: `{ id, title, kind, visible, opacity, status, error?, note?, bbox?, attribution, spec }`. |
+| `move(id, toIndex)` | Index in the bottom-first list, clamped. A non-finite index (`undefined`, `'top'`, `NaN`) is ignored: no reorder, no event. A basemap entry has no move, and while one exists index 0 is its seat: every other layer is clamped to 1 or above. |
+| `list()` / `get(id)` | Copies: `{ id, title, kind, visible, opacity, status, role?, error?, note?, bbox?, attribution, spec }`. `role` is present only on a basemap entry. |
 | `on('change' \| 'error', fn)` | Returns an unsubscribe. `change`: `{ type, id }`, type one of `add ready remove move visible opacity note error`. `error`: `{ id, error }`. |
 | `attribution({ deckOnly? })` | What must be credited for the layers currently shown: each credit with its layer's `id` and `title`. |
 | `settled()` | Resolves when no add or rebuild is in flight. |
@@ -526,6 +527,15 @@ whenever anything changes.
 `.pmtiles`, `.tif` or `.geojson` URL. Reading a STAC collection is passed in
 because this package does not import `@cngeo/stac`.
 
+`basemapStyleUrl` is the style whose own layers the panel collapses into its
+one **Background** row. A refetch that fails leaves the previous url and
+layer-id list in place — the panel goes on collapsing the style it last read,
+rather than listing all 71 of its layers as rows — and says so with a
+`console.warn` naming the url. `control.setBasemapStyleUrl(url)` changes it after the
+panel is built, which is how the chooser below keeps that row honest: the
+vendored panel reads the style document once in `onAdd` and has no way to
+learn of a new one by itself.
+
 #### Theming the panels
 
 Every panel here declares the whole `--cng-*` set on **its own root
@@ -551,6 +561,131 @@ is a canvas and cannot follow a media query — and it is a real two-class
 rule (`.cng-timeline.is-dark`), so it also beats the one-class host rule
 above. To re-colour a timeline that asks for a theme, say so as precisely:
 `.cng-timeline.is-dark { --cng-bg: … }`.
+
+### The basemap chooser
+
+`createBasemapModel({ map, manager, basemaps?, initial?, layerControl? })` and
+`new BasemapControl({ model, theme? })`.
+
+A button showing the current basemap and a popover to pick another, over five
+Portolan styles served keyless from `tiles.portolan-sdi.org`. Same split as
+the Iceberg and catalog widgets: `createBasemapModel` holds every decision and
+runs in Node, `BasemapControl` renders `model.state` and calls
+`model.select(id)`. In the browser:
+[`examples/layers-demo`](../../examples/layers-demo/index.html), whose
+`verify.mjs` is what covers the control itself.
+
+```js
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS } from '@cngeo/maplibre';
+
+const manager = new LayerManager(map);
+const control = new LayerControl({ manager, basemapStyleUrl: STYLE_URL });
+map.addControl(control, 'top-right');
+
+const basemaps = createBasemapModel({
+  map,
+  manager,                              // the satellite imagery is added to it, with `role: 'basemap'`
+  basemaps: PORTOLAN_BASEMAPS,          // the default; any subset, or your own descriptors, also work
+  initial: 'portolan-positron',         // the style you already gave the map: recorded, never applied
+  layerControl: control,                // kept in step, so its Background row follows the pick
+});
+// Bottom-right, not top-right: the popover opens upward and the map container
+// clips it against its own top edge.
+map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
+
+await basemaps.select('satellite');
+basemaps.state;      // { current, basemaps, status, note, error }
+```
+
+`model.state.status` is `'idle'` before the first pick, then `'loading'`,
+`'ready'` or `'failed'`. `model.on(listener)` returns an unsubscribe;
+`model.destroy()` drops the listeners **and takes the model's own imagery
+layer (`BASEMAP_IMAGERY_ID`) off your `LayerManager`** — a basemap entry is
+kept out of the panel's rows, so one left behind by a destroyed model would be
+on the map, in no row, with nothing able to remove it, still reading tiles on
+every pan. The style itself is left where it is: your map, your business.
+`basemapStatusOf(state)` gives the one
+line a panel shows for it, the same status-line pattern as `icebergStatusOf`,
+except this one returns `{ tone: 'info' | 'error', line }` so a panel can
+style a failure differently from the rest. It carries `state.note` for both
+`'ready'` and `'idle'`, so a note that came with `initial` is shown before the
+first pick too.
+
+**`initial` names the style you have already applied yourself**; the model
+records it and never calls `setStyle()` or adds a layer on construction. So a
+descriptor that carries `imagery` — `satellite`, of the five — is **not** a
+valid `initial` unless you added that imagery yourself, as
+`BASEMAP_IMAGERY_ID` with `{ role: 'basemap' }`: otherwise the chooser reports
+Satellite as current over a map with no mosaic on it, and the hybrid overlay
+draws over nothing. The model cannot fix that for you from the constructor —
+`createBasemapModel` is synchronous and `manager.add()` is not.
+
+**A pick that fails after the style is on the map still moves `current`.**
+Both the `style.load` backstop timing out and the satellite's imagery failing
+to add report `status: 'failed'` with `current` already pointing at the NEW
+id: by then the old basemap's imagery has been removed and `setStyle()` has
+been given the new document, so the new style is what the map shows. Naming
+the old one there would make the button, the checked row and the next pick of
+either style all wrong.
+
+`PORTOLAN_BASEMAPS` is frozen, and holds five descriptors: Positron, Paper,
+Bright, Dark and Satellite. Each is
+`{ id, title, styleUrl, imagery? }`, and only `satellite` carries `imagery`
+(`{ url, attribution, sharpToZoom, note }`).
+
+**Satellite is a hybrid style plus a COG.** `portolan-hybrid` ships no imagery
+of its own: it is an overlay meant to draw over a satellite layer. The model
+pairs it with a quarterly cloudless Sentinel-2 mosaic,
+read as an ordinary `cog` LayerSpec and added to your own `LayerManager` with
+`role: 'basemap'` — so it sits beneath every data layer, it is left out of the
+layer panel's rows, and nobody can drag it to the top. The overview mosaic is
+sharp to about zoom 9, which the chooser says on that row permanently rather
+than only while it loads.
+
+**A pick is safe to make while another is still loading.** The superseded one
+never writes to `state` and never touches the map or the manager. A style that
+cannot be fetched, or that answers 200 with an HTML error page, reports
+`'failed'` and leaves the previous basemap where it was: `select()` fetches
+and parses the style document itself, so a bad body is an ordinary
+`LAYER_LOAD_FAILED` instead of a `style.load` that never arrives.
+
+**A switch does not make your data layers read their data again.** `setStyle()`
+drops every source and layer the style JSON does not declare, and
+`LayerManager` adds the ready ones back — from what each renderer already
+holds. Measured on 2026-12-29 against `layers-demo`'s OpenAerialMap `cog`
+layer: a switch to Dark and a switch to Paper each cost **+0** requests to the
+COG's host, where zooming to 15 cost +4 and panning and zooming to 16 cost +3
+on the same counter. So a switch costs the styles' own tiles and nothing else.
+
+To move the satellite mosaic to a newer quarter, edit the `imagery.url` in
+`PORTOLAN_BASEMAPS` (`src/basemap-model.js`), or pass your own descriptor in
+`basemaps`. Which quarters exist is published at
+`https://data.source.coop/tge-labs/sentinel-2-quarterly-cloudless-mosaics/mosaics/collection.json`;
+the quarter is pinned rather than discovered so that no page pays for that
+collection's JSON on load.
+
+The chooser offers five of the twelve styles the host publishes, all at
+`https://tiles.portolan-sdi.org/basemaps/styles/{name}.json` and listed at
+<https://tiles.portolan-sdi.org/basemaps/>. To offer one of the other seven —
+`portolan-light`, `portolan-paper-hybrid`, `protomaps-light`,
+`protomaps-dark`, `protomaps-white`, `protomaps-black` or
+`protomaps-grayscale` — add a descriptor of your own:
+
+```js
+const basemaps = createBasemapModel({
+  map,
+  manager,
+  basemaps: [
+    ...PORTOLAN_BASEMAPS,
+    { id: 'protomaps-grayscale', title: 'Grayscale', styleUrl: 'https://tiles.portolan-sdi.org/basemaps/styles/protomaps-grayscale.json' },
+  ],
+});
+```
+
+Portolan style documents carry their own source attribution, which MapLibre
+shows unaided, and the satellite credit reaches the map through the manager's
+deck attribution box. So the control prints no credit of its own, and printing
+one there would duplicate it.
 
 ### `new ImagerySearchControl({ search, manager, area?, time?, limit?, addAllMax?, collapsed?, fitPadding?, fitMaxZoom? })`
 
@@ -1231,7 +1366,7 @@ map instance, which is better verified for real.
 
 ```bash
 python3 serve.py 8000 &
-node examples/quickstart/verify.mjs 8000       # control renders, loads on focus, selects, draws, attributes
+node examples/geocoder-simple/verify.mjs 8000       # control renders, loads on focus, selects, draws, attributes
 node examples/geocoder-demo/verify-live.mjs 8000   # ADM0/1/2, progressive upgrade, 0 console errors
 node examples/download-demo/verify.mjs 8000    # the control feeding @cngeo/extract-core
 ```

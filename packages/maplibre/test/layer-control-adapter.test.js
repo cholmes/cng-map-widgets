@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LayerManager } from '../src/layer-manager.js';
 import { createControlAdapter, applyPanelOrder } from '../src/layer-control-adapter.js';
+import { LayerControl } from '../src/layer-control.js';
 import { createFakeMap } from './helpers/fake-map.js';
 
 // The mapping between LayerManager (the truth, bottom-first) and the panel
@@ -91,4 +92,118 @@ test('applyPanelOrder ignores ids it does not know, and layers the panel left ou
   const order = manager.list().map((e) => e.id);
   assert.ok(order.indexOf('a') > order.indexOf('c'), 'a is above c, as reported');
   assert.deepEqual([...order].sort(), ['a', 'b', 'c']);
+});
+
+// The basemap slot (Task 1's `role: 'basemap'`): the panel has its own
+// "Background" row for it (built from `basemapStyleUrl`, see
+// layer-control.js), so telling it about the same layer through the
+// adapter would make it a second, removable, fadeable row.
+
+async function setupWithBasemap(ids = ['a', 'b']) {
+  const map = createFakeMap();
+  const manager = new LayerManager(map, { renderers: { geojson: fakeRenderer, cog: fakeRenderer } });
+  await manager.add(vector('sat', { title: 'Satellite' }), { role: 'basemap' });
+  for (const id of ids) await manager.add(vector(id, { title: `Layer ${id.toUpperCase()}` }));
+  return { map, manager, adapter: createControlAdapter(manager) };
+}
+
+test('the panel is not told about the basemap entry', async () => {
+  const { manager, adapter } = await setupWithBasemap();
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'a', 'b']); // the real stack, basemap included
+  assert.deepEqual(adapter.getLayerIds(), ['b', 'a']); // the panel's view: basemap omitted
+  assert.equal(adapter.getLayerState('sat'), null);
+  assert.deepEqual(adapter.getLayerState('a'), { visible: true, opacity: 1, name: 'Layer A' });
+});
+
+test('a panel drag cannot move the basemap off the bottom', async () => {
+  // REVIEW FOCUS 4: against manager.list() === ['sat', 'a', 'b'], the panel
+  // (which never heard of 'sat') reports its own unchanged order top-first.
+  const { manager } = await setupWithBasemap();
+  applyPanelOrder(manager, ['b', 'a']);
+  assert.deepEqual(manager.list().map((e) => e.id), ['sat', 'a', 'b']);
+
+  // A real reorder among the non-basemap layers still lands correctly --
+  // this is what the offset in applyPanelOrder's slot arithmetic is for:
+  // without it, 'sat' occupying `current[0]` throws off every later index.
+  const { manager: manager3 } = await setupWithBasemap(['a', 'b', 'c']);
+  applyPanelOrder(manager3, ['a', 'c', 'b']); // a on top, then c, then b
+  assert.deepEqual(manager3.list().map((e) => e.id), ['sat', 'b', 'c', 'a']);
+  assert.equal(manager3.list()[0].role, 'basemap');
+});
+
+test('setBasemapStyleUrl replaces the url the panel was built with', async () => {
+  const { manager } = await setupWithBasemap([]);
+  const control = new LayerControl({ manager, basemapStyleUrl: 'https://example.org/old.json' });
+  assert.equal(control._basemapStyleUrl, 'https://example.org/old.json');
+
+  // The panel does not exist yet (onAdd() never ran): only the stored value changes.
+  control.setBasemapStyleUrl('https://example.org/new.json');
+  assert.equal(control._basemapStyleUrl, 'https://example.org/new.json');
+
+  // Over the minimal stub layer-control-loader.test.js uses for "the panel":
+  // no DOM, just an object standing in for what `_init()` would have built.
+  // 0.18.3 has no setter of its own: `basemapStyleUrl` is its own public
+  // field, read by its own `fetchBasemapStyle()` at call time -- which only
+  // runs again because this calls it by hand. `basemapLayerIds` is left
+  // ALONE (review finding 2): the `!basemapLayerIds` guard that once made
+  // clearing look necessary is in the panel's `onAdd`, long since run, and
+  // `fetchBasemapStyle()` replaces the ids itself on success.
+  const fetches = [];
+  control._inner = {
+    basemapStyleUrl: 'https://example.org/old.json',
+    basemapLayerIds: ['layer-a', 'layer-b'], // what the first style populated
+    fetchBasemapStyle() {
+      fetches.push(this.basemapStyleUrl);
+      return Promise.resolve();
+    },
+  };
+  control.setBasemapStyleUrl('https://example.org/newer.json');
+  assert.equal(control._inner.basemapStyleUrl, 'https://example.org/newer.json');
+  assert.deepEqual(control._inner.basemapLayerIds, ['layer-a', 'layer-b'], 'the working ids are not thrown away before the replacement is known good');
+  assert.deepEqual(fetches, ['https://example.org/newer.json']);
+
+  // A version that DOES offer its own setter is used instead -- trusted to
+  // do all of the above itself, so nothing here reaches past it.
+  const calls = [];
+  control._inner = { setBasemapStyleUrl: (url) => calls.push(url) };
+  control.setBasemapStyleUrl('https://example.org/newest.json');
+  assert.deepEqual(calls, ['https://example.org/newest.json']);
+  assert.equal(control._inner.basemapStyleUrl, undefined); // the setter path, not the property one
+});
+
+test('setBasemapStyleUrl does not let a rejected refetch escape as an unhandled rejection', async () => {
+  const { manager } = await setupWithBasemap([]);
+  const control = new LayerControl({ manager, basemapStyleUrl: 'https://example.org/old.json' });
+
+  // `fetchBasemapStyle()` warns and re-throws on a bad response; this
+  // method is called fire-and-forget by `createBasemapModel` (it is never
+  // awaited), so a rejection here must be caught, not merely delayed.
+  control._inner = {
+    basemapStyleUrl: 'https://example.org/old.json',
+    basemapLayerIds: ['layer-a'],
+    fetchBasemapStyle: () => Promise.reject(new Error('404')),
+  };
+  const warnings = [];
+  const realWarn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    assert.doesNotThrow(() => control.setBasemapStyleUrl('https://example.org/broken.json'));
+    // Let the rejected promise actually settle before the test ends -- an
+    // uncaught one here would otherwise surface as a process-level
+    // unhandledRejection, not a thrown error this assertion could catch.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    console.warn = realWarn;
+  }
+
+  // REVIEW FINDING 2: the failure must leave the panel WORKING and must be
+  // reported. Before the fix, `basemapLayerIds` had already been set to
+  // `null` and stayed there for the life of the page -- so the panel's
+  // "Background" row stopped collapsing and every layer of the basemap style
+  // (71 for Positron) could be listed as its own row -- and the rejection
+  // was swallowed by a bare `.catch(() => {})`, so nothing said why.
+  assert.deepEqual(control._inner.basemapLayerIds, ['layer-a'], 'the ids that still describe the style on the map are kept');
+  assert.equal(control._inner.basemapStyleUrl, 'https://example.org/old.json', 'and the url is put back beside them, so the pair stays consistent');
+  assert.equal(warnings.length, 1);
+  assert.match(String(warnings[0][0]), /broken\.json/);
 });

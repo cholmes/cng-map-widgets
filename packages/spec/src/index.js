@@ -9,6 +9,19 @@
 // dependencies and makes zero network requests, so the externalize-to-CDN
 // question (§4.2) does not apply to this package at all.
 
+// The shared types, re-exported so a cross-package annotation can say
+// `import('@cngeo/spec').LayerSpec` and have it resolve. A JSDoc typedef is
+// module-scoped, so a consumer that only ever sees this entry point cannot
+// reach one declared in `layer.js` or `bbox.js` -- these lines are what make
+// the type names public, and they cost nothing at runtime.
+/** @typedef {import('./bbox.js').BBox} BBox */
+/** @typedef {import('./area.js').AreaGeometry} AreaGeometry */
+/** @typedef {import('./area.js').AreaAttribution} AreaAttribution */
+/** @typedef {import('./layer.js').LayerSpec} LayerSpec */
+/** @typedef {import('./layer.js').LayerKind} LayerKind */
+/** @typedef {import('./layer.js').LayerAttribution} LayerAttribution */
+/** @typedef {import('./errors.js').CngErrorCode} CngErrorCode */
+
 export const VERSION = '0.5.0';
 
 export { AREA_VERSION, generateAreaId, buildArea, validateArea, toAreaDocument, fromAreaDocument } from './area.js';

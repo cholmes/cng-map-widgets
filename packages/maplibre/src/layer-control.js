@@ -87,6 +87,55 @@ export class LayerControl {
     this._map = null;
   }
 
+  /**
+   * Change which basemap style the panel groups into one "Background" row.
+   * Needed because a basemap switch (`BasemapControl`, the model's
+   * `select()`) happens long after the panel was built with the OLD
+   * style's url at construction (see `_init`, and line ~110 above) -- it
+   * has no way to learn of a new one by itself. `createBasemapModel` calls
+   * this when it was handed a `layerControl`.
+   *
+   * 0.18.3 has no setter of its own, but `basemapStyleUrl` is a plain public
+   * field and `fetchBasemapStyle()` reads it at call time, replacing
+   * `basemapLayerIds` only once the fetch and the parse have both succeeded
+   * -- it touches nothing on failure. So a live update is: point the url at
+   * the new style and call `fetchBasemapStyle()` by hand. A future version
+   * with a real setter is used instead, and trusted to do that itself.
+   *
+   * `basemapLayerIds` is deliberately NOT cleared first. The `!basemapLayerIds`
+   * guard that would make clearing necessary is in the panel's `onAdd`, which
+   * has long since run; `fetchBasemapStyle()` itself has no such guard. Clearing
+   * it meant a refetch that failed -- a blip, a CORS hiccup, a 503 -- left the
+   * field `null` for the life of the page, and with it every one of the basemap
+   * style's layers (71 for Positron) listed as its own panel row instead of
+   * collapsing into "Background". Leaving the working ids in place keeps the
+   * panel usable, and on failure the url is put back beside them so the pair
+   * stays consistent: the panel is still describing the style it last read.
+   * @param {string} url
+   */
+  setBasemapStyleUrl(url) {
+    this._basemapStyleUrl = url;
+    const inner = this._inner;
+    if (!inner) return; // not built yet; the next `_init()` reads `this._basemapStyleUrl`
+    if (typeof inner.setBasemapStyleUrl === 'function') {
+      inner.setBasemapStyleUrl(url);
+      return;
+    }
+    const previousUrl = inner.basemapStyleUrl;
+    inner.basemapStyleUrl = url;
+    // `fetchBasemapStyle()` is async and re-throws (after its own
+    // `console.warn`) on a bad response. This method is called
+    // fire-and-forget by `createBasemapModel`, so the rejection is handled
+    // here or it escapes as an unhandled one -- and it is reported, not
+    // swallowed: a panel whose Background row has stopped tracking the style
+    // on the map is a thing a developer should be able to find out about.
+    inner.fetchBasemapStyle?.()?.catch((err) => {
+      if (this._inner !== inner) return; // a later add rebuilt the panel; not ours to revert
+      inner.basemapStyleUrl = previousUrl ?? null;
+      console.warn(`@cngeo/maplibre: the layer panel could not read the new basemap style (${url}); its Background row still describes ${previousUrl ?? 'no style'}.`, err);
+    });
+  }
+
   // --- internals -----------------------------------------------------------
 
   async _init(map, doc, generation) {

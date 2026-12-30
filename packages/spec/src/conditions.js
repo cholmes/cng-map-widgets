@@ -17,7 +17,7 @@
 //     not on `extract-core`, and in a zero-build page a static bare-specifier
 //     import is an import-map line the page must carry: putting this in
 //     `extract-core` would mean every page that loads `@cngeo/maplibre` --
-//     `examples/quickstart`, `address-search`, `geocoder-demo`,
+//     `examples/geocoder-simple`, `address-search`, `geocoder-demo`,
 //     `timeline-firms` today -- adds `@cngeo/extract-core` to its import map
 //     or stops loading. That is the cost the 2026-11-25 amendment to §4.4
 //     records paying once, knowingly, for `@cngeo/timeline`; it is not worth

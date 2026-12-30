@@ -450,6 +450,54 @@ try {
       `playing: "${out.whilePlaying.label}" (aria-pressed=${out.whilePlaying.pressed}); after the layer went: "${out.afterRemoval.label}" (aria-pressed=${out.afterRemoval.pressed}), ${out.afterRemoval.controls - out.afterRemoval.enabled.length} of ${out.afterRemoval.controls} controls disabled${out.afterRemoval.enabled.length ? `, still enabled: ${out.afterRemoval.enabled.join(', ')}` : ''}`);
   }
 
+  // --- 11b. The basemap chooser ----------------------------------------------------------------
+  //
+  // This demo, not the other three, because it is the one where a placement or
+  // an `initial` mistake would hide: its `bottom-right` already holds the deck
+  // credits box and MapLibre's attribution, and it is the only demo that does
+  // not start on Positron. The chooser's popover opens UPWARD (`bottom: 100%`)
+  // and the map container clips, so a top corner would have put the list off
+  // the top edge -- which is why the corner, and that the list is inside the
+  // map on both axes, are asserted and not assumed.
+  {
+    const button = await page.evaluate(() => {
+      const el = document.querySelector('.cng-basemap-btn');
+      return el ? { label: el.getAttribute('aria-label'), haspopup: el.getAttribute('aria-haspopup'), text: el.textContent } : null;
+    });
+    if (button) await page.click('.cng-basemap-btn');
+    const out = button
+      ? await page.evaluate(() => {
+          const root = document.querySelector('.cng-basemap');
+          const menu = root.querySelector('ul');
+          const box = menu.getBoundingClientRect();
+          const map = document.querySelector('.maplibregl-map').getBoundingClientRect();
+          const rows = [...menu.querySelectorAll('li[role="menuitemradio"]')];
+          return {
+            corner: root.parentElement?.className ?? null,
+            titles: rows.map((li) => li.querySelector('.cng-basemap-title')?.textContent ?? null),
+            checked: rows.filter((li) => li.getAttribute('aria-checked') === 'true').map((li) => li.querySelector('.cng-basemap-title')?.textContent),
+            // Off the ROW, as `li[role="menuitemradio"] .cng-basemap-note`:
+            // the model prints the same sentence in its status line while
+            // satellite is current, so a text search of the control would
+            // pass with the row's own note deleted.
+            noted: rows.filter((li) => li.querySelector('.cng-basemap-note')).map((li) => `${li.querySelector('.cng-basemap-title').textContent}: ${li.querySelector('.cng-basemap-note').textContent}`),
+            onScreen: box.top >= map.top && box.bottom <= map.bottom && box.left >= map.left && box.right <= map.right && box.width > 0,
+          };
+        })
+      : null;
+    check('the basemap chooser is on the map, starts on Dark, and opens its five rows inside the map',
+      !!out && button.label === 'Basemap: Dark' && button.haspopup === 'menu'
+        && out.corner?.includes('maplibregl-ctrl-bottom-right')
+        && out.titles.join(',') === 'Positron,Paper,Bright,Dark,Satellite'
+        && out.checked.join(',') === 'Dark'
+        && out.noted.length === 1 && out.noted[0] === 'Satellite: Overview mosaic, sharp to about zoom 9.'
+        && out.onScreen,
+      out
+        ? `button "${button.label}" in ${out.corner}; rows ${JSON.stringify(out.titles)}, checked ${JSON.stringify(out.checked)}; row note(s) ${JSON.stringify(out.noted)}; popover inside the map=${out.onScreen}`
+        : 'there is no .cng-basemap-btn on the page');
+    if (button) await page.keyboard.press('Escape');
+  }
+
   // --- 12. Hygiene -----------------------------------------------------------------------------------------------------------
   {
     const hostTrouble = (e) => /Failed to load resource: (net::ERR_|the server responded with a status of 5\d\d)/.test(e);

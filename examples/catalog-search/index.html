@@ -7,20 +7,30 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   /* Top centre: clear of the search panel (top left), the layer panel (top right) and the credits (bottom). */
   #info {
     position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5; width: min(440px, calc(100vw - 700px));
     min-width: 260px; padding: 8px 12px; border-radius: 8px; box-sizing: border-box;
-    background: rgba(255, 255, 255, 0.96); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    background: rgba(255, 255, 255, 0.96); border: 1px solid var(--tint-line); box-shadow: 0 2px 10px rgba(32, 56, 250, 0.18);
   }
-  #info h1 { font-size: 14px; margin: 0 0 2px; }
+  #info h1 { font-size: 14px; margin: 0 0 2px; color: var(--tint-ink); }
   #info p { font-size: 12px; color: #555; margin: 0; }
-  #status { font-size: 12px; color: #555; margin-top: 6px; overflow-wrap: anywhere; }
+  #status {
+    font-size: 12px; color: #555; margin-top: 6px; overflow-wrap: anywhere;
+    border-left: 3px solid var(--cyan); background: var(--tint); border-radius: 0 4px 4px 0; padding: 4px 8px;
+  }
   @media (prefers-color-scheme: dark) {
-    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; }
+    #info { background: rgba(30, 31, 34, 0.96); color: #e8e8e6; border-color: #3a3f55; }
     #info p, #status { color: #a3a3a0; }
+    #info h1 { color: var(--cyan-soft); }
+    #status { background: rgba(6, 182, 212, 0.1); }
   }
 </style>
 <!--
@@ -55,7 +65,7 @@
 <script type="module">
 import { layerSlug } from '@cngeo/spec';
 import { CatalogIndex, layersFromCollection } from '@cngeo/stac';
-import { LayerManager, LayerControl, CatalogSearchControl, catalogAddProvider, urlAddProvider } from '@cngeo/maplibre';
+import { LayerManager, LayerControl, BasemapControl, createBasemapModel, PORTOLAN_BASEMAPS, CatalogSearchControl, catalogAddProvider, urlAddProvider } from '@cngeo/maplibre';
 
 const statusEl = document.getElementById('status');
 const setStatus = (text) => { statusEl.textContent = text; };
@@ -65,7 +75,7 @@ const verifying = params.has('verify');
 // The registry's index, or any other `collections.parquet` (or a catalog.json
 // that links to one): `?index=<url>`.
 const INDEX_URL = params.get('index') ?? 'https://registry.portolan-sdi.org/v0.1/collections.parquet';
-const STYLE_URL = 'https://tiles.openfreemap.org/styles/liberty';
+const STYLE_URL = 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json';
 
 const map = new maplibregl.Map({
   container: 'map',
@@ -86,7 +96,13 @@ try {
   const control = new CatalogSearchControl({ index, manager, title: 'Portolan registry' });
   map.addControl(control, 'top-left');
   // "Add" in the layer panel leads to the catalog, or takes a URL.
-  map.addControl(new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [catalogAddProvider(control), urlAddProvider({ layersFromCollection })] }), 'top-right');
+  const layers = new LayerControl({ manager, basemapStyleUrl: STYLE_URL, addProviders: [catalogAddProvider(control), urlAddProvider({ layersFromCollection })] });
+  map.addControl(layers, 'top-right');
+  // Bottom-right, not under the panel: the chooser's popover opens upward
+  // (`bottom: 100%`) and the map container clips, so a top-anchored one
+  // would open off the top edge and never be seen.
+  const basemaps = createBasemapModel({ map, manager, basemaps: PORTOLAN_BASEMAPS, initial: 'portolan-positron', layerControl: layers });
+  map.addControl(new BasemapControl({ model: basemaps }), 'bottom-right');
 
   await control.ready;
   const state = control.model.state;

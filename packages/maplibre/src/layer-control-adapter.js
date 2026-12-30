@@ -21,10 +21,14 @@ const RASTER_KINDS = new Set(['cog', 'scenes']);
 export function createControlAdapter(manager) {
   return {
     type: 'cng',
-    getLayerIds: () => manager.list().map((e) => e.id).reverse(),
+    // The basemap (Task 1's `role: 'basemap'`) has its own native row --
+    // the panel's "Background" group, built from `basemapStyleUrl` (see
+    // layer-control.js) -- so telling it about the same layer here too
+    // would make it a second row, one the panel's own menu can remove or fade.
+    getLayerIds: () => manager.list().filter((e) => e.role !== 'basemap').map((e) => e.id).reverse(),
     getLayerState(id) {
       const entry = manager.get(id);
-      return entry ? { visible: entry.visible, opacity: entry.opacity, name: entry.title } : null;
+      return entry && entry.role !== 'basemap' ? { visible: entry.visible, opacity: entry.opacity, name: entry.title } : null;
     },
     setVisibility: (id, visible) => manager.setVisible(id, visible),
     setOpacity: (id, opacity) => manager.setOpacity(id, opacity),
@@ -48,12 +52,25 @@ export function createControlAdapter(manager) {
  * @param {string[]} topFirstIds
  */
 export function applyPanelOrder(manager, topFirstIds) {
-  const current = manager.list().map((e) => e.id);
+  const entries = manager.list();
+  // The basemap is never in `getLayerIds()` (above), so it can never be in
+  // `topFirstIds` either -- but that alone does not make this arithmetic
+  // safe. `current` has to leave it out too: keeping it in would reserve it
+  // a slot the array-position walk below counts past, which shifts every
+  // id assigned after it by one. `manager.move()` refusing to move the
+  // basemap itself only hides that -- it does nothing for the layers
+  // AROUND it, which is the actual bug a slot miscount causes.
+  const current = entries.filter((e) => e.role !== 'basemap').map((e) => e.id);
   const known = new Set(current);
   const reported = topFirstIds.filter((id) => known.has(id)).reverse(); // bottom-first
   const mentioned = new Set(reported);
   // The slots the mentioned layers occupy now are refilled in the reported order.
   let next = 0;
   const target = current.map((id) => (mentioned.has(id) ? reported[next++] : id));
-  target.forEach((id, index) => manager.move(id, index));
+  // `current`'s positions are 0-based within the FILTERED list; `move()`'s
+  // index is a position in the real, full stack, where a basemap (if any)
+  // always holds real index 0. The gap between the two lengths is exactly
+  // that offset.
+  const offset = entries.length - current.length;
+  target.forEach((id, index) => manager.move(id, index + offset));
 }

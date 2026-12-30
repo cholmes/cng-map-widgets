@@ -7,10 +7,27 @@
 <!--
   Minimal twin of index.html (the MapLibre demo), added only to exercise
   @cngeo/openlayers's GeocoderControl live during its UX-polish pass --
-  same Geocoder wiring, same ?index= switch, OL's Map/View/TileLayer in
-  place of maplibre-gl's Map. `ol` is a peer dependency: pinned exact CDN
-  URL per design doc §4.2, same pattern as maplibre-gl's <script> tag in
-  index.html.
+  same Geocoder wiring, same ?index= switch, OL's Map/View in place of
+  maplibre-gl's Map, Portolan's vector style drawn through
+  ol-mapbox-style's apply() instead of a raster OSM TileLayer. `ol` is a
+  peer dependency: pinned exact CDN URL per design doc §4.2, same pattern
+  as maplibre-gl's <script> tag in index.html.
+
+  ol-mapbox-style's own src/ imports `ol/...` by bare specifier (the same
+  convention this page uses), so it is mapped to its RAW jsdelivr source
+  -- not the `+esm` bundle -- so those imports resolve through the SAME
+  "ol/" entry below instead of pulling a second copy of `ol` under a
+  different URL. Its util.js also imports the bare `ol` package root (for
+  an `instanceof VectorTile` check), which needs its own exact-match
+  entry alongside the "ol/" prefix one. `@maplibre/maplibre-gl-style-spec`
+  and `mapbox-to-css-font` are ol-mapbox-style's own two dependencies,
+  with no `ol` import of their own, so each is pulled pre-bundled via
+  jsdelivr's `+esm` endpoint -- the same technique this page's own
+  `rbush` line already uses for ol's transitive dependency. `pbf` is
+  `ol`'s OWN transitive dependency, not ol-mapbox-style's --
+  ol/format/MVT.js (the vector tile decoder apply()'s VectorTileLayer
+  pulls in) imports it by bare specifier, which the raster-only version
+  of this page never reached.
 -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@10.11.0/ol.css" />
 <style>
@@ -26,7 +43,12 @@
     "@cngeo/spec": "../../packages/spec/src/index.js",
     "@cngeo/geocoder-core": "../../packages/geocoder-core/src/index.js",
     "@cngeo/openlayers": "../../packages/openlayers/src/index.js",
+    "ol": "https://cdn.jsdelivr.net/npm/ol@10.11.0/index.js",
     "ol/": "https://cdn.jsdelivr.net/npm/ol@10.11.0/",
+    "ol-mapbox-style": "https://cdn.jsdelivr.net/npm/ol-mapbox-style@13.12.1/src/index.js",
+    "@maplibre/maplibre-gl-style-spec": "https://cdn.jsdelivr.net/npm/@maplibre/maplibre-gl-style-spec@27.7.0/+esm",
+    "mapbox-to-css-font": "https://cdn.jsdelivr.net/npm/mapbox-to-css-font@3.3.0/+esm",
+    "pbf": "https://cdn.jsdelivr.net/npm/pbf@5.1.2/+esm",
     "rbush": "https://cdn.jsdelivr.net/npm/rbush@4.0.1/+esm"
   }
 }
@@ -39,8 +61,8 @@
 <script type="module">
 import Map from 'ol/Map.js';
 import View from 'ol/View.js';
-import TileLayer from 'ol/layer/Tile.js';
-import OSM from 'ol/source/OSM.js';
+import LayerGroup from 'ol/layer/Group.js';
+import { apply } from 'ol-mapbox-style';
 import { Geocoder } from '@cngeo/geocoder-core';
 import { GeocoderControl } from '@cngeo/openlayers';
 
@@ -49,8 +71,27 @@ function setStatus(text) { statusEl.textContent = text; }
 
 const map = new Map({
   target: 'map',
-  layers: [new TileLayer({ source: new OSM() })],
   view: new View({ center: [-122.4267 * 20037508.34 / 180, 37.7177 * 20037508.34 / 180], zoom: 9 }), // rough Web Mercator centering, no reprojection helper needed for a demo-only initial view
+});
+// The basemap goes into its own LayerGroup, added to the map SYNCHRONOUSLY
+// here -- before GeocoderControl (below) calls addAreaLayer(), which calls
+// map.addLayer() of its own. apply() only inserts a style's flat
+// `background` layer at index 0; every other style layer it adds is
+// PUSHED to the end of whatever collection it's given, once the style
+// fetch resolves. If the basemap were added to `map` directly instead of
+// a group, and only once apply() resolves, the search-result outline
+// (added synchronously, immediately below) would already own the early
+// indices, and the style's later, opaque land/water/building layers would
+// land on top of it, painting over the highlight. An empty group added
+// now holds the bottom slot regardless of when the style arrives, and
+// apply() fills it in place once it does. (apply() also only takes a
+// style's own center/zoom when the map has no View yet -- ours is
+// already set above, so this demo keeps its Bay Area framing instead of
+// whatever portolan-positron declares.)
+const base = new LayerGroup();
+map.addLayer(base);
+apply(base, 'https://tiles.portolan-sdi.org/basemaps/styles/portolan-positron.json').catch((err) => {
+  setStatus(`Basemap failed to load: ${err.message}`);
 });
 
 // Same LIVE/overture/local switch as the MapLibre demo -- see its
@@ -78,7 +119,7 @@ const control = new GeocoderControl({ geocoder, placeholder: 'Search for a place
 map.addControl(control);
 setStatus('Map loaded. Type a place name, e.g. "contra costa".');
 
-window.__cngDemo = { geocoder, control, map };
+window.__cngDemo = { geocoder, control, map, base };
 </script>
 </body>
 </html>
