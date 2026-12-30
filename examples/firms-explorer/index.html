@@ -7,6 +7,11 @@
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
+  :root {
+    --brand: #2038fa; --accent: #2038fa; --accent-dark: #1b2fd1;
+    --cyan: #06b6d4; --cyan-soft: #a5eaf5; --cyan-ink: #0e7490;
+    --tint: #f2f4ff; --tint-line: #dce1ff; --tint-ink: #2a3a8f;
+  }
   html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, sans-serif; color: #1a1a1a; }
   #map { position: absolute; inset: 0; }
   .maplibregl-ctrl .cng-geocoder { margin: 10px; }
@@ -14,26 +19,36 @@
   #panel {
     position: absolute; top: 10px; right: 10px; z-index: 5; width: 420px; max-height: calc(100% - 20px);
     overflow-y: auto; background: rgba(255,255,255,0.97); border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.25);
-    padding: 14px; box-sizing: border-box;
+    padding: 14px; box-sizing: border-box; border-top: 3px solid var(--accent);
   }
   #panel h1 { font-size: 15px; margin: 0 0 4px; }
   #panel p.sub { font-size: 11px; color: #666; margin: 0 0 10px; }
-  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: #555; }
+  #panel label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; text-transform: uppercase; color: var(--tint-ink); }
   #panel select, #panel button, #panel input[type="number"], #panel input[type="date"] { width: 100%; font-size: 13px; padding: 6px; box-sizing: border-box; }
-  #panel button { margin-top: 6px; cursor: pointer; border: 1px solid #888; border-radius: 4px; background: #f4f4f4; }
+  #panel select:focus-visible, #panel button:focus-visible, #panel input:focus-visible {
+    outline: 2px solid var(--cyan); outline-offset: 1px;
+  }
+  #panel button { margin-top: 6px; cursor: pointer; border: 1px solid var(--tint-line); border-radius: 4px; background: var(--tint); color: var(--tint-ink); transition: background 0.12s, border-color 0.12s; }
+  #panel button:not(.primary):hover:not(:disabled) { background: var(--cyan-soft); border-color: var(--cyan); }
   #panel button:disabled { opacity: 0.5; cursor: default; }
-  #panel button.primary { background: #c23b22; color: white; border-color: #a12e18; }
-  #areaInfo, #estimateInfo, #downloadInfo, #pruneInfo { font-size: 12px; background: #f7f7f7; border: 1px solid #ddd; border-radius: 4px; padding: 8px; margin-top: 6px; white-space: pre-wrap; word-break: break-word; }
+  #panel button.primary { background: var(--accent); color: white; border-color: var(--accent-dark); }
+  #panel button.primary:hover:not(:disabled) { background: var(--accent-dark); }
+  #areaInfo, #estimateInfo, #downloadInfo, #pruneInfo {
+    font-size: 12px; background: var(--tint); color: var(--tint-ink); border: 1px solid var(--tint-line);
+    border-left: 3px solid var(--cyan); border-radius: 4px; padding: 8px; margin-top: 6px;
+    white-space: pre-wrap; word-break: break-word;
+  }
   #pruneInfo { font-family: ui-monospace, monospace; font-size: 11px; }
-  #ceilingBox { display: none; background: #fff3cd; border: 1px solid #c99; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
+  #ceilingBox { display: none; background: #fff8e6; border: 1px solid #f0dca8; border-left: 3px solid #e0a93b; color: #5c4a1c; border-radius: 4px; padding: 8px; margin-top: 6px; font-size: 12px; }
   .row { display: flex; gap: 6px; }
   .row > * { flex: 1; }
   .row > button { flex: 1; }
-  progress { width: 100%; margin-top: 6px; }
-  a.download-link { display: block; margin-top: 6px; font-size: 12px; }
+  progress { width: 100%; margin-top: 6px; accent-color: var(--accent); }
+  input[type="date"] { accent-color: var(--accent); }
+  a.download-link { display: block; margin-top: 6px; font-size: 12px; color: var(--accent); }
   #datasetNote { font-size: 11px; color: #666; margin-top: 4px; }
   .checkrow { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }
-  .checkrow input { width: auto; }
+  .checkrow input { width: auto; accent-color: var(--accent); }
 </style>
 <!--
   Zero-build ESM, same import-map convention as examples/download-demo and
