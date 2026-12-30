@@ -1,5 +1,32 @@
 # tools/
 
+## `make-screenshots.mjs`
+
+Regenerates the fifteen card images the landing page shows, one per demo.
+Each recipe drives its demo to the state worth showing, then waits for the
+basemap to arrive before it shoots -- a map screenshot taken on `load` is a
+grey rectangle.
+
+```bash
+python3 serve.py 8010 &
+node tools/make-screenshots.mjs 8010                      # all fifteen
+node tools/make-screenshots.mjs 8010 layers-demo quickstart
+```
+
+Run it after anything that changes how a demo looks. The basemap swap to
+`tiles.portolan-sdi.org` is what it was written for: before it, each demo's
+image was shot by its own one-off script or by hand, and ten demos had no
+script at all.
+
+It reads live data, so a demo can fail on a slow fetch rather than a real
+defect; the failure line carries the demo's own `#status` text, which says
+which. Re-run the named demos rather than the whole set.
+
+The variant images beside these -- `geocoder-demo/screenshot-dark-mode.png`,
+`download-demo/screenshot-draw-active.png`, `raster-demo/screenshot-ftw.png`
+and the rest -- document single features, are not card images, and are not in
+this tool.
+
 ## `gazetteer-conformance.mjs`
 
 Checks whether a published gazetteer catalog actually works, not just whether
