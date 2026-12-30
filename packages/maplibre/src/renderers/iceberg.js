@@ -123,7 +123,10 @@ export function viewBbox(map) {
 export function readOptionsFrom(source) {
   return {
     limit: Number.isFinite(source.maxFeatures) && source.maxFeatures > 0 ? Math.trunc(source.maxFeatures) : DEFAULT_MAX_FEATURES,
-    ...(Number.isFinite(source.maxBytes) && source.maxBytes > 0 ? { maxBytes: source.maxBytes } : {}),
+    // `Infinity` passes through: it is the documented off-switch, and
+    // `features()` reads it as one. Testing only `Number.isFinite` dropped it
+    // here, so a spec that asked for no budget quietly got the default.
+    ...(source.maxBytes === Infinity || (Number.isFinite(source.maxBytes) && source.maxBytes > 0) ? { maxBytes: source.maxBytes } : {}),
     fields: Array.isArray(source.fields) ? source.fields.filter((f) => typeof f === 'string') : [],
     geometryColumn: typeof source.geometryColumn === 'string' ? source.geometryColumn : undefined,
   };
@@ -554,7 +557,10 @@ export function icebergRenderer(ctx) {
       held = null;
       state.view = null;
       state.coverage = null;
-      const maxRows = copyOptions.maxRows ?? Infinity;
+      // The engine's own default, NOT `Infinity`: `fillWorkingCopy` falls back
+      // to `COPY_MAX_ROWS` when no `maxRows` is given, so anything else here
+      // would draw rows the copy is never going to hold.
+      const maxRows = copyOptions.maxRows ?? copyMod.COPY_MAX_ROWS;
       /** @type {object[]} */
       const drawn = [];
       state.progress = { features: 0, rows: 0, bytes: 0 };
@@ -652,8 +658,17 @@ export function icebergRenderer(ctx) {
    * row rail and will still stop on bytes, and say so.
    */
   function firstDefinition() {
-    const maxRows = copyOptions.maxRows ?? Infinity;
-    const rows = Number.isFinite(read.rowCount) ? read.rowCount : table?.rowCount?.(state.snapshotId) ?? null;
+    // `COPY_MAX_ROWS` and not `Infinity`: the rail this compares against has
+    // to be the one the fill will really apply, or every table whose row
+    // count is known at all takes the whole-table branch and spends both
+    // rails on an arbitrary first slice -- the outcome the comment above
+    // says is avoided by copying the view instead.
+    const maxRows = copyOptions.maxRows ?? copyMod.COPY_MAX_ROWS;
+    // `state.rowCount`, which carries `source.rowCount` from the spec (and is
+    // filled from the snapshot summary once the table is open), not
+    // `read.rowCount`: `readOptionsFrom()` produces no such field, so reading
+    // it here ignored a count the publisher had declared.
+    const rows = Number.isFinite(state.rowCount) ? state.rowCount : table?.rowCount?.(state.snapshotId) ?? null;
     if (rows !== null && rows <= maxRows) return {};
     // `viewBbox` and not the raw bounds: a world-wrapping or antimeridian
     // view is no narrowing at all, and a box with w > e would prune every
