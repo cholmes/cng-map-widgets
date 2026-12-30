@@ -540,7 +540,7 @@ export class ImagerySearch {
         onRows: async (rows) => {
           if (stale()) return;
           const batch = rows.map((row) => sceneFromRow(row, profile));
-          scenes.push(...batch);
+          for (const scene of batch) scenes.push(scene); // not push(...batch): a batch is one row group, unbounded
           await query.onScenes?.(batch);
         },
       });

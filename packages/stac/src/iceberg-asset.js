@@ -39,10 +39,20 @@ function icebergField(asset, collection, name) {
   return asset?.[name] ?? collection?.[name];
 }
 
-/** A snapshot id is a decimal string of digits; anything else is not one. */
+/**
+ * A snapshot id is a decimal string of digits; anything else is not one.
+ *
+ * A NUMBER is only accepted when it is a SAFE integer. An Iceberg snapshot id
+ * is 64-bit and a STAC document that went through `JSON.parse` has already
+ * rounded it (`7026158470797148354` -> `7026158470797148000`, AGENTS.md
+ * pitfall 14). Stringifying that gives a pin for a snapshot the table does not
+ * have -- `resolveSnapshotId` then silently reads the CURRENT snapshot while
+ * the layer claims to be pinned. Null instead: the same current snapshot,
+ * reached honestly, with no false pin on the LayerSpec.
+ */
 function snapshotIdOf(value) {
-  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
-  if (typeof value === 'bigint') return String(value);
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  if (typeof value === 'bigint') return value >= 0n ? String(value) : null;
   return typeof value === 'string' && /^\d+$/.test(value.trim()) ? value.trim() : null;
 }
 

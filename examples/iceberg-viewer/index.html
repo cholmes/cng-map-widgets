@@ -99,8 +99,9 @@
   page must map @cngeo/stac AND the packages it imports (@cngeo/extract-core,
   @cngeo/spec), or the layer fails when it is added rather than at load.
 
-  icebird itself is NOT in this map: @cngeo/stac fetches it from its own
-  pinned esm.sh URLs the first time a table is opened. Nor is proj4, which it
+  icebird itself is NOT in this map: @cngeo/stac imports its own committed
+  bundle (packages/stac/vendor/icebird.js) the first time a table is opened,
+  which shares extract-core's pinned hyparquet. Nor is proj4, which it
   fetches only for a table in a projected CRS -- several of the tables below
   are (EPSG:2263 and EPSG:3566 in US survey feet, EPSG:4269).
 -->

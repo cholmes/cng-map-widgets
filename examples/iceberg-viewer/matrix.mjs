@@ -36,7 +36,7 @@ const port = positional[0] ?? '8131';
 const CATALOG = positional[1] ?? 'https://data.source.coop/portolan-mirrors/iceberg-testbed/catalog.json';
 const only = (flags.find((f) => f.startsWith('--only=')) ?? '').slice('--only='.length).split(',').filter(Boolean);
 const base = `http://localhost:${port}/examples/iceberg-viewer/index.html?verify=1`;
-/** Only the table's own host counts: the basemap, esm.sh and unpkg are the page, not the table. */
+/** Only the table's own host counts: the basemap, jsdelivr and unpkg are the page, not the table. */
 const DATA_HOST = 'https://data.source.coop/';
 const VIEW_TIMEOUT_MS = 180_000;
 

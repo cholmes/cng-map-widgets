@@ -60,7 +60,9 @@ page.on('pageerror', (e) => {
 const network = [];
 page.on('requestfinished', async (request) => {
   const url = request.url();
-  if (!url.startsWith('http://localhost')) {
+  // localhost is the page serving itself and stays out of `network` -- but
+  // the vendored icebird bundle is the one local fetch a check cares about.
+  if (!url.startsWith('http://localhost') || /\/packages\/stac\/vendor\/icebird\.js$/.test(url)) {
     let bytes = 0;
     try {
       bytes = (await request.sizes()).responseBodySize ?? 0;
@@ -620,8 +622,13 @@ try {
     const hostTrouble = (e) => /Failed to load resource: (net::ERR_|the server responded with a status of [45]\d\d)/.test(e);
     const own = consoleErrors.filter((e) => !hostTrouble(e));
     check('no console errors', own.length === 0, own.length ? own.join(' || ').slice(0, 900) : `none of the page's own${consoleErrors.length ? `; ${consoleErrors.length} from a data host (the deliberate 404s above)` : ''}`);
-    const icebird = network.filter((r) => /esm\.sh/.test(r.url));
-    console.log(`\nicebird came from ${icebird.length} esm.sh request(s), ${kb(icebird.reduce((s, r) => s + r.bytes, 0))} in all.`);
+    const esmsh = network.filter((r) => /esm\.sh/.test(r.url));
+    const vendored = network.filter((r) => /\/packages\/stac\/vendor\/icebird\.js$/.test(r.url));
+    check('icebird is the committed vendor bundle: one local request, nothing from esm.sh',
+      vendored.length === 1 && esmsh.length === 0,
+      `${vendored.length} vendor request(s) (${kb(vendored.reduce((s, r) => s + r.bytes, 0))}), ${esmsh.length} esm.sh request(s)`);
+    const hyparquets = [...new Set(network.map((r) => r.url.match(/jsdelivr\.net\/npm\/hyparquet@([\d.]+)\//)?.[1]).filter(Boolean))];
+    check('one hyparquet version on the page', hyparquets.length <= 1, `hyparquet version(s) seen: ${hyparquets.join(', ') || 'none'}`);
   }
 } catch (err) {
   check('the run got to the end', false, String(err?.message ?? err).split('\n')[0].slice(0, 300));

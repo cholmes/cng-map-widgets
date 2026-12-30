@@ -7,7 +7,7 @@
 // VERSION-UNIFICATION NOTE (per task instructions): the design doc's own
 // package.json example pins hyparquet@1.26.0 / hyparquet-compressors@1.1.1
 // (matching portolan-browser's existing pin), but this experiment reuses
-// E1's proven harness pins -- hyparquet@1.33.0 / hyparquet-compressors@1.1.3
+// E1's proven harness pins -- hyparquet@1.34.1 / hyparquet-compressors@1.1.3
 // -- because that is the exact pair E1 benchmarked against (row-group
 // pruning behavior, footer-fetch-size tuning) and the provisional data in
 // this repo. Shipping a different, unbenchmarked pair would be the actual
@@ -17,7 +17,7 @@
 import { CngError } from '@cngeo/spec';
 
 export const CDN = {
-  hyparquet: 'https://cdn.jsdelivr.net/npm/hyparquet@1.33.0/src/index.js',
+  hyparquet: 'https://cdn.jsdelivr.net/npm/hyparquet@1.34.1/src/index.js',
   // hyparquet-compressors' src/index.js has bare imports (fzstd, hysnappy)
   // that only resolve through a bundler -- same issue E1 hit -- so pull
   // its pre-bundled ESM via jsdelivr's +esm endpoint, matching E1's harness.
@@ -32,7 +32,7 @@ export const CDN = {
 // way: `import(CDN.hyparquet)` has a runtime-computed specifier, so no
 // bundler can rewrite it, and the page ends up running a second hyparquet
 // from the network alongside the one the host app already bundles.
-// portolan-browser pins hyparquet@1.26.0; loading 1.33.0 beside it doubles
+// portolan-browser pins hyparquet@1.26.0; loading 1.34.1 beside it doubles
 // the parser and splits the module cache for no benefit.
 //
 // So a host that already has hyparquet may hand its own modules in, once,

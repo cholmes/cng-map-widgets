@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateLayerSpec, CngError } from '@cngeo/spec';
 import { createIcebergModel, icebergSpecFromTable, icebergStatusOf, snapshotLabel, entriesFromDataTransfer, MAX_LISTED_TABLES } from '../src/iceberg-model.js';
+import { providedIcebergTable } from '../src/renderers/iceberg.js';
 
 // The headless half of IcebergControl: every decision the panel makes, with
 // no DOM and no reader. The manager and the reader are stubs, so what is
@@ -151,7 +152,7 @@ test('one file is "1 file", not "1 files"', () => {
 
 // --- icebergStatusOf -------------------------------------------------------
 
-const baseState = { input: '', status: 'idle', kind: null, tables: [], selected: [], skipped: [], truncated: false, error: null, layers: [], activeId: null, adding: false };
+const baseState = { input: '', status: 'idle', kind: null, tables: [], selected: [], skipped: [], truncated: false, error: null, layers: [], activeId: null };
 
 test('with nothing open, the status line says what can be pasted or dropped', () => {
   assert.match(icebergStatusOf(baseState), /Paste the URL .*or drop one/);
@@ -601,6 +602,135 @@ test('a dropped table folder becomes one table, opened from the dropped files', 
   assert.equal(state.tables[0].rowCount, 87);
   assert.deepEqual(state.tables[0].fields, ['icao'], 'the geometry column is not offered as a property');
   assert.deepEqual(state.selected, [state.tables[0].url]);
+  model.destroy();
+});
+
+/** A dropped-table stand-in whose `close()` can be counted. */
+function droppedTable(name = 'ch-aerodromes') {
+  let closed = 0;
+  return {
+    name,
+    closed: () => closed,
+    table: {
+      rowCount: () => 87,
+      currentSnapshotId: '42',
+      schema: () => ({ geometry: { name: 'geometry', crs: 'OGC:CRS84' }, fields: [{ name: 'icao' }, { name: 'geometry', crs: 'OGC:CRS84' }] }),
+      close: () => {
+        closed += 1;
+      },
+    },
+  };
+}
+
+function dropModel(manager, opened, extra = {}) {
+  return createIcebergModel({
+    manager,
+    classifyLocal: async () => ({ kind: 'table-folder', metadata: { path: `${opened.name}/metadata/v1.metadata.json` }, chose: 'version-hint' }),
+    openLocal: async () => ({ metadata: { 'format-version': 3 }, tableUrl: `https://example.org/t/${opened.name}`, resolver: {} }),
+    openTableWith: async () => opened.table,
+    ...extra,
+  });
+}
+
+const oneEntry = () => [{ path: 'ch-aerodromes/metadata/v1.metadata.json', file: fileOf('v1.metadata.json', '{}') }];
+
+// The disposer `provideIcebergTable` returns was discarded, so the open table
+// stayed in the renderer's module-global map for the life of the page --
+// removing the layer released neither it nor the reader behind it.
+test('removing a dropped layer forgets its table and closes it', async () => {
+  const manager = stubManager();
+  const opened = droppedTable();
+  const model = dropModel(manager, opened);
+  await model.drop({ entries: oneEntry() });
+  await model.add();
+
+  const id = manager.added[0].id;
+  assert.equal(providedIcebergTable(manager.added[0].source.ref), opened.table, 'handed to the renderer');
+  assert.equal(opened.closed(), 0);
+
+  manager.remove(id);
+
+  assert.equal(providedIcebergTable(manager.added[0].source.ref), null, 'and forgotten again');
+  assert.equal(opened.closed(), 1);
+  model.destroy();
+});
+
+// A table that was offered and never added is open with nothing holding it.
+test('a dropped table that is never added is closed when the panel moves on', async () => {
+  const manager = stubManager();
+  const opened = droppedTable();
+  const model = dropModel(manager, opened, { resolveInput: async () => ({ kind: 'table', url: URL_A, tables: [table(URL_A)] }) });
+  await model.drop({ entries: oneEntry() });
+  assert.equal(opened.closed(), 0);
+
+  await model.resolve(URL_A); // the reader pastes a URL instead
+  assert.equal(opened.closed(), 1);
+
+  model.destroy();
+});
+
+test('destroy() closes a dropped table that was never added', async () => {
+  const manager = stubManager();
+  const opened = droppedTable();
+  const model = dropModel(manager, opened);
+  await model.drop({ entries: oneEntry() });
+  model.destroy();
+  assert.equal(opened.closed(), 1);
+});
+
+// A catalog walk still running when a folder is dropped used to land on top of
+// the dropped table: the panel then offered tables from a URL nobody had asked
+// about any more.
+test('a drop supersedes a resolve in flight, and a superseded drop writes nothing', async () => {
+  const manager = stubManager();
+  const opened = droppedTable();
+  let release;
+  const model = dropModel(manager, opened, {
+    resolveInput: (input, opts) =>
+      new Promise((resolve, reject) => {
+        opts.signal.addEventListener('abort', () => reject(new CngError('cancelled', 'CANCELLED', {})));
+        release = () => resolve({ kind: 'catalog', url: input, tables: [table(URL_A, { title: 'STALE' }), table(URL_B)] });
+      }),
+  });
+  const walking = model.resolve('https://example.org/catalog.json');
+  const dropped = await model.drop({ entries: oneEntry() });
+  release();
+  await walking;
+
+  assert.equal(dropped.kind, 'local');
+  assert.equal(model.state.kind, 'local', 'the walk that was abandoned wrote nothing');
+  assert.equal(model.state.tables.length, 1);
+  assert.equal(model.state.tables[0].local, true);
+  model.destroy();
+});
+
+test('a drop superseded by another drop closes the table it had already opened', async () => {
+  const manager = stubManager();
+  const first = droppedTable('first');
+  const second = droppedTable('second');
+  let release;
+  const model = createIcebergModel({
+    manager,
+    classifyLocal: async () => ({ kind: 'table-folder', metadata: { path: 'x/metadata/v1.metadata.json' }, chose: 'version-hint' }),
+    openLocal: async () => ({ metadata: { 'format-version': 3 }, tableUrl: 'https://example.org/t/x', resolver: {} }),
+    openTableWith: () => {
+      if (!release) {
+        return new Promise((resolve) => {
+          release = () => resolve(first.table);
+        });
+      }
+      return Promise.resolve(second.table);
+    },
+  });
+  const slow = model.drop({ entries: oneEntry() });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const fast = await model.drop({ entries: oneEntry() });
+  release();
+  await slow;
+
+  assert.equal(fast.tables.length, 1);
+  assert.equal(first.closed(), 1, 'the superseded drop closed what it had opened');
+  assert.equal(second.closed(), 0);
   model.destroy();
 });
 

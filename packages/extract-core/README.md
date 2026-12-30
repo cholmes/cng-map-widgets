@@ -1471,7 +1471,7 @@ setHyparquetModules({ hyparquet, compressors, writer });   // once, before the f
 ```
 
 `writer` is only needed for GeoParquet output. `clearHyparquetModules()`
-restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.33.0`,
+restores the CDN path. Pinned versions in `src/cdn.js`: `hyparquet@1.34.1`,
 `hyparquet-compressors@1.1.3`, `hyparquet-writer@0.18.0`.
 
 Inside a bundler this is not optional hygiene: `import(CDN.hyparquet)` is a

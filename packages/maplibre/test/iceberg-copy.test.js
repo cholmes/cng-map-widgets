@@ -162,25 +162,26 @@ test('the first fill is sized to the table: the whole of a small one, the view o
   assert.deepEqual(big.reads[0] ? Object.keys(big.reads[0]).includes('snapshotId') : false, true);
 });
 
-test("with no maxRows of its own the first fill is sized by the ENGINE's rail, not by Infinity", async () => {
-  // `copy: true` names no rail, and the rail that will really be applied is
-  // `fillWorkingCopy`'s `COPY_MAX_ROWS`. Comparing against `Infinity` instead
-  // made every table with a known row count -- 58 million included -- take
-  // the whole-table branch, which is the outcome the sizing exists to avoid.
-  fakeReader();
+// `copy: true` is the common case, and `copyOptionsFrom(true)` is `{}` -- so
+// reading the rail as "no rail" turned the rule above OFF for exactly the
+// spec a panel writes: a 58-million-row table was copied whole.
+test('`copy: true` is bounded by the engine\'s own row rail, not by nothing', async () => {
+  const reader = fakeReader();
   const map = mapWithBounds([-5, 45, 5, 48]);
-  const stack = manager(map);
-  await stack.add({ ...spec({ copy: true, rowCount: COPY_MAX_ROWS + 1 }), id: 'fires' });
-  const state = stack.handle('fires').state;
-  assert.ok(state.definition.area, "one row over the engine's rail does not fit");
-  assert.deepEqual(state.definition.area.bbox, [-5, 45, 5, 48]);
+  const m = manager(map);
+  await m.add(spec({ copy: true, rowCount: engine.COPY_MAX_ROWS + 1 }));
 
-  // And one row under it still does.
+  const state = m.handle('dams').state;
+  assert.ok(state.definition.area, 'over the engine rail: the copy is of the view');
+  assert.deepEqual(state.definition.area.bbox, [-5, 45, 5, 48]);
+  assert.equal(reader.reads.length, 1);
+
+  // And a table UNDER that rail is still taken whole.
   clearIcebergModules();
   fakeReader();
-  const stack2 = manager(mapWithBounds([-5, 45, 5, 48]));
-  await stack2.add({ ...spec({ copy: true, rowCount: COPY_MAX_ROWS - 1 }), id: 'small' });
-  assert.equal(stack2.handle('small').state.definition.area, null, 'it fits, so no box');
+  const m2 = manager(mapWithBounds([-5, 45, 5, 48]));
+  await m2.add({ ...spec({ copy: true, rowCount: 20000 }), id: 'small' });
+  assert.equal(m2.handle('small').state.definition.area, null);
 });
 
 test("the spec's own rowCount decides the first fill when the table publishes none", async () => {
@@ -380,6 +381,39 @@ test('setFollowView(false) shows everything held, without reading anything again
   assert.equal(map.listenerCount('moveend'), 1);
 });
 
+// Every row held is drawn wherever the map is, so a pan cannot change which
+// features are on the map: re-querying the copy and handing MapLibre an
+// identical FeatureCollection -- over every row, on every moveend -- bought a
+// reader nothing but the coverage string, which is one cheap test.
+test('a pan with followView false redraws nothing: only the coverage is recomputed', async () => {
+  const reader = fakeReader();
+  const map = mapWithBounds();
+  const m = manager(map);
+  await m.add(spec());
+  const session = m.handle('dams');
+  await session.setFollowView(false);
+
+  const source = map.getSource(SOURCE_ID);
+  let draws = 0;
+  source.setData = (data) => {
+    source.data = data;
+    draws += 1;
+  };
+  const before = drawnIds(map).sort();
+
+  map.lookAt([4, 43, 6, 45]);
+  map.fire('moveend');
+  map.lookAt([-5, 44, 5, 46]);
+  map.fire('moveend');
+  await settle();
+
+  assert.equal(draws, 0, 'the same features cannot need redrawing');
+  assert.deepEqual(drawnIds(map).sort(), before);
+  assert.equal(session.state.view.count, 4, 'still everything held');
+  assert.equal(reader.reads.length, 1);
+  assert.equal(reader.tableReads.length, 0);
+});
+
 // --- local filter and sort -------------------------------------------------
 
 test('setConditions filters the copy locally, exactly, and reads nothing', async () => {
@@ -441,6 +475,10 @@ test('setConditions on a layer with no copy is refused, not recorded', async () 
   await m.add({ ...spec(), source: { url: URL_A } });
   assert.throws(() => m.handle('dams').setConditions([{ column: 'score', kind: 'number', op: 'gte', value: '2' }]), (err) => err.code === 'COPY_INVALID' && err.retryable === false);
   assert.throws(() => m.handle('dams').updateCopy({}), (err) => err.code === 'COPY_INVALID');
+  // Same rule, same reason: a sort recorded on a layer with no copy was shown
+  // by the panel and applied to nothing.
+  assert.throws(() => m.handle('dams').setSort({ column: 'score', direction: 'desc' }), (err) => err.code === 'COPY_INVALID' && err.retryable === false);
+  assert.equal(m.handle('dams').state.sort, null);
 });
 
 // --- refilling -------------------------------------------------------------
@@ -536,6 +574,11 @@ test('copyNote states the scope, not just the count', () => {
   assert.match(copyNote(sample, { count: 18, bounds: null }, 'partial'), /a sample, not the whole table/);
   assert.match(copyNote(sample, { count: 0, bounds: null }, 'outside'), /outside the 5,000 rows that were read/);
   assert.equal(copyNote(null), null);
+  // `partial` is the half-truth worth saying out loud, and the model's own
+  // sentence has always said it: the note said nothing, so the layer panel and
+  // the Iceberg panel disagreed about the same layer.
+  assert.match(copyNote({ ...base, scope: 'subset' }, { count: 18, bounds: null }, 'partial'), /reaches past what was read/);
+  assert.doesNotMatch(copyNote({ ...base, scope: 'subset' }, { count: 18, bounds: null }, 'inside'), /reaches past/);
 });
 
 test('copyStatusOf distinguishes the whole table, an area and a sample', () => {

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ICEBIRD_PATCHES,
+  MAX_INFLATED_BYTES,
   SHORT_READ_RETRIES,
   avroDeflateToNull,
   avroSafeResolver,
@@ -198,6 +199,41 @@ test('avroDeflateToNull: a large metadata value does not overflow the stack', as
   const read = readAvro(await avroDeflateToNull(file));
   assert.equal(read.codec, 'null');
   assert.equal(read.schema.length, 200_000);
+});
+
+// A .avro file is bytes from the network, and nothing proves they came from
+// an Iceberg writer. These three cases are what a HOSTILE one can say.
+
+test('avroDeflateToNull: a block header that walks backwards is refused, not looped on', async () => {
+  // `records` and `size` are zig-zag varints read out of the file. A negative
+  // `size` moves the offset BACKWARD, which is an endless loop appending an
+  // endless list of blocks until the tab dies.
+  const header = [AVRO_MAGIC, Uint8Array.from(encodeLong(1)),
+    Uint8Array.from(encodeLong('avro.codec'.length)), utf8.encode('avro.codec'),
+    Uint8Array.from(encodeLong('deflate'.length)), utf8.encode('deflate'),
+    Uint8Array.from([0]), SYNC];
+  const data = await deflateRaw(utf8.encode('hello'));
+
+  const negativeSize = concat([...header, Uint8Array.from(encodeLong(1)), Uint8Array.from(encodeLong(-8)), data, SYNC]);
+  await assert.rejects(() => avroDeflateToNull(negativeSize), /out of range/);
+
+  const negativeRecords = concat([...header, Uint8Array.from(encodeLong(-3)), Uint8Array.from(encodeLong(data.length)), data, SYNC]);
+  await assert.rejects(() => avroDeflateToNull(negativeRecords), /out of range/);
+
+  const overshoots = concat([...header, Uint8Array.from(encodeLong(1)), Uint8Array.from(encodeLong(data.length + 4096)), data, SYNC]);
+  await assert.rejects(() => avroDeflateToNull(overshoots), /out of range/);
+});
+
+test('avroDeflateToNull: a deflate bomb is stopped at the inflated-bytes limit', async () => {
+  // A few KB of zeros inflate to hundreds of MB, and the whole rewritten file
+  // is held in memory. No real manifest comes anywhere near the cap.
+  const bomb = await deflateRaw(new Uint8Array(MAX_INFLATED_BYTES + 1024 * 1024));
+  assert.ok(bomb.length < 1024 * 1024, 'the point: the compressed form is tiny');
+  const file = await avroFile({ codec: 'deflate', payloads: [bomb], compress: false });
+  await assert.rejects(
+    () => avroDeflateToNull(file),
+    (err) => /limit/.test(err.message) && err.message.includes(String(MAX_INFLATED_BYTES)),
+  );
 });
 
 test('avroSafeResolver: an .avro path is read in full, and the length hint is ignored', async () => {

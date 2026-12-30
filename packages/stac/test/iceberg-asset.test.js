@@ -136,6 +136,13 @@ for (const [name, value, expected] of [
   ['a float', 1.5, null],
   ['null', null, null],
   ['a negative string', '-5', null],
+  ['a negative number', -1, null],
+  // The one that matters: a 64-bit id a JSON.parse already rounded. It IS an
+  // integer, and it is not the table's snapshot -- stringifying it pins the
+  // layer to a snapshot nothing has, which `resolveSnapshotId` then silently
+  // swaps for the current one while the spec claims a pin.
+  ['an integer past the safe range', 7026158470797148354, null],
+  ['a BigInt past the safe range', 7026158470797148354n, '7026158470797148354'],
 ]) {
   test(`icebergAssetOf: a snapshot id given as ${name}`, () => {
     // 64-bit ids do not survive a JSON round trip as doubles, so the id is
