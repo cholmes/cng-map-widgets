@@ -123,9 +123,10 @@ export { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, in
 export { queryRows, describeDataset } from './query.js';
 // The working copy: rows already paid for, held in memory, so that
 // filtering, sorting and narrowing the extent are local, instant and exact.
-// A format fills one by providing a `CopySource`; on the GeoParquet path
-// that is `queryRows`' existing `onRows`, and on the Iceberg path it is
-// `@cngeo/stac`'s `icebergCopySource`.
+// A format fills one by providing a `CopySource`. One ships today:
+// `@cngeo/stac`'s `icebergCopySource`, on the Iceberg path. A GeoParquet
+// source would be built the same way, over `queryRows`' existing `onRows`
+// seam -- there is no such implementor yet.
 export {
   COPY_BYTES,
   COPY_MAX_BYTES,

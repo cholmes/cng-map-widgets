@@ -273,10 +273,11 @@ export async function classifyLocalDrop(entries, options = {}) {
     }
     if (signal?.aborted) throw cancelled();
     // `text` travels WITH `doc`: a 64-bit snapshot id does not survive
-    // `JSON.parse` (AGENTS.md pitfall 14), so the reader needs the document's
+    // `JSON.parse` (AGENTS.md pitfall 14), so a reader needs the document's
     // own bytes to parse it through icebird's BigInt-preserving parser. The
     // by-name path reads the text for exactly this reason; a document
-    // recognised by its contents instead must not quietly skip it.
+    // recognised by its CONTENTS instead must not quietly skip it, or a
+    // dropped `table.json` time-travels to a snapshot id that was rounded.
     if (looksLikeTableMetadata(doc)) return { kind: 'metadata-file', metadata: only, chose: 'contents', doc, text };
 
     // iceberg-input.js is this module's sibling for URLs and STAC documents.
@@ -287,14 +288,16 @@ export async function classifyLocalDrop(entries, options = {}) {
       // A plain string -- 'table' | 'collection' | 'catalog' | 'rest-config'
       // | null -- not an object with a `kind`. Testing `seen?.kind` made
       // every branch here unreachable, so a document only this classifier
-      // recognises was reported as "neither table metadata nor STAC".
+      // recognises (a STAC 1.0 collection with no `type`, a REST config) fell
+      // through to the shape test below and was reported as "neither table
+      // metadata nor a STAC document".
       const seen = classifyIcebergDocument?.(doc);
       if (seen === 'table') return { kind: 'metadata-file', metadata: only, chose: 'contents', doc, text };
       if (seen === 'collection' || seen === 'catalog') return { kind: 'stac', doc: only, stac: seen, parsed: doc };
       if (seen === 'rest-config') {
         // Recognised, and still not openable from a drop: resolving a REST
-        // catalog means walking it from the endpoint this document came
-        // from, and a dropped file carries no URL to walk from.
+        // catalog means walking it from the endpoint this document came from,
+        // and a dropped copy carries no URL to walk from.
         return {
           kind: 'unknown',
           reason: `"${only.path}" is an Iceberg REST catalog's config document, which has to be opened by its URL — a dropped copy carries no endpoint to read the catalog from.`,
@@ -335,7 +338,13 @@ export function rangeFetchResolver(options = {}) {
       return {
         byteLength: size,
         async slice(start, end) {
-          const last = (end ?? size) - 1;
+          // A zero-length read asks for nothing, and `??` does not catch
+          // `end: 0` -- `bytes=0--1` is a malformed range a store answers 416
+          // to, which surfaced as ICEBERG_READ_FAILED on a table that asked
+          // for an empty slice. Answer it here instead of over the network.
+          const stop = end ?? size;
+          if (stop <= start) return new ArrayBuffer(0);
+          const last = stop - 1;
           const response = await fetchImpl(path, { headers: { Range: `bytes=${start}-${last}` }, cache: 'no-store' });
           if (!response.ok) {
             throw new CngError(`HTTP ${response.status} reading ${path}`, 'ICEBERG_READ_FAILED', { context: { url: path, status: response.status } });
@@ -435,11 +444,31 @@ export async function localIcebergSource(input, options = {}) {
   const recorded = [...(metadata.snapshots ?? []).map((s) => s?.['manifest-list']).filter((p) => typeof p === 'string')];
   /** @type {string[]} */
   const unreadable = [];
+  /** @type {Array<{path: string, candidates: string[]}>} */
+  const ambiguousRecorded = [];
   for (const path of recorded) {
     const scheme = schemeOf(path);
     if (FETCHABLE.has(scheme)) continue;
-    if (matchBySuffix(path, index)?.entry) continue;
+    const match = matchBySuffix(path, index);
+    if (match?.entry) continue;
+    // A path that matched SEVERAL dropped files is the opposite complaint
+    // from one that matched none: the files are there, twice over. Reporting
+    // it as "not in what was dropped" sent a reader to drop more files, which
+    // is exactly the wrong move -- the resolver's own branch below already
+    // words this case correctly, and so does this one now.
+    if (match?.ambiguous) {
+      ambiguousRecorded.push({ path, candidates: match.ambiguous.map((e) => e.path) });
+      continue;
+    }
     unreadable.push(path);
+  }
+  if (ambiguousRecorded.length) {
+    const first = ambiguousRecorded[0];
+    throw new CngError(
+      `Two or more dropped files could be "${first.path}" (${first.candidates.slice(0, 3).join(', ')}). Drop one table folder at a time.`,
+      'ICEBERG_LOCAL_PATHS',
+      { retryable: false, context: { path: first.path, candidates: first.candidates.slice(0, 5), files: entries.length } },
+    );
   }
   if (unreadable.length) {
     const scheme = schemeOf(unreadable[0]) || 'a relative path';

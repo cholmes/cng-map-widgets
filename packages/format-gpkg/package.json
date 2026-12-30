@@ -35,7 +35,7 @@
   "devDependencies": {
     "sql.js": "1.13.0",
     "@cngeo/extract-core": "0.5.0",
-    "hyparquet": "1.33.0",
+    "hyparquet": "1.34.1",
     "hyparquet-compressors": "1.1.3"
   },
   "publishConfig": {

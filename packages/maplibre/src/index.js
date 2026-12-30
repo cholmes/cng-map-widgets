@@ -59,7 +59,7 @@ export { IcebergControl } from './iceberg-control.js';
 export { createIcebergModel, icebergSpecFromTable, snapshotLabel, icebergStatusOf, copyStatusOf, entriesFromDataTransfer } from './iceberg-model.js';
 export { icebergAddProvider } from './add-providers.js';
 export { loadIcebergReader, loadCopyEngine, loadIcebergCopy, setIcebergModules, setCopyEngineModules, clearIcebergModules, ICEBERG_REQUIRED_EXPORTS, ICEBERG_COPY_EXPORTS, COPY_ENGINE_EXPORTS } from './iceberg-loader.js';
-export { icebergRenderer, provideIcebergTable, providedIcebergTable, viewBbox, readOptionsFrom, copyOptionsFrom, sampleNote, copyNote, featureFromCopyRow, COPY_SCOPES, COPY_COVERAGE, DEFAULT_MAX_FEATURES, VIEW_DEBOUNCE_MS } from './renderers/iceberg.js';
+export { icebergRenderer, provideIcebergTable, providedIcebergTable, viewBbox, readOptionsFrom, copyOptionsFrom, sampleNote, copyNote, featureFromCopyRow, COPY_SCOPES, COPY_COVERAGE, DEFAULT_MAX_FEATURES, VIEW_DEBOUNCE_MS, DRAW_THROTTLE_MS } from './renderers/iceberg.js';
 export { createTimelineModel, timelineStatusOf, presetsFor, inputsFor, selectionTotal, notLoadedBuckets } from './timeline-model.js';
 export { createBasemapModel, basemapStatusOf, PORTOLAN_BASEMAPS } from './basemap-model.js';
 export { BasemapControl } from './basemap-control.js';

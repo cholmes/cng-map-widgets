@@ -316,6 +316,50 @@ test('the byte rail stops the read, keeps the first batch whatever its size, and
   assert.equal(source.seen.length, 1);
 });
 
+test('a read that ended ON a rail, having read the table out, is complete and not a sample', async () => {
+  // `bytes >= budget` and `rows >= maxRows` are `>=` so the NEXT batch is
+  // never fetched -- which means a table of exactly `maxRows` rows, read to
+  // its last row, tripped them. The copy then held every row the table has
+  // and reported `complete: false`, scope `sample`, "stopped at the row
+  // limit". The source's own answer (it reached the end) wins over a rail
+  // that was merely touched.
+  const rows = Array.from({ length: 10 }, (_, i) => ({ id: i }));
+  const source = {
+    id: 'exhausted',
+    async describe() {
+      return { columns: COLUMNS, geometryColumn: 'geometry', crs: 'OGC:CRS84', totalRows: 10, totalRowsExact: true };
+    },
+    async read(req) {
+      await req.onBatch({ rows, geometries: rows.map((_, i) => point(i / 10, 0)) });
+      // The reader read the table out: its own limit was never reached.
+      return { complete: true, cursor: null, totalRows: 10, totalRowsExact: true };
+    },
+  };
+  const { copy } = await fillWorkingCopy(source, createCopyDefinition(), { maxRows: 10 });
+  assert.equal(copy.rows.length, 10);
+  assert.equal(copy.provenance.complete, true);
+  assert.equal(copy.provenance.scope, SCOPE_ENTIRE);
+  assert.equal(copy.provenance.rowLimited, false, 'a rail reached is not a rail that stopped anything');
+  assert.match(copy.provenance.reason, /every row of the table/);
+});
+
+test('a read the source itself cut short still reports the rail, whatever it claims', async () => {
+  const rows = Array.from({ length: 10 }, (_, i) => ({ id: i }));
+  const source = {
+    id: 'truncating',
+    async describe() {
+      return { columns: COLUMNS, geometryColumn: 'geometry', crs: 'OGC:CRS84', totalRows: 1000, totalRowsExact: true };
+    },
+    async read(req) {
+      await req.onBatch({ rows, geometries: rows.map(() => null) });
+      return { complete: true, rowLimited: true, cursor: null, totalRows: 1000, totalRowsExact: true };
+    },
+  };
+  const { copy } = await fillWorkingCopy(source, createCopyDefinition(), { maxRows: 10 });
+  assert.equal(copy.provenance.complete, false, 'a source that hit its own limit did not finish, whatever `complete` says');
+  assert.equal(copy.provenance.rowLimited, true);
+});
+
 test('a read that nothing stopped is complete, and an empty definition makes it the entire table', async () => {
   const source = sourceOf([{ rows: [{ id: 1 }, { id: 2 }], geometries: [point(1, 1), point(2, 2)] }], {
     totalRows: 2,
@@ -457,6 +501,45 @@ test('coversBbox: the view a copy was READ for is covered by it, edges and all',
   assert.equal(coversBbox(copy, [-111.855, 40.565, -111.845, 40.575]), COVERS_INSIDE, 'and anything within it');
   assert.equal(coversBbox(copy, [-111.85, 40.57, -111.8, 40.6]), COVERS_PARTIAL, 'a box reaching past the edge is still partial');
   assert.equal(coversBbox(copy, [-100, 30, -99, 31]), COVERS_OUTSIDE);
+});
+
+test('coversBbox: a filter geometry that is not a polygon is answered, not thrown at', () => {
+  // `pointInGeometry` answers for a GeometryCollection, so the corner test
+  // passed and the vertex scan then walked `geometry.coordinates`, which a
+  // collection does not have: `for (const ring of undefined)`. A filter
+  // geometry is entitled to be one, and this is reachable from `coversBbox`.
+  const area = boxArea(0, 0, 10, 10);
+  const collection = {
+    ...area,
+    filterGeometry: {
+      type: 'GeometryCollection',
+      geometries: [{ type: 'Polygon', coordinates: [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]] }],
+    },
+  };
+  const copy = copyOf([{ id: 1 }], [point(5, 5)], {
+    definition: createCopyDefinition({ area: collection }),
+    provenance: createProvenance({ complete: true, scope: SCOPE_SUBSET, rows: 1 }),
+  });
+  assert.equal(coversBbox(copy, [2, 2, 3, 3]), COVERS_PARTIAL, 'the conservative answer, not an exception');
+  assert.equal(coversBbox(copy, [20, 20, 30, 30]), COVERS_OUTSIDE, 'and outside still needs no polygon');
+});
+
+test('coversBbox: an antimeridian-wrapped question box is split, never mis-answered', () => {
+  // `Area.bbox` keeps the SIGNED form (`w > e`); every comparison here is
+  // unsigned, and `a[0] <= b[2] && a[2] >= b[0]` is simply false for a
+  // wrapped box -- so a box spanning the Pacific over a copy of Fiji came
+  // back OUTSIDE, which is as much of a promise as INSIDE is.
+  const whole = copyOf([{ id: 1 }], [point(179, -17)], {
+    provenance: createProvenance({ complete: true, scope: SCOPE_ENTIRE, rows: 1 }),
+  });
+  assert.equal(coversBbox(whole, [170, -20, -170, -10]), COVERS_INSIDE, 'a copy of the whole table covers both halves');
+
+  const fiji = copyOf([{ id: 1 }], [point(179, -17)], {
+    definition: createCopyDefinition({ area: boxArea(177, -19, 180, -16) }),
+    provenance: createProvenance({ complete: true, scope: SCOPE_SUBSET, rows: 1 }),
+  });
+  assert.equal(coversBbox(fiji, [178, -18, -178, -17]), COVERS_PARTIAL, 'the east half is outside the copy, so this is partial, not outside');
+  assert.equal(coversBbox(fiji, [120, 10, -120, 20]), COVERS_OUTSIDE, 'and a wrapped box nowhere near it is still outside');
 });
 
 test('the coverage ladder, including the incomplete copy that must not promise INSIDE', () => {

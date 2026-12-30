@@ -278,6 +278,31 @@ function tableRootOf(url) {
 }
 
 /**
+ * Run `work`, and if it refuses with `ICEBERG_METADATA_NOT_FOUND` carrying no
+ * `tried` list of its own, add the one this resolution has built.
+ *
+ * `walkIcebergRest` is a public function in its own right, so it cannot know
+ * what was tried before it was called -- but `context.tried` is documented
+ * (AGENTS.md: "a failure says what was tried"), and a REST walk that fails at
+ * `/v1/namespaces` used to drop every attempt that led there, which is most
+ * of what a reader needs to see.
+ * @template T
+ * @param {{url: string, outcome: string}[]} tried
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+async function withTried(tried, work) {
+  try {
+    return await work();
+  } catch (err) {
+    if (err?.code === 'ICEBERG_METADATA_NOT_FOUND' && isObject(err.context) && !Array.isArray(err.context.tried)) {
+      err.context.tried = [...tried, { url: err.context.url ?? '', outcome: 'the REST catalog could not be listed' }];
+    }
+    throw err;
+  }
+}
+
+/**
  * Resolve whatever a reader pasted, dropped or linked into Iceberg tables.
  *
  * @param {string|{ url?: string, document?: object }} input A URL, or a document already parsed
@@ -333,7 +358,7 @@ export async function resolveIcebergInput(input, options = {}) {
   }
 
   if (kind === 'rest-config') {
-    const walked = await walkIcebergRest(document, { ...options, fetch: fetchImpl, baseUrl: url });
+    const walked = await withTried(tried, () => walkIcebergRest(document, { ...options, fetch: fetchImpl, baseUrl: url }));
     return { kind: 'rest-catalog', url, title: restTitleOf(url), ...walked };
   }
 
@@ -360,7 +385,7 @@ export async function resolveIcebergInput(input, options = {}) {
   const configShape = config.ok ? classifyIcebergDocument(config.document) : null;
   tried.push({ url: configUrl, outcome: config.ok ? (configShape ?? 'JSON of no known shape') : config.reason });
   if (configShape === 'rest-config') {
-    const walked = await walkIcebergRest(config.document, { ...options, fetch: fetchImpl, baseUrl: configUrl });
+    const walked = await withTried(tried, () => walkIcebergRest(config.document, { ...options, fetch: fetchImpl, baseUrl: configUrl }));
     return { kind: 'rest-catalog', url: configUrl, title: restTitleOf(configUrl), ...walked };
   }
 

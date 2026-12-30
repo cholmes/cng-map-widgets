@@ -44,6 +44,18 @@ export const DEFAULT_MAX_FEATURES = 5000;
 export const VIEW_DEBOUNCE_MS = 400;
 
 /**
+ * How often a read in flight may redraw what it has so far.
+ *
+ * Every mid-stream draw hands MapLibre the WHOLE growing FeatureCollection,
+ * which it re-serializes and re-indexes: drawing on every batch is quadratic
+ * in the features read, and a table of many small files spent more time
+ * re-indexing than reading. The progressive draw is there so a long read does
+ * not look broken, which one frame every so often serves just as well. The
+ * final draw -- the result itself -- is never throttled.
+ */
+export const DRAW_THROTTLE_MS = 200;
+
+/**
  * `working-copy.js`'s scope words. Repeated here rather than imported,
  * because the copy engine arrives lazily (see `iceberg-loader.js`) and these
  * are the values that come back ON the provenance object -- so a note can be
@@ -99,6 +111,9 @@ function crsDefinitions() {
   return out;
 }
 
+/** Longitude folded back into [-180, 180]. */
+const wrapLon = (lon) => ((((lon + 180) % 360) + 360) % 360) - 180;
+
 /** `[w, s, e, n]` of what the map shows, clamped to the world. */
 export function viewBbox(map) {
   const bounds = map.getBounds?.();
@@ -108,10 +123,24 @@ export function viewBbox(map) {
   const s = bounds.getSouth();
   const n = bounds.getNorth();
   if (![w, s, e, n].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  const everywhere = [-180, Math.max(-90, s), 180, Math.min(90, n)];
   // A world-wrapping view (zoomed out past one world, or across the
   // antimeridian) is no narrowing at all, and a box with w > e would prune
   // every file. Read everywhere instead and let the limit bound it.
-  if (e - w >= 360 || w > e) return [-180, Math.max(-90, s), 180, Math.min(90, n)];
+  if (e - w >= 360 || w > e) return everywhere;
+  // Panning past the antimeridian leaves MapLibre's bounds ORDERED and out of
+  // range -- west 170, east 190 for a view straddling 180 -- which passes both
+  // guards above and used to be clamped to [170, 180]: half the view silently
+  // dropped, the features in the other half never read, and the result still
+  // reported `complete`. Wrap into range first, exactly as `areaFromBounds`
+  // does on the copy path, so the two agree; a wrapped box that crosses the
+  // antimeridian is then the "no narrowing" case above.
+  if (w < -180 || e > 180) {
+    const west = wrapLon(w);
+    const east = wrapLon(e) === -180 ? 180 : wrapLon(e);
+    if (west > east) return everywhere;
+    return [west, Math.max(-90, s), east, Math.min(90, n)];
+  }
   return [Math.max(-180, w), Math.max(-90, s), Math.min(180, e), Math.min(90, n)];
 }
 
@@ -225,20 +254,25 @@ export function copyNote(provenance, view, coverage) {
   if (coverage === COPY_COVERAGE.OUTSIDE) {
     return `This view is outside the ${held} rows that were read — move back, or refresh to read here.`;
   }
+  // A view that reaches PAST what was read is the half-truth worth saying out
+  // loud: what is drawn is real, and there is more where the view goes that
+  // this copy does not hold. The model's own `copyStatusOf` has always said
+  // it; this note said nothing, so the panel and the layer list disagreed.
+  const past = coverage === COPY_COVERAGE.PARTIAL ? ' The view reaches past what was read — refresh to read it.' : '';
   if (provenance.scope === COPY_SCOPES.SAMPLE) {
     const reason = provenance.reason ?? `the first ${held} rows`;
-    return `${reason} — a sample, not the whole table${tail}.`;
+    return `${reason} — a sample, not the whole table${tail}.${past}`;
   }
   if (!provenance.complete) {
     // Bounded by an area AND cut short: the boundary is on the map, but what
     // is inside it is still not all of it.
     const reason = provenance.reason ?? `${held} rows`;
-    return `${reason} — not everything in this area was read${tail}.`;
+    return `${reason} — not everything in this area was read${tail}.${past}`;
   }
   if (provenance.scope === COPY_SCOPES.ENTIRE) {
-    return `The whole table: ${held} rows, held locally${tail}.`;
+    return `The whole table: ${held} rows, held locally${tail}.${past}`;
   }
-  return `Every row the filter selects: ${held}, held locally${tail}.`;
+  return `Every row the filter selects: ${held}, held locally${tail}.${past}`;
 }
 
 /** @param {import('../layer-manager.js').RendererContext} ctx */
@@ -260,11 +294,15 @@ export function icebergRenderer(ctx) {
   let table = null;
   /** @type {AbortController|null} */
   let reading = null;
+  /** The one in-flight `open()`, shared by every caller. @type {Promise<any>|null} */
+  let opening = null;
   let timer = null;
   let destroyed = false;
   let onMoveEnd = null;
   /** Has a read ever landed? What makes a basemap change free. */
   let loaded = false;
+  /** When the source was last given data, for the progressive draw's throttle. */
+  let lastDraw = 0;
   /** The copy engine + `icebergCopySource`, once loaded. Only on the copy path. */
   let copyMod = null;
   /** The copy itself, once a fill has landed. Null while one is running: the rows of a definition that is no longer current are not an answer to anything. */
@@ -334,10 +372,23 @@ export function icebergRenderer(ctx) {
    * already done, would re-read the table over the network to fill it).
    */
   const setData = (features) => {
+    lastDraw = Date.now();
     const data = { type: 'FeatureCollection', features };
     plan.sources[sourceId].data = data;
     const source = ctx.map.getSource?.(sourceId);
     if (source?.setData) source.setData(data);
+  };
+
+  /**
+   * A mid-stream draw: the same thing, at most once per `DRAW_THROTTLE_MS`.
+   * The features are kept in the caller's growing array either way, so a
+   * skipped draw is only a frame not painted -- the next one, and the final
+   * unthrottled `setData`, carry everything.
+   */
+  const drawProgress = (features) => {
+    if (Date.now() - lastDraw < DRAW_THROTTLE_MS) return false;
+    setData(features);
+    return true;
   };
 
   /**
@@ -354,7 +405,13 @@ export function icebergRenderer(ctx) {
     onMoveEnd = () => {
       if (destroyed) return;
       if (held) {
-        redraw();
+        // A layer that does NOT follow the view draws the same features
+        // wherever the map is, so rebuilding them -- re-querying the copy and
+        // handing MapLibre an identical FeatureCollection -- buys a reader
+        // nothing. Only the coverage sentence is about where the map is
+        // looking, and that is one cheap test.
+        if (state.followView) redraw();
+        else refreshCoverage();
         emit();
         return;
       }
@@ -371,8 +428,44 @@ export function icebergRenderer(ctx) {
     onMoveEnd = null;
   };
 
+  /**
+   * Stop everything this renderer owns. `cancel()` is exactly this, and
+   * `remove()` is this plus the two things only a real removal does.
+   */
+  function teardown() {
+    destroyed = true;
+    clearTimeout(timer);
+    timer = null;
+    reading?.abort();
+    reading = null;
+    opening = null;
+    unwireMoveEnd();
+    if (!localRef) table?.close?.();
+    table = null;
+    held = null;
+  }
+
+  /**
+   * The table, opened once.
+   *
+   * ONE in-flight open, shared: `table` is still null while the first
+   * `openIcebergTable` is in flight, so a `moveend` (or a snapshot change, or
+   * a refresh) during a slow open used to start a second one -- two open
+   * tables of which only the last was ever closed. And a layer removed during
+   * the open closed a `table` that was still null, leaving the one that
+   * resolved afterwards open for ever: so the renderer checks whether it is
+   * still alive before keeping what it opened, and closes it if it is not.
+   */
   async function open() {
     if (table) return table;
+    if (opening) return opening;
+    opening = openTable().finally(() => {
+      opening = null;
+    });
+    return opening;
+  }
+
+  async function openTable() {
     if (spec.source.local === true) {
       const provided = PROVIDED.get(spec.source.ref);
       if (!provided) {
@@ -382,10 +475,19 @@ export function icebergRenderer(ctx) {
           { retryable: false, context: { id: spec.id, ref: spec.source.ref } },
         );
       }
+      if (destroyed) throw new CngError('This Iceberg layer was removed while its table was being opened.', 'CANCELLED', { retryable: false, context: { id: spec.id } });
       table = provided;
     } else {
       const stac = await loadIcebergReader();
-      table = await stac.openIcebergTable(spec.source.url, { crsDefinitions: crsDefinitions() });
+      const opened = await stac.openIcebergTable(spec.source.url, { crsDefinitions: crsDefinitions() });
+      // The layer may have been removed while that was in flight. `teardown()`
+      // closed a `table` that was still null, so closing it here is the only
+      // thing that releases it.
+      if (destroyed) {
+        opened.close?.();
+        throw new CngError('This Iceberg layer was removed while its table was being opened.', 'CANCELLED', { retryable: false, context: { id: spec.id } });
+      }
+      table = opened;
     }
     state.snapshots = table.snapshots;
     state.snapshotId = table.resolveSnapshotId(state.snapshotId);
@@ -400,6 +502,7 @@ export function icebergRenderer(ctx) {
     reading = controller;
     state.status = 'loading';
     state.error = null;
+    lastDraw = 0; // the first batch of a read always draws
     emit();
     try {
       await open();
@@ -429,14 +532,18 @@ export function icebergRenderer(ctx) {
         signal: controller.signal,
         onFeatures: (batch) => {
           if (controller.signal.aborted || destroyed) return;
-          drawn.push(...batch);
-          setData(drawn);
+          for (const f of batch) drawn.push(f); // not push(...batch): a batch can be one whole data file
+          // Throttled: the result's own `setData` below always runs, so
+          // nothing read is ever left undrawn by skipping a frame here.
+          drawProgress(drawn);
           state.progress = { features: drawn.length };
           emit();
         },
       });
-      state.progress = null;
+      // After the staleness check, not before it: a superseded read that
+      // blanked `progress` on its way out wiped the live read's own count.
       if (controller.signal.aborted || destroyed) return;
+      state.progress = null;
       setData(result.features);
       loaded = true;
       const { features: _features, ...rest } = result;
@@ -472,6 +579,23 @@ export function icebergRenderer(ctx) {
    * ---------------------------------------------------------------- */
 
   /**
+   * The row rail this fill is bounded by -- the engine's own default when the
+   * spec names none.
+   *
+   * It was `Infinity`, which quietly turned off the "first fill is sized to
+   * the table" rule for `copy: true` (the common case: `copyOptionsFrom(true)`
+   * is `{}`), so a 58-million-row table that declares its row count was taken
+   * for a copy of the WHOLE table rather than of the view. `fillWorkingCopy`
+   * clamps to `COPY_MAX_ROWS` regardless; reading the same number here is what
+   * makes the decision above agree with it.
+   */
+  function rowRail() {
+    if (copyOptions?.maxRows !== undefined) return copyOptions.maxRows;
+    const engineDefault = copyMod?.COPY_MAX_ROWS;
+    return Number.isFinite(engineDefault) ? engineDefault : Infinity;
+  }
+
+  /**
    * Draw the copy, as the local filter and the view select it, and say
    * exactly what that is.
    *
@@ -503,6 +627,21 @@ export function icebergRenderer(ctx) {
   }
 
   /**
+   * The coverage half of `redraw()`, for a move that cannot change which
+   * features are drawn: a copy-backed layer with `followView` false draws
+   * everything it holds wherever the map is, so the only thing a pan can
+   * change is whether the view has left what was read.
+   */
+  function refreshCoverage() {
+    if (!held || !copyMod) return;
+    const viewed = viewBbox(ctx.map);
+    const coverage = copyMod.coversBbox(held, viewed ?? [-180, -90, 180, 90]);
+    if (coverage === state.coverage) return;
+    state.coverage = coverage;
+    ctx.note(copyNote(held.provenance, state.view, state.coverage) ?? '');
+  }
+
+  /**
    * Fill the copy: the one network action on this path, and after `add()`
    * only a new definition or a new snapshot asks for another.
    *
@@ -518,6 +657,7 @@ export function icebergRenderer(ctx) {
     const stale = () => controller.signal.aborted || destroyed;
     state.status = 'loading';
     state.error = null;
+    lastDraw = 0; // the first batch of a fill always draws
     emit();
     try {
       if (!copyMod) copyMod = await loadIcebergCopy();
@@ -557,10 +697,7 @@ export function icebergRenderer(ctx) {
       held = null;
       state.view = null;
       state.coverage = null;
-      // The engine's own default, NOT `Infinity`: `fillWorkingCopy` falls back
-      // to `COPY_MAX_ROWS` when no `maxRows` is given, so anything else here
-      // would draw rows the copy is never going to hold.
-      const maxRows = copyOptions.maxRows ?? copyMod.COPY_MAX_ROWS;
+      const maxRows = rowRail();
       /** @type {object[]} */
       const drawn = [];
       state.progress = { features: 0, rows: 0, bytes: 0 };
@@ -594,7 +731,10 @@ export function icebergRenderer(ctx) {
                 for (let i = 0; i < Math.min(rows.length, allowance); i++) {
                   drawn.push(featureFromCopyRow(rows[i], geometries[i] ?? null));
                 }
-                setData(drawn);
+                // Throttled, like the read path's: `redraw()` at the end of
+                // the fill is the authority on what is drawn, and it always
+                // runs.
+                drawProgress(drawn);
               }
               return request.onBatch(batch);
             },
@@ -658,18 +798,13 @@ export function icebergRenderer(ctx) {
    * row rail and will still stop on bytes, and say so.
    */
   function firstDefinition() {
-    // `COPY_MAX_ROWS` and not `Infinity`: the rail this compares against has
-    // to be the one the fill will really apply, or every table whose row
-    // count is known at all takes the whole-table branch and spends both
-    // rails on an arbitrary first slice -- the outcome the comment above
-    // says is avoided by copying the view instead.
-    const maxRows = copyOptions.maxRows ?? copyMod.COPY_MAX_ROWS;
-    // `state.rowCount`, which carries `source.rowCount` from the spec (and is
-    // filled from the snapshot summary once the table is open), not
-    // `read.rowCount`: `readOptionsFrom()` produces no such field, so reading
-    // it here ignored a count the publisher had declared.
+    // `state.rowCount` and not `read.rowCount`: `readOptionsFrom` describes a
+    // READ and carries no row count, so asking it for one was always
+    // `undefined` and the spec's own `source.rowCount` was never consulted.
+    // The state carries it -- from the spec at construction, from the snapshot
+    // summary once the table is open.
     const rows = Number.isFinite(state.rowCount) ? state.rowCount : table?.rowCount?.(state.snapshotId) ?? null;
-    if (rows !== null && rows <= maxRows) return {};
+    if (rows !== null && rows <= rowRail()) return {};
     // `viewBbox` and not the raw bounds: a world-wrapping or antimeridian
     // view is no narrowing at all, and a box with w > e would prune every
     // file in the table.
@@ -767,6 +902,17 @@ export function icebergRenderer(ctx) {
      * @param {{ column: string, direction?: 'asc'|'desc' }|null} sort
      */
     setSort(sort) {
+      // Same refusal as `setConditions`, for the same reason and because
+      // AGENTS.md states it as one rule for both: a sort a reader sets on a
+      // layer with no copy was recorded, shown by the panel, and never
+      // applied to anything.
+      if (!copyOptions) {
+        throw new CngError(
+          `"${spec.title}" has no working copy, so it cannot be sorted locally. Add \`copy: true\` to its source.`,
+          'COPY_INVALID',
+          { retryable: false, context: { id: spec.id, field: 'source.copy' } },
+        );
+      }
       state.sort = sort?.column ? { column: sort.column, direction: sort.direction === 'desc' ? 'desc' : 'asc' } : null;
       if (held) {
         redraw();
@@ -810,27 +956,19 @@ export function icebergRenderer(ctx) {
       if (state.followView || copyOptions) wireMoveEnd();
     },
     remove() {
-      destroyed = true;
-      clearTimeout(timer);
-      reading?.abort();
-      unwireMoveEnd();
-      if (!localRef) table?.close?.();
-      table = null;
-      held = null;
+      // Everything `cancel()` tears down, plus the two things only a real
+      // removal does: a cancelled add is still listed (its session may still
+      // be subscribed to, and the manager calls `remove()` after it settles),
+      // and its plan may not be on the map yet.
+      teardown();
       listeners.clear();
       removePlan(ctx.map, plan);
     },
     // Called instead of remove() while the first read is still in flight:
     // the bytes of a table nobody wants any more are bytes spent for nothing.
-    cancel() {
-      destroyed = true;
-      clearTimeout(timer);
-      reading?.abort();
-      unwireMoveEnd();
-      if (!localRef) table?.close?.();
-      table = null;
-      held = null;
-    },
+    // Listeners are deliberately kept -- the manager calls `remove()` once the
+    // abandoned add settles, and that is where they go.
+    cancel: teardown,
     setVisible: (visible) => setPlanVisible(ctx.map, plan, visible),
     setOpacity: (opacity) => setPlanOpacity(ctx.map, plan, opacity),
     styleLayerIds: () => plan.layers.map((l) => l.id),

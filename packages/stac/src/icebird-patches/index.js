@@ -15,7 +15,7 @@ import { verifiedResolver } from './short-reads.js';
 
 export { locationPrefix };
 export { rebasePath, rebasedResolver } from './rebase-location.js';
-export { avroDeflateToNull, hasAvroMagic, avroSafeResolver } from './avro-deflate.js';
+export { avroDeflateToNull, hasAvroMagic, avroSafeResolver, MAX_INFLATED_BYTES } from './avro-deflate.js';
 export { verifiedResolver, SHORT_READ_RETRIES } from './short-reads.js';
 
 /**

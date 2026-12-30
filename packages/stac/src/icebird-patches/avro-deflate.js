@@ -61,10 +61,52 @@ function encodeLong(value) {
   return out;
 }
 
-/** Inflate one raw-deflate block with the platform decoder. @param {Uint8Array} data */
-async function inflateRaw(data) {
+/**
+ * How much one file may inflate to, in total, across every block.
+ *
+ * A deflate block states its COMPRESSED size and nothing about what it
+ * becomes: a few kilobytes of zeros inflate to gigabytes, and the resolver
+ * below holds the whole rewritten file in memory. No real Iceberg manifest
+ * comes near this (the largest measured here is under 2 MB), so the cap is
+ * generous enough to be invisible and small enough to stop a bomb.
+ */
+export const MAX_INFLATED_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Inflate one raw-deflate block with the platform decoder, charging what comes
+ * out against a budget SHARED by every block of the file. The chunks are read
+ * one at a time rather than through `Response.arrayBuffer()` so that the limit
+ * stops the decoder instead of being noticed after it has already allocated.
+ * @param {Uint8Array} data
+ * @param {{ left: number }} budget
+ */
+async function inflateRaw(data, budget) {
   const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const bodyReader = stream.getReader();
+  /** @type {Uint8Array[]} */
+  const chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await bodyReader.read();
+      if (done) break;
+      budget.left -= value.length;
+      if (budget.left < 0) {
+        throw new Error(`avro: deflate blocks inflate to more than the ${MAX_INFLATED_BYTES}-byte limit for one file`);
+      }
+      chunks.push(value);
+      length += value.length;
+    }
+  } finally {
+    bodyReader.cancel().catch(() => {});
+  }
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
 }
 
 /**
@@ -109,8 +151,12 @@ export async function avroDeflateToNull(bytes) {
   const header = [...AVRO_MAGIC, ...encodeLong(entries.length)];
   for (const [key, rawValue] of entries) {
     const value = decoder.decode(key) === 'avro.codec' ? encoder.encode('null') : rawValue;
-    header.push(...encodeLong(key.length), ...key, ...encodeLong(value.length));
-    // Spread would overflow the stack on a large schema value, so push in a loop.
+    // Spread would overflow the stack on a large key or schema value, so push
+    // in a loop for both -- a manifest's `avro.schema` value runs to tens of
+    // kilobytes, and nothing stops a key being as long.
+    header.push(...encodeLong(key.length));
+    for (let i = 0; i < key.length; i++) header.push(key[i]);
+    header.push(...encodeLong(value.length));
     for (let i = 0; i < value.length; i++) header.push(value[i]);
   }
   header.push(0); // end of metadata map
@@ -121,10 +167,19 @@ export async function avroDeflateToNull(bytes) {
   while (reader.offset < bytes.length) {
     const records = readLong(reader);
     const size = readLong(reader);
+    // Both are zig-zag varints read out of the file itself, so a hostile or
+    // truncated .avro can state anything. A negative `size` walks the offset
+    // BACKWARD, which is an endless loop appending endless blocks; a negative
+    // `records` is simply not a count; and a size past the end of the buffer
+    // means the block is not there to inflate.
+    if (records < 0 || size < 0 || reader.offset + size + SYNC_LENGTH > bytes.length) {
+      throw new Error(`avro: block header out of range (records ${records}, size ${size}) at offset ${reader.offset}`);
+    }
     blocks.push({ records, data: bytes.subarray(reader.offset, reader.offset + size) });
     reader.offset += size + SYNC_LENGTH;
   }
-  const inflated = await Promise.all(blocks.map((block) => inflateRaw(block.data)));
+  const budget = { left: MAX_INFLATED_BYTES };
+  const inflated = await Promise.all(blocks.map((block) => inflateRaw(block.data, budget)));
 
   /** @type {Uint8Array[]} */
   const parts = [Uint8Array.from(header), sync];
