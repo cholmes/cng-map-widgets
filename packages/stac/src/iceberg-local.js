@@ -263,8 +263,8 @@ export async function classifyLocalDrop(entries, options = {}) {
   const jsons = entries.filter((e) => /\.json$/i.test(e.path));
   if (jsons.length === 1) {
     const only = jsons[0];
-    let doc;
     let text;
+    let doc;
     try {
       text = await only.file.text();
       doc = JSON.parse(text);
@@ -437,10 +437,11 @@ export async function localIcebergSource(input, options = {}) {
   // Every path the metadata document itself records. Checking these NOW is
   // what turns "a Parquet parser failed on an s3:// URL eight requests later"
   // into one sentence about what was missing from the drop.
-  const recorded = [
-    ...(metadata.snapshots ?? []).map((s) => s?.['manifest-list']).filter((p) => typeof p === 'string'),
-    ...(metadata['metadata-log'] ?? []).map((e) => e?.['metadata-file']).filter((p) => typeof p === 'string'),
-  ];
+  // `metadata-log` is deliberately NOT here. It names the metadata documents
+  // this one superseded, which only a commit writes and no read ever opens:
+  // requiring them refused a table whose every manifest and data file was
+  // present, because the drop did not include its own history.
+  const recorded = [...(metadata.snapshots ?? []).map((s) => s?.['manifest-list']).filter((p) => typeof p === 'string')];
   /** @type {string[]} */
   const unreadable = [];
   /** @type {Array<{path: string, candidates: string[]}>} */

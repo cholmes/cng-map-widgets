@@ -64,7 +64,9 @@ export function icebergSpecFromTable(entry, options = {}) {
     ...(Array.isArray(entry?.fields) && entry.fields.length ? { fields: entry.fields.slice(0, 12) } : {}),
     ...(Number.isFinite(entry?.rowCount) ? { rowCount: entry.rowCount } : {}),
     ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
-    ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
+    // `Infinity` is the documented off-switch for the byte budget and the
+    // spec validator accepts it; only NaN and non-positives are dropped.
+    ...(typeof options.maxBytes === 'number' && !Number.isNaN(options.maxBytes) && options.maxBytes > 0 ? { maxBytes: options.maxBytes } : {}),
     ...(copy ? { copy } : {}),
     ...(options.followView === false ? { followView: false } : {}),
   };

@@ -113,7 +113,14 @@ export class IcebergControl {
     this._off = [];
     this._foundKey = null;
     this._boxes = new Map();
-    /** The error `onError` was last told about, so one failure is reported once. */
+    /**
+     * The last error handed to `onError`, so one failure is reported once.
+     * `_render()` runs on every model emit -- a ticked checkbox, a layer
+     * note, another layer's `moveend` re-read -- and `state.error` stays set
+     * until the next success, so reporting from there unconditionally gave a
+     * host one callback per render for a single bad URL. Cleared on success,
+     * so the same failure recurring later is reported again.
+     */
     this._reportedError = null;
   }
 
@@ -380,7 +387,7 @@ export class IcebergControl {
   _fail(cause) {
     const error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'ICEBERG_NOT_A_TABLE', { cause, retryable: false });
     this._say(error.message, true);
-    this._options.onError?.(error);
+    this._report(error);
   }
 
   _say(message, isError = false) {

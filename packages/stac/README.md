@@ -824,7 +824,10 @@ fc.unusableFields;   // names it HAS that cannot become a property: a map, a str
 
 The order of work, and what each step costs:
 
-1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`, two minutes);
+1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`, two minutes —
+   a memory bound, not a freshness one: an open table reads the metadata
+   document it was opened with, so a commit made since is seen by opening the
+   table again, not by waiting);
 2. every data file whose manifest bbox cannot touch `bbox` is dropped — zero
    requests, and the first thing that makes a large table usable. Measured on
    `snapshots_schema_evolution` against a Hawaii box: 3 of 4 files skipped

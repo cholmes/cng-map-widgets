@@ -1,6 +1,7 @@
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as engine from '@cngeo/extract-core';
+import { COPY_MAX_ROWS } from '@cngeo/extract-core';
 import { LayerManager } from '../src/layer-manager.js';
 import { icebergRenderer, copyOptionsFrom, copyNote, VIEW_DEBOUNCE_MS } from '../src/renderers/iceberg.js';
 import { copyStatusOf, icebergStatusOf } from '../src/iceberg-model.js';
@@ -61,7 +62,7 @@ function fakeReader(options = {}) {
     currentSnapshotId: '300',
     formatVersion: 3,
     resolveSnapshotId: (id) => (id != null && SNAPSHOTS.some((s) => s.id === String(id)) ? String(id) : '300'),
-    rowCount: () => 20000,
+    rowCount: () => (options.tableRowCount === undefined ? 20000 : options.tableRowCount),
     extent: async () => [-180, -90, 180, 90],
     schema: ({ snapshotId } = {}) => ({ schemaId: 0, fields: [...COLUMNS, { name: 'geometry', type: 'geometry', crs: 'OGC:CRS84' }], geometry: { name: 'geometry', crs: 'OGC:CRS84' }, snapshotId }),
     features: async (opts) => {
@@ -181,6 +182,19 @@ test('`copy: true` is bounded by the engine\'s own row rail, not by nothing', as
   const m2 = manager(mapWithBounds([-5, 45, 5, 48]));
   await m2.add({ ...spec({ copy: true, rowCount: 20000 }), id: 'small' });
   assert.equal(m2.handle('small').state.definition.area, null);
+});
+
+test("the spec's own rowCount decides the first fill when the table publishes none", async () => {
+  // `source.rowCount` is what the JSDoc names as the input, but the sizing
+  // read it off `readOptionsFrom()`'s result, which has no such field -- so a
+  // count a publisher had declared was ignored whenever the snapshot summary
+  // carried none, and the table was assumed big.
+  fakeReader({ tableRowCount: null });
+  const stack = manager(mapWithBounds([-5, 45, 5, 48]));
+  await stack.add(spec({ copy: { maxRows: 50000 }, rowCount: 20000 }));
+  const state = stack.handle('dams').state;
+  assert.equal(state.definition.area, null, "the spec said 20,000, which fits the 50,000 rail");
+  assert.equal(state.copy.scope, 'entire');
 });
 
 test('a table that states no row count is assumed big, and the view bounds the copy', async () => {

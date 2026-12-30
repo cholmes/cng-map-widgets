@@ -61,7 +61,18 @@ export const DEFAULT_FEATURE_LIMIT = 5000;
  */
 export const DEFAULT_BYTE_BUDGET = 32 * 1024 * 1024;
 
-/** How long a table's cached metadata and manifest reads stay good. A commit must not stay hidden. */
+/**
+ * How long a snapshot's SPLIT manifest entries stay cached.
+ *
+ * This is a memory bound, not a freshness one, and it cannot reveal a new
+ * commit: `icebergManifests` is called with `this.metadata`, the document read
+ * once when the table was opened, so an expiry here re-walks the same
+ * manifest-list of the same snapshots. The bytes do not even move -- the
+ * resolver caches every `.avro`/`.json` range for the table's lifetime -- so
+ * what an expiry repeats is the parse. An open table is a view of one metadata
+ * document by design; a commit made since is seen by opening it again, which
+ * is what `close()` says too.
+ */
 export const CACHE_TTL_MS = 2 * 60 * 1000;
 
 const digits = /^\d+$/;
@@ -223,7 +234,12 @@ export function boundsToBox(lower, upper) {
  * @param {any} metadata A parquet `FileMetaData`.
  * @param {string} column The geometry column's name, as the TABLE names it.
  * @param {[number, number, number, number]} bbox In the table's own CRS.
- * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number }|null}
+ * @param {{ maxBytes?: number, columns?: string[], allowOverBudget?: boolean,
+ *   maxRows?: number }} [options] `maxRows` is for a read with NO bbox, where
+ *   the rows wanted are the first ones: the walk stops once that many are
+ *   planned, so groups past it are neither charged for nor reported as the
+ *   budget stopping the read.
+ * @returns {{ ranges: Array<[number, number]>, groups: number, groupsTotal: number, bytes: number, budgetStopped: boolean }|null}
  */
 export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   const groups = metadata?.row_groups;
@@ -308,6 +324,9 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
   }
   return { ranges, groups: kept, groupsTotal: groups.length, bytes, budgetStopped };
 }
+
+/** A declared Iceberg type that cannot become a feature property. */
+const NESTED_TYPE = /^(map|struct|list)\b/i;
 
 /**
  * Only scalars become feature properties: a struct or a list would bloat the
@@ -894,7 +913,8 @@ export class IcebergTable {
    * the request allows.
    *
    * The order of work, and what each step costs:
-   *   1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`);
+   *   1. the manifests, once per snapshot (cached for `CACHE_TTL_MS`; see
+   *      there for why that is a memory bound and not a freshness one);
    *   2. drop every data file whose manifest bbox cannot touch `bbox`
    *      -- zero requests, and the one thing that makes a huge table usable;
    *   3. read the surviving files one at a time, in scan order, only the
@@ -950,8 +970,6 @@ export class IcebergTable {
     const requested = (options.fields ?? []).filter((name) => name !== geometry.name);
     const attributes = requested.filter((name) => known.has(name));
     const missingFields = requested.filter((name) => !known.has(name));
-    /** Attribute columns that produced a value on at least one row. */
-    const delivered = new Set();
     /** Columns holding an integer past the safe range: strings for the whole read. */
     const unsafeColumns = new Set();
 
@@ -1044,6 +1062,10 @@ export class IcebergTable {
           const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs, {
             maxBytes: maxBytes === Infinity ? Infinity : Math.max(0, maxBytes - bytesPlanned),
             columns: [geometry.name, ...attributes],
+            // With a bbox, matching rows can be anywhere in the table, so
+            // every group that touches the view is in play. With none, the
+            // rows wanted are the first ones and the walk can stop there.
+            ...(bboxInCrs ? {} : { maxRows: Math.max(0, limit - features.length) }),
             // Only the very first group of the whole read may go over.
             allowOverBudget: bytesPlanned === 0,
             // With no bbox, planning stops once the rows still wanted are
@@ -1149,10 +1171,7 @@ export class IcebergTable {
               const properties = {};
               for (const name of attributes) {
                 const value = toPropertyValue(row[name]);
-                if (value !== undefined) {
-                  properties[name] = value;
-                  delivered.add(name);
-                }
+                if (value !== undefined) properties[name] = value;
               }
               features.push({ type: 'Feature', geometry: shape, properties });
               if (features.length >= limit) break;
@@ -1269,10 +1288,16 @@ export class IcebergTable {
        * value would bloat the source -- but a column that silently vanishes
        * is worse than one that is reported. (The testbed's
        * `osm-airfield-features.source_tags` is a MAP, and used to disappear
-       * without a word.) Empty when nothing was drawn, since nothing can be
-       * said about a column no row was read from.
+       * without a word.)
+       *
+       * Read from the snapshot's DECLARED types, not from whether a value
+       * turned up: an optional scalar column that happens to be NULL on every
+       * row this read touched is perfectly drawable, and saying it "cannot be
+       * drawn (not a number, string or boolean)" is simply wrong. Declared
+       * types are also knowable on a read that drew nothing at all, so this
+       * no longer has to go empty there.
        */
-      unusableFields: features.length ? attributes.filter((name) => !delivered.has(name)) : [],
+      unusableFields: attributes.filter((name) => NESTED_TYPE.test(String(schemaFields.find((f) => f.name === name)?.type ?? ''))),
       hasDeletes,
       /** Requests and bytes THIS call spent (the manifests may have been cached). */
       read: { requests: this._stats.requests - before.requests, bytes: this._stats.bytes - before.bytes },

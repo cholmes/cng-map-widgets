@@ -2187,13 +2187,12 @@ Rules it follows, each of which was a bug first:
 - an `iceberg` LayerSpec carries it as `source.maxBytes`, and
   `IcebergControl` takes `maxBytes`.
 
-`maxBytes: Infinity` turns it off **in the reader call only** —
-`table.features({ maxBytes: Infinity })`. A layer cannot say it: `Infinity`
-does not survive a JSON round trip, so `validateLayerSpec` refuses a
-non-finite `source.maxBytes` outright, and `IcebergControl({ maxBytes })`
-(like `createIcebergModel`) drops a non-finite value silently rather than
-carrying it onto the specs it writes. On those paths pass a very large finite
-number instead. Turn it off at all only where a user cannot be hurt by it.
+`maxBytes: Infinity` turns it off, on every path — `table.features()`, a
+LayerSpec's `source.maxBytes` (`validateLayerSpec` accepts `Infinity` for
+exactly this reason) and `IcebergControl({ maxBytes })`. One caveat:
+`Infinity` does not survive a JSON round trip, so a spec SERIALIZED to JSON
+cannot carry it — a persisted stack needs a very large finite number
+instead. Turn it off at all only where a user cannot be hurt by it.
 
 ### 19. Only scalars become feature properties, and now they say so
 

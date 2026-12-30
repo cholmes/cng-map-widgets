@@ -152,7 +152,10 @@ export function viewBbox(map) {
 export function readOptionsFrom(source) {
   return {
     limit: Number.isFinite(source.maxFeatures) && source.maxFeatures > 0 ? Math.trunc(source.maxFeatures) : DEFAULT_MAX_FEATURES,
-    ...(Number.isFinite(source.maxBytes) && source.maxBytes > 0 ? { maxBytes: source.maxBytes } : {}),
+    // `Infinity` passes through: it is the documented off-switch, and
+    // `features()` reads it as one. Testing only `Number.isFinite` dropped it
+    // here, so a spec that asked for no budget quietly got the default.
+    ...(source.maxBytes === Infinity || (Number.isFinite(source.maxBytes) && source.maxBytes > 0) ? { maxBytes: source.maxBytes } : {}),
     fields: Array.isArray(source.fields) ? source.fields.filter((f) => typeof f === 'string') : [],
     geometryColumn: typeof source.geometryColumn === 'string' ? source.geometryColumn : undefined,
   };
