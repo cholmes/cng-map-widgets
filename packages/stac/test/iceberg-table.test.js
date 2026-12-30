@@ -1642,6 +1642,24 @@ test('rowRangesForBbox: the budget stops the plan, and always allows the first g
   assert.equal(huge.budgetStopped, true);
 });
 
+test('rowRangesForBbox: a row allowance ends the walk without blaming the budget', () => {
+  // With NO bbox the rows wanted are the first ones, so a group past the
+  // allowance is never fetched. Charging for it reported bytes many times
+  // what the read moved AND raised `budgetStopped` on a read the row limit
+  // had ended -- so the layer said "raise the byte budget" about a limit.
+  const footer = fatFooter([14.6, 14.6, 14.6, 14.6]); // one row per group
+  const out = rowRangesForBbox(footer, 'geometry', null, { maxBytes: 32e6, columns: ['geometry'], maxRows: 1 });
+  assert.equal(out.groups, 1, 'one row wanted, one group planned');
+  assert.equal(out.bytes, 14.6e6, 'only the group that is really fetched is charged for');
+  assert.equal(out.budgetStopped, false, 'the row allowance ended this, not the budget');
+  assert.deepEqual(out.ranges, [[0, 1]]);
+
+  // The budget still binds when IT is what runs out first.
+  const broke = rowRangesForBbox(footer, 'geometry', null, { maxBytes: 32e6, columns: ['geometry'], maxRows: 99 });
+  assert.equal(broke.groups, 2);
+  assert.equal(broke.budgetStopped, true);
+});
+
 test('rowRangesForBbox: the budget counts only the columns the read asks for', () => {
   // The geometry is 14.6 MB a group; `id` is 50 bytes. A read of `id` alone
   // is not stopped by a budget the geometry would blow.
@@ -1712,6 +1730,37 @@ test('features: a column that exists but cannot be a property is reported, not s
   assert.deepEqual(Object.keys(out.features[0].properties), ['id']);
 });
 
+test('features: a scalar column that is NULL on every row read is not called undrawable', async () => {
+  // `unusableFields` used to be "every requested column no value turned up
+  // for", so an optional string column that happens to be null across the
+  // rows this read touched was reported as "cannot be drawn (not a number,
+  // string or boolean)" -- which is simply untrue of a string column.
+  const metadata = metadataDoc({
+    'current-schema-id': 12,
+    schemas: [{
+      'schema-id': 12,
+      fields: [
+        { id: 1, name: 'id', type: 'string' },
+        { id: 2, name: 'note', type: 'string' },
+        { id: 3, name: 'tags', type: { type: 'map', 'key-id': 4, 'value-id': 5 } },
+        { id: GEOM_FIELD_ID, name: 'geometry', type: 'geometry' },
+      ],
+    }],
+  });
+  const { table } = await tableWith({
+    metadata,
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => [[
+      { id: 'a', note: null, tags: { k: 'v' }, geometry: { type: 'Point', coordinates: [1, 2] } },
+      { id: 'b', note: null, tags: { k: 'v' }, geometry: { type: 'Point', coordinates: [3, 4] } },
+    ]],
+  });
+  const out = await table.features({ limit: 10, fields: ['id', 'note', 'tags'] });
+  assert.equal(out.features.length, 2);
+  assert.deepEqual(out.unusableFields, ['tags'], 'the MAP, and only the MAP');
+  assert.equal(out.features[0].properties.note, undefined, 'a null is still absent from the properties');
+});
+
 test('features: the budget is for the whole read, not one per file', async () => {
   // A 13-file table whose every row group is 14.6 MB was allowed one group
   // per file -- 80 MB against a 48 MB budget, measured in the browser.
@@ -1725,6 +1774,23 @@ test('features: the budget is for the whole read, not one per file', async () =>
   assert.ok(out.counts.bytesPlanned <= 32e6, `planned ${(out.counts.bytesPlanned / 1e6).toFixed(1)} MB`);
   assert.ok(out.counts.filesRead < files.length, `${out.counts.filesRead} of ${files.length} files opened`);
   assert.equal(out.budgetStopped, true);
+});
+
+test('features: a budget-stopped read that matched nothing is a sample, not an answer', async () => {
+  // The budget is spent inside the first file and then every decoded row
+  // falls outside the view. `features: []` with `complete: true` said
+  // "nothing in this view" about a view the rest of the table may well fill.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/0.parquet', 1, null, 60e6), dataEntry('https://h/d/1.parquet', 1, null, 60e6)],
+    rowsFor: () => [pointBatches(1)[0]], // one batch holding a point at -100, 40
+    footer: fatFooter([20, 20, 20]),
+  });
+  const out = await table.features({ limit: 20, maxBytes: 32e6, bbox: [0, 0, 1, 1] });
+  assert.equal(out.features.length, 0, 'the one row read is outside the box');
+  assert.equal(out.budgetStopped, true, 'and the budget stopped the plan');
+  assert.equal(out.complete, false, 'so this is a sample of the table, not an answer about the view');
+  assert.equal(out.truncated, true);
+  assert.match(out.reason, /nothing in the \d+ MB of this table that was read/);
 });
 
 test('features: rowsAvailable is the LIVE count, not the sum of the data files', async () => {
