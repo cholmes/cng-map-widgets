@@ -82,7 +82,7 @@ export const SQLJS_CAPABILITIES = { nestedColumns: false, mixedGeometryTypes: tr
 
 /**
  * @param {{ Database: new () => any }} SQL - sql.js's `initSqlJs()` result.
- * @returns {import('./types.js').FormatPlugin}
+ * @returns {import('@cngeo/extract-core').FormatPlugin}
  */
 export function createGpkgFormat(SQL) {
   return {

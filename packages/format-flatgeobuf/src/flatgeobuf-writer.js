@@ -53,7 +53,7 @@ export function estimateFlatGeobufBytes(schema, rows, ctx) {
 
 /**
  * @param {{ serialize: (fc: object, crsCode?: number) => Uint8Array }} flatgeobufGeojson
- * @returns {import('./types.js').FormatPlugin}
+ * @returns {import('@cngeo/extract-core').FormatPlugin}
  */
 export function createFlatGeobufFormat(flatgeobufGeojson) {
   return {

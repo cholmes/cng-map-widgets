@@ -146,7 +146,7 @@ const UTF8 = new TextEncoder();
 
 /**
  * @param {{ spool?: (name: string) => Promise<import('./spool.js').Spool>, backend?: 'opfs'|'node'|'memory', capabilities?: object, streaming?: boolean }} [options]
- * @returns {import('./types.js').FormatPlugin}
+ * @returns {import('@cngeo/extract-core').FormatPlugin}
  */
 export function createShapefileFormat(options = {}) {
   const spoolFor = options.spool ?? (options.backend ? spoolFactory(options.backend) : null);

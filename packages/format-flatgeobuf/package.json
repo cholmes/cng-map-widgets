@@ -28,7 +28,8 @@
     "@cngeo/spec": "0.5.0"
   },
   "devDependencies": {
-    "flatgeobuf": "4.6.1"
+    "flatgeobuf": "4.6.1",
+    "@cngeo/extract-core": "0.5.0"
   },
   "publishConfig": {
     "access": "public"

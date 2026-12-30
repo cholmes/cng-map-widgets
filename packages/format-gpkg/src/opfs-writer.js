@@ -386,7 +386,7 @@ export async function verifySqliteWasmLoads(options = {}) {
  * self-hosts sqlite-wasm.
  *
  * @param {{ spawnWorker?: () => Worker, sqliteUrl?: string, chunkBytes?: number, initialCapacity?: number, maxExportBytes?: number, openTimeoutMs?: number, batchTimeoutMs?: number, finishTimeoutMs?: number, cleanupTimeoutMs?: number }} [options]
- * @returns {import('./types.js').FormatPlugin}
+ * @returns {import('@cngeo/extract-core').FormatPlugin}
  */
 export function createGpkgOpfsFormat(options = {}) {
   const spawn = options.spawnWorker ?? resolveWorkerFactory() ?? spawnBlobWorker;
