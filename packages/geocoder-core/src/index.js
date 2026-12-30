@@ -5,6 +5,18 @@
 // still externalized to a pinned, exact CDN URL (design doc §4.2) via
 // ./cdn.js -- that part of the design is honored even without a bundler.
 
+// The type contracts, re-exported so a consumer can name them. A JSDoc
+// typedef is module-scoped: without these lines a cross-package
+// annotation naming one resolves to nothing.
+/** @typedef {import('./types.js').SearchResult} SearchResult */
+/** @typedef {import('./types.js').SearchOptions} SearchOptions */
+/** @typedef {import('./types.js').SearchRank} SearchRank */
+/** @typedef {import('./types.js').Interpolation} Interpolation */
+/** @typedef {import('./types.js').GeocoderOptions} GeocoderOptions */
+/** @typedef {import('./types.js').GeocoderEvents} GeocoderEvents */
+/** @typedef {import('./types.js').IndexInfo} IndexInfo */
+/** @typedef {import('./types.js').GeometryResolverOptions} GeometryResolverOptions */
+
 export { Geocoder, DEFAULT_INDEX_URL, VERSION, resolveResolutionMode } from './geocoder.js';
 export { resolveJoinKey, geometryRefRowRange, firstMatch, resolveGeometry, openBoundaryFile } from './geometry-resolver.js';
 export { CDN, loadHyparquet, setHyparquetModules, clearHyparquetModules } from './cdn.js';
