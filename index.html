@@ -86,13 +86,13 @@
 <section id="about">
   <h1>cng-map-widgets</h1>
   <p class="lede">
-    Browser widgets for cloud-native geospatial data. Find an area — search a published
-    gazetteer, drop a GeoJSON file, draw one — then act on it: filter a dataset and
-    download it, clip a raster, or draw the whole thing on a map.
+    Map widgets for Cloud-Native Geospatial (CNG) data. This is a collection of
+    components that demonstrate the power of CNG, demonstrating most everything mapping
+    applications have relied on APIs and servers for.
   </p>
   <p class="lede sub">
-    No API, no server, no build step. Every widget reads static files on object storage
-    over HTTP range requests. An import map is the entire setup.
+    Every interaction uses HTTP range requests of static files on object storage. Use the
+    code or just borrow the pattern.
   </p>
 
   <div class="actions">
@@ -103,19 +103,9 @@
 
   <div class="status-note">
     <strong>Status: experimental.</strong> The packages are published to npm as
-    <code>@cngeo/*</code>. The APIs work and are verified against live data on every
-    change, but they are not frozen.
+    <code>@cngeo/*</code>. The API is not settled yet, so expect changes until 1.0.
   </div>
 </section>
-
-<!-- This replaces the "View source" dialog the old gallery carried. The
-     demos are plain static files, so the browser's own view-source is the
-     whole feature; what a reader needs is to be told that, once, where the
-     cards are. -->
-<p class="source-hint">
-  Fifteen demos, each one static HTML file you can read. Open a demo, then view source in
-  your browser — nothing is bundled or minified, and the comments explain the choices.
-</p>
 
 <section id="find-an-area">
   <h2>Find an area</h2>

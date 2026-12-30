@@ -101,12 +101,6 @@ section { scroll-margin-top: calc(var(--bar-h) + 14px); }
 main h2 { font-size: 21px; margin: 0 0 6px; letter-spacing: -0.01em; }
 main section + section { margin-top: 44px; }
 .group-note { color: var(--muted); margin: 0 0 18px; font-size: 14px; max-width: 72ch; }
-.source-hint {
-  /* A quiet aside, not a notice. It used to be a full-width wash of pale blue,
-     which made it shout louder than the headings around it. */
-  margin: 0 0 30px; padding: 2px 0 2px 13px; font-size: 13.5px; color: var(--muted);
-  border-left: 2px solid var(--line); max-width: 74ch;
-}
 p { max-width: 74ch; }
 
 /* ---- cards ------------------------------------------------------------ */
