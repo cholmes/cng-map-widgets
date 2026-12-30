@@ -5,20 +5,26 @@
  * rule lived in one page's <style> and was needed in another. A page now
  * adds only what is genuinely its own, in a short block of its own.
  *
- * The palette is the logo's, measured off the artwork rather than guessed:
- * #2038FA is the hexagon and #06B6D4 the sliders. The blue carries text --
- * 6.7:1 on the page background, past AA -- so it is the link colour as well
- * as the brand. The cyan is 2.3:1 and therefore DECORATIVE ONLY: rules,
- * chips, markers and hovers. Never set it as text on a light background;
- * --cyan-ink is the readable stand-in where cyan-coloured text is wanted.
+ * The palette is the logo's. #2126F7 is the blue of the folded map, and it
+ * is Cloud-Native Geo's own blue -- taken from cloudnativegeo.org/icon.svg,
+ * not matched by eye -- so this project reads as part of CNG rather than
+ * near it. #06B6D4 is the cyan middle panel. The blue carries text at 7.7:1
+ * on the page background (past AAA for body text), so it is the link colour
+ * as well as the brand. The cyan is 2.3:1 and therefore DECORATIVE ONLY:
+ * rules, chips, markers and hovers. Never set it as text on a light
+ * background; --cyan-ink is the readable stand-in where cyan-coloured text
+ * is wanted.
+ *
+ * Change the logo and change these together: assets/logo.svg is the master
+ * and `npm run build:logo` regenerates every PNG from it.
  */
 
 :root {
   --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666; --line: #e2e2df;
 
-  --brand: #2038fa;
-  --accent: #2038fa;
-  --accent-dark: #1b2fd1;
+  --brand: #2126f7;
+  --accent: #2126f7;
+  --accent-dark: #1c20cf;
   --cyan: #06b6d4;
   --cyan-soft: #a5eaf5;
   --cyan-ink: #0e7490;

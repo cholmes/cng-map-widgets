@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="cng-map-widgets">
+  <title>cng-map-widgets</title>
+  <!--
+    A folded map, three panels, no container shape.
+
+    #2126F7 is Cloud-Native Geo's own blue, taken from
+    cloudnativegeo.org/icon.svg rather than matched by eye. #06B6D4 is the
+    cyan this project's stylesheet already uses (site.css --cyan).
+
+    The white seams are the fold. They are what keeps the shape readable
+    at favicon size and against a coloured background; without them the
+    mark is two flat wedges.
+
+    This file is the master. tools/make-logo.mjs renders every PNG and the
+    .ico from it -- edit here, then `npm run build:logo`.
+  -->
+  <path d="M18 72 L96 42 L160 72 L238 42 L238 184 L160 214 L96 184 L18 214 Z" fill="#2126F7"/>
+  <path d="M96 42 L160 72 L160 214 L96 184 Z" fill="#06B6D4"/>
+  <path d="M96 42 L96 184 M160 72 L160 214" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+</svg>

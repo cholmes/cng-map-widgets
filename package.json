@@ -35,6 +35,8 @@
   "check:deck": "node tools/build-deck-bundle.mjs --check",
   "build:icebird": "node tools/build-icebird-bundle.mjs",
   "check:icebird": "node tools/build-icebird-bundle.mjs --check",
+  "build:logo": "node tools/make-logo.mjs",
+  "check:logo": "node tools/make-logo.mjs --check",
   "verify:docs": "node docs/verify-snippets.mjs"
  },
  "devDependencies": {
