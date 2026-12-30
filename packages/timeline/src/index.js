@@ -14,6 +14,12 @@
 // Ported and generalised from firms-catalog's apps/firms-explorer
 // (timeline.js, mounted.js, archives.js, and the page glue of deck.html).
 
+// The type contract, re-exported so a consumer can name it. A JSDoc
+// typedef is module-scoped: without this line a cross-package annotation
+// naming it (`@cngeo/maplibre`'s `pmtiles-chunk-format.js` among them)
+// resolves to nothing.
+/** @typedef {import('./orchestrator.js').ChunkFormat} ChunkFormat */
+
 export const VERSION = '0.5.0';
 
 export {
