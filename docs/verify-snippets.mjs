@@ -1714,7 +1714,7 @@ async function groupIceberg() {
   const { openIcebergTable, openIcebergFromCollection, resolveIcebergInput, layersFromCollection, icebergAssetOf } = await import('@cngeo/stac');
   const { validateLayerSpec } = await import('@cngeo/spec');
 
-  // In a browser, @cngeo/stac fetches icebird itself from pinned esm.sh URLs.
+  // In a browser, @cngeo/stac imports its own committed icebird bundle.
   // Node has no network imports, so the npm-installed copy goes in through
   // the same seam a bundled host would use. Four modules plus the package
   // entry; ICEBIRD_REQUIRED_EXPORTS is the list.

@@ -242,7 +242,7 @@ setGeocoderModules({ hyparquet, compressors });
 setDownloadModules({ hyparquet, compressors, writer });   // `writer` only for GeoParquet output
 ```
 
-Pinned versions: `hyparquet@1.33.0`, `hyparquet-compressors@1.1.3`,
+Pinned versions: `hyparquet@1.34.1`, `hyparquet-compressors@1.1.3`,
 `hyparquet-writer@0.18.0`.
 
 ---

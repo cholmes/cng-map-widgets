@@ -5,7 +5,7 @@
 // pinned, *exact* CDN URL rather than inlining them, loaded via dynamic
 // `import()` of the absolute URL (never a bare specifier -- design doc §4.4
 // rule 2). This package pins the same hyparquet/hyparquet-compressors
-// versions `@cngeo/geocoder-core` pins (1.33.0 / 1.1.3), per §4.2's
+// versions `@cngeo/geocoder-core` pins (1.34.1 / 1.1.3), per §4.2's
 // version-unification obligation: one hyparquet version per release train.
 //
 // hyparquet-writer's own `src/index.js` has a bare `import 'hyparquet'`
@@ -24,7 +24,7 @@
 // portolan-browser integration): inside a bundler, `import(CDN.hyparquet)`
 // has a runtime-computed specifier that no bundler can rewrite, so a host
 // app that already bundles hyparquet would end up running a second copy
-// from the network. portolan-browser pins hyparquet@1.26.0, we pin 1.33.0:
+// from the network. portolan-browser pins hyparquet@1.26.0, we pin 1.34.1:
 // one page, two parsers, two module caches, no benefit. A host hands its
 // own modules in once, before the first `estimate()`/`download()`. The CDN
 // path remains the default for zero-build pages and is never bypassed
@@ -32,7 +32,7 @@
 import { CngError } from '@cngeo/spec';
 
 export const CDN = {
-  hyparquet: 'https://cdn.jsdelivr.net/npm/hyparquet@1.33.0/src/index.js',
+  hyparquet: 'https://cdn.jsdelivr.net/npm/hyparquet@1.34.1/src/index.js',
   hyparquetCompressors: 'https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.3/+esm',
   hyparquetWriter: 'https://cdn.jsdelivr.net/npm/hyparquet-writer@0.18.0/+esm',
 };

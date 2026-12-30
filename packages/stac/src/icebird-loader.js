@@ -6,30 +6,35 @@
 // no-server shape every other @cngeo reader has. This package uses it for
 // the Iceberg parts and does the geospatial parts itself.
 //
-// WHY esm.sh AND NOT jsdelivr's `+esm`, against the grain of
-// extract-core/src/cdn.js and raster-core/src/cdn.js: this module needs four
-// icebird modules, not one -- the package entry plus three deeper ones (see
-// ICEBIRD_MODULES). jsdelivr's `+esm` endpoint rollup-bundles each entry
-// separately, so four `+esm` URLs would be four copies of icebird's internals
-// on one page. esm.sh serves each module on its own and rewrites every
-// internal import to a shared, exactly pinned sibling URL, so the four
-// entries share ONE icebird graph and ONE hyparquet.
+// WHY A COMMITTED BUNDLE, against the grain of extract-core/src/cdn.js and
+// raster-core/src/cdn.js (which load from pinned CDN URLs): this module
+// needs five icebird modules, not one -- the package entry plus four deeper
+// ones (see ICEBIRD_MODULES) -- and loading those as separate CDN modules
+// meant 40 requests and a third-party CDN on the load path of every page
+// that opens a table. `../vendor/icebird.js` is those five modules as ONE
+// ES module, built by tools/build-icebird-bundle.mjs (the same arrangement
+// as @cngeo/maplibre's deck.gl bundle), committed, and served from wherever
+// this package is served. `npm run check:icebird` holds it to a fresh build.
 //
-// ONE HYPARQUET, honestly: that shared hyparquet is icebird's own pin
-// (1.34.1), which is NOT the 1.33.0 that @cngeo/extract-core pins. A page
-// that opens an Iceberg table *and* downloads GeoParquet through
-// extract-core therefore runs two hyparquet copies -- about 90 KB gz the
-// second time, with no identity problem (nothing crosses the boundary but
-// plain rows and plain objects). The cure, for a page that minds, is the
-// injection seam below: hand in an icebird built against the hyparquet the
-// page already has, and nothing is fetched here at all.
+// ONE HYPARQUET: the bundle does NOT contain hyparquet. It imports it (and
+// hyparquet-compressors) from the exact jsdelivr URLs @cngeo/extract-core
+// pins in its src/cdn.js, so a page that opens an Iceberg table *and* reads
+// GeoParquet through extract-core shares one hyparquet module instance --
+// the browser's module cache sees the same absolute URLs from both. The
+// build FAILS on a version mismatch between icebird's hyparquet and
+// extract-core's pin, which is what keeps them in step. The injection seam
+// below remains for Node (no network imports) and for a bundled host that
+// already carries its own icebird.
 
 import { CngError } from '@cngeo/spec';
 
-/** icebird's version, pinned exactly. Bump it and re-run the patch check (src/icebird-patches/README.md). */
+/** icebird's version, pinned exactly (the bundle is built from it). Bump it,
+ * rebuild (`npm run build:icebird`) and re-run the patch check
+ * (src/icebird-patches/README.md). */
 export const ICEBIRD_VERSION = '0.10.0';
 
-const ESM = `https://esm.sh/icebird@${ICEBIRD_VERSION}`;
+/** The one URL the browser path imports: the committed icebird bundle. */
+export const ICEBIRD_BUNDLE_URL = new URL('../vendor/icebird.js', import.meta.url).href;
 
 /**
  * The icebird modules this package imports, and what it takes from each.
@@ -47,6 +52,10 @@ const ESM = `https://esm.sh/icebird@${ICEBIRD_VERSION}`;
  * table, where the per-file path reads 58 KB of one file for 500 features.
  */
 export const ICEBIRD_MODULES = Object.freeze({
+  // In the bundle these five are flattened onto one module; the keys here
+  // are icebird's own module paths, which is what the bundle's entry
+  // (tools/build-icebird-bundle.mjs) imports and what `setIcebirdModules`'s
+  // Node example below imports. Keep the three lists in step.
   '': ['icebergMetadata', 'icebergManifests', 'urlResolver'],
   'src/read.js': ['readDataFile'],
   // Iceberg writes a 64-bit snapshot id as a bare JSON number, and
@@ -66,8 +75,8 @@ export const ICEBIRD_MODULES = Object.freeze({
 /** Every name `loadIcebird()` resolves, flattened -- what `setIcebirdModules` must supply. */
 export const ICEBIRD_REQUIRED_EXPORTS = Object.freeze(Object.values(ICEBIRD_MODULES).flat());
 
-/** The exact URLs the browser path fetches. */
-export const ICEBIRD_URLS = Object.freeze(Object.keys(ICEBIRD_MODULES).map((path) => (path ? `${ESM}/${path}` : ESM)));
+/** The exact URLs the browser path fetches: the bundle, nothing else. */
+export const ICEBIRD_URLS = Object.freeze([ICEBIRD_BUNDLE_URL]);
 
 /** @type {Record<string, any>|null} */
 let injected = null;
@@ -81,8 +90,9 @@ let loading = null;
  * import * as icebird from 'icebird';
  * import { readDataFile } from 'icebird/src/read.js';
  * import { splitManifestEntries } from 'icebird/src/manifest.js';
- * import { fetchDeleteMaps } from 'icebird/src/fetch.js';
- * setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps });
+ * import { fetchDeleteMaps, readParquetMetadata } from 'icebird/src/fetch.js';
+ * import { parseIcebergJson } from 'icebird/src/json.js';
+ * setIcebirdModules({ ...icebird, readDataFile, splitManifestEntries, fetchDeleteMaps, readParquetMetadata, parseIcebergJson });
  * ```
  *
  * Call it once, before the first `openIcebergTable()`.
@@ -118,26 +128,27 @@ export function loadIcebird(options = {}) {
   if (injected) return Promise.resolve(injected);
   if (!loading) {
     const importer = options.importer ?? importModule;
-    const paths = Object.keys(ICEBIRD_MODULES);
-    const attempt = Promise.all(paths.map((path) => importer(path ? `${ESM}/${path}` : ESM)))
-      .then((mods) => {
+    const attempt = importer(ICEBIRD_BUNDLE_URL)
+      .then((mod) => {
         /** @type {Record<string, any>} */
         const flat = {};
-        paths.forEach((path, i) => {
-          for (const name of ICEBIRD_MODULES[path]) flat[name] = mods[i]?.[name];
-        });
+        for (const name of ICEBIRD_REQUIRED_EXPORTS) flat[name] = mod?.[name];
         const missing = ICEBIRD_REQUIRED_EXPORTS.filter((name) => typeof flat[name] !== 'function');
         if (missing.length) {
-          throw new CngError(`icebird@${ICEBIRD_VERSION} from ${ESM} has no ${missing.join(', ')}.`, 'ICEBERG_READER_UNAVAILABLE', {
-            retryable: false,
-            context: { missing, urls: ICEBIRD_URLS },
-          });
+          throw new CngError(
+            `The icebird bundle at ${ICEBIRD_BUNDLE_URL} has no ${missing.join(', ')} -- rebuild it with \`npm run build:icebird\`.`,
+            'ICEBERG_READER_UNAVAILABLE',
+            {
+              retryable: false,
+              context: { missing, urls: ICEBIRD_URLS },
+            },
+          );
         }
         return flat;
       })
       .catch((cause) => {
         if (cause instanceof CngError) throw cause;
-        throw new CngError(`Couldn't load the Iceberg reader (icebird@${ICEBIRD_VERSION}) from ${ESM}.`, 'NETWORK', {
+        throw new CngError(`Couldn't load the Iceberg reader (icebird@${ICEBIRD_VERSION}) from ${ICEBIRD_BUNDLE_URL}.`, 'NETWORK', {
           cause,
           context: { urls: ICEBIRD_URLS },
         });

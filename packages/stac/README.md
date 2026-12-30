@@ -1179,24 +1179,21 @@ for.
 
 ### icebird, and the one hyparquet question
 
-icebird is fetched the first time a table is opened, from five pinned esm.sh
-module URLs (`ICEBIRD_URLS`): the package entry plus `src/read.js`,
-`src/manifest.js`, `src/json.js` and `src/fetch.js`. Measured in the browser:
-40 esm.sh requests, 310 KB in all.
+icebird is loaded the first time a table is opened, from a committed bundle
+(`vendor/icebird.js`, one request, ~45 KB) that `tools/build-icebird-bundle.mjs`
+builds from the five icebird modules this package uses: the package entry plus
+`src/read.js`, `src/manifest.js`, `src/json.js` and `src/fetch.js`. The
+esm.sh path this replaced was 40 requests and 310 KB, with a third-party CDN
+on the load path of every page that opens a table; `npm run check:icebird`
+holds the committed bundle to a fresh build.
 
-**Why esm.sh and not jsDelivr's `+esm`**, against the grain of
-`@cngeo/extract-core` and `@cngeo/raster-core`: `+esm` rollup-bundles each
-entry separately, so five entries would be five copies of icebird's internals
-on one page. esm.sh serves each module on its own and rewrites every internal
-import to a shared, exactly pinned sibling URL, so the five entries share one
-icebird graph and one hyparquet.
-
-That shared hyparquet is icebird's own pin, 1.34.1, which is **not** the
-1.33.0 `@cngeo/extract-core` pins. A page that opens an Iceberg table *and*
-downloads GeoParquet therefore runs two hyparquet copies — about 90 KB gzipped
-the second time, with no identity problem, because nothing crosses the
-boundary but plain rows and plain objects. The cure for a page that minds is
-the injection seam:
+**One hyparquet**: the bundle does not contain hyparquet. It imports it (and
+hyparquet-compressors) from the exact jsdelivr URLs `@cngeo/extract-core`
+pins, so a page that opens an Iceberg table *and* downloads GeoParquet shares
+one hyparquet module instance — and the bundle build fails on a version
+mismatch, which is what keeps the pins in step. Node (which has no network
+imports) and a bundled host that already carries icebird use the injection
+seam instead:
 
 ```js
 import * as icebird from 'icebird';

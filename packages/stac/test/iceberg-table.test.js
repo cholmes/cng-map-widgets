@@ -1236,23 +1236,23 @@ test('setIcebirdModules: a module set missing a function is refused, naming it',
   clearIcebirdModules();
 });
 
-test('loadIcebird: the four pinned URLs are fetched and flattened into one object', async () => {
-  // The CDN path cannot be exercised for real: Node has no network imports.
-  // `importer` is the seam that exists for exactly this.
+test('loadIcebird: the one bundle URL is fetched and its exports flattened into one object', async () => {
+  // The bundle import cannot be exercised for real: Node cannot import the
+  // bundle's absolute https externals. `importer` is the seam that exists
+  // for exactly this.
   clearIcebirdModules();
   const asked = [];
   // Built from the module map itself: when the set of names this package
   // needs changes, the test follows rather than quietly asserting the old one.
-  const mods = Object.fromEntries(
-    Object.entries(ICEBIRD_MODULES).map(([path, names], i) => [ICEBIRD_URLS[i], Object.fromEntries(names.map((name) => [name, () => {}]))]),
-  );
+  const bundle = Object.fromEntries(Object.values(ICEBIRD_MODULES).flat().map((name) => [name, () => {}]));
   const flat = await loadIcebird({
     importer: (url) => {
       asked.push(url);
-      return Promise.resolve(mods[url]);
+      return Promise.resolve(bundle);
     },
   });
   assert.deepEqual(asked, [...ICEBIRD_URLS]);
+  assert.equal(ICEBIRD_URLS.length, 1, 'the browser path is one request');
   for (const name of ICEBIRD_REQUIRED_EXPORTS) assert.equal(typeof flat[name], 'function', name);
 
   const again = await loadIcebird({ importer: () => assert.fail('a successful load is remembered') });

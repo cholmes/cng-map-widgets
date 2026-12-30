@@ -133,8 +133,9 @@ transitively already has it.
 deck.gl, PMTiles, the layer panel, MiniSearch, **icebird** and **proj4** are
 **not** import-map lines: like hyparquet, each loads from a pinned URL the
 first time it is needed (deck.gl from a bundle shipped inside
-`@cngeo/maplibre`; icebird from five pinned esm.sh modules the first time a
-table is opened; proj4 only for a table in a projected CRS).
+`@cngeo/maplibre`; icebird from a committed bundle shipped inside
+`@cngeo/stac` the first time a table is opened, sharing extract-core's
+pinned hyparquet; proj4 only for a table in a projected CRS).
 
 Do **not** add `hyparquet` to that map. The packages `import()` it themselves
 from pinned absolute CDN URLs (`src/cdn.js` in each). The packages are on
@@ -186,7 +187,7 @@ setGeocoderModules({ hyparquet, compressors });
 setDownloadModules({ hyparquet, compressors, writer });   // `writer` only for GeoParquet output
 ```
 
-Pinned versions: `hyparquet@1.33.0`, `hyparquet-compressors@1.1.3`,
+Pinned versions: `hyparquet@1.34.1`, `hyparquet-compressors@1.1.3`,
 `hyparquet-writer@0.18.0`. Every snippet below runs in Node with those two
 calls in place.
 
@@ -1375,7 +1376,9 @@ its geometry's bounding box. Those bounds are what makes a large table
 usable: a file the view cannot touch is never opened.
 
 The reader is [icebird](https://github.com/hyparam/icebird) (MIT, hyparam),
-fetched lazily from pinned esm.sh URLs the first time a table is opened.
+loaded lazily from a committed bundle (`packages/stac/vendor/icebird.js`,
+built by `npm run build:icebird`, held to a fresh build by
+`npm run check:icebird`) the first time a table is opened.
 
 ```js
 import { openIcebergTable } from '@cngeo/stac';
@@ -2122,15 +2125,18 @@ Two more things about what is read:
   drives the per-file reader instead, and why `@cngeo/stac` imports four
   icebird modules rather than one.
 
-### 16. Two hyparquets on a page that does both Iceberg and GeoParquet
+### 16. One hyparquet on a page that does both Iceberg and GeoParquet
 
-icebird pins hyparquet 1.34.1; `@cngeo/extract-core` pins 1.33.0. A page that
-opens an Iceberg table *and* downloads GeoParquet runs both copies — about
-90 KB gz spent twice, with no identity problem, since nothing crosses the
-boundary but plain rows. `setIcebirdModules()` is the cure for a page that
-minds: hand in an icebird built against the hyparquet the page already has,
-and nothing is fetched. (`setDeckModules`-style identity failures cannot
-happen here; this is a weight problem, not a correctness one.)
+The icebird bundle (`packages/stac/vendor/icebird.js`) does not contain
+hyparquet: it imports it (and hyparquet-compressors) from the exact jsdelivr
+URLs `@cngeo/extract-core` pins, so a page that opens an Iceberg table *and*
+downloads GeoParquet shares one hyparquet module instance. The bundle build
+fails on a version mismatch (`tools/build-icebird-bundle.mjs`), which is what
+keeps the pins in step. `setIcebirdModules()` remains for Node (no network
+imports) and for a bundled host that carries its own icebird — hand one in,
+and nothing is fetched here at all. (`setDeckModules`-style identity failures
+cannot happen here; nothing crosses the icebird/extract-core boundary but
+plain rows and plain objects.)
 
 ### 17. A dropped table folder is a tab-local layer, not a spec
 
@@ -2325,6 +2331,7 @@ npm test                              # 1,400+ unit tests. Offline, but for two 
                                       # (extract-core, format-gpkg) that read source.coop and
                                       # fail when that host does: re-run before believing them.
 npm run check:deck                    # the committed deck.gl bundle equals a fresh build
+npm run check:icebird                 # the committed icebird bundle equals a fresh build
 node docs/verify-snippets.mjs         # every snippet in every doc, against live data
 node docs/verify-snippets.mjs agents  # just this file's recipes 1, 1b and 2-5
 node docs/verify-snippets.mjs widgets # recipes 6-9, the widgets' headless halves
