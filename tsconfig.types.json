@@ -1,0 +1,61 @@
+{
+  "//": [
+    "This config exists for ONE job: proving that every `import('...').Type`",
+    "in the repo's JSDoc annotations resolves to a type that exists.",
+    "",
+    "It is not a migration to TypeScript and it is not a style gate. The",
+    "repo is plain JavaScript with no build step; types here are JSDoc",
+    "typedefs, and a JSDoc typedef is module-scoped -- so a cross-package",
+    "annotation only resolves if the package re-exports it from index.js.",
+    "That is a silent failure mode: a reference to a type that does not",
+    "exist reads exactly like one that does, and editors show `any`.",
+    "",
+    "`npm run check:types` reports only the three resolvability codes:",
+    "  TS2307  cannot find module",
+    "  TS2694  namespace has no exported member",
+    "  TS2305  module has no exported member",
+    "Everything else tsc finds here (~470 TS2339/TS2345/TS2322 at the time",
+    "of writing) is OUT OF SCOPE and must not gate CI. Inferring strict",
+    "types for untyped JS produces those by the hundred; fixing them is a",
+    "different project. tools/check-types.mjs does the filtering.",
+    "",
+    "See todos/098-*.md for why this was added."
+  ],
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "es2022",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "strict": false,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@cngeo/spec": ["packages/spec/src/index.js"],
+      "@cngeo/geocoder-core": ["packages/geocoder-core/src/index.js"],
+      "@cngeo/upload-core": ["packages/upload-core/src/index.js"],
+      "@cngeo/extract-core": ["packages/extract-core/src/index.js"],
+      "@cngeo/raster-core": ["packages/raster-core/src/index.js"],
+      "@cngeo/stac": ["packages/stac/src/index.js"],
+      "@cngeo/timeline": ["packages/timeline/src/index.js"],
+      "@cngeo/maplibre": ["packages/maplibre/src/index.js"],
+      "@cngeo/openlayers": ["packages/openlayers/src/index.js"],
+      "@cngeo/format-gpkg": ["packages/format-gpkg/src/index.js"],
+      "@cngeo/format-shapefile": ["packages/format-shapefile/src/index.js"],
+      "@cngeo/format-flatgeobuf": ["packages/format-flatgeobuf/src/index.js"],
+      "@cngeo/format-extras": ["packages/format-extras/src/index.js"]
+    }
+  },
+  "include": ["packages/*/src/**/*.js"],
+  "exclude": [
+    "**/node_modules",
+    "packages/*/vendor",
+    "packages/*/test",
+    "examples",
+    "experiments",
+    ".claude"
+  ]
+}

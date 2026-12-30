@@ -73,4 +73,12 @@ jobs:
       # hand edit. Offline -- it reads node_modules only.
       - name: Check the committed deck.gl bundle against a fresh build
         run: npm run check:deck
+      # The type layer is JSDoc typedefs in plain JS, so nothing at runtime
+      # notices when an annotation names a type that no longer exists --
+      # editors just show `any`. This runs tsc with checkJs and reports ONLY
+      # the three resolvability codes (TS2307/TS2694/TS2305). It deliberately
+      # does not gate on the ~470 other errors inferring strict types for
+      # untyped JS produces; see tsconfig.types.json.
+      - name: Check that every JSDoc type reference resolves
+        run: npm run check:types
       - run: npm test
