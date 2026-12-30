@@ -5,97 +5,30 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Developer setup — cng-map-widgets</title>
 <meta name="description" content="Import maps, pinning, Node and bundler injection, a server with real Range support, and the per-demo verification scripts for @cngeo/*." />
+<link rel="stylesheet" href="site.css" />
+<link rel="icon" href="favicon.ico" sizes="any" />
+<link rel="icon" href="assets/favicon-32.png" type="image/png" sizes="32x32" />
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
+<meta name="theme-color" content="#2038fa" />
 <style>
-  :root {
-    --bg: #fbfbfa; --card: #ffffff; --ink: #1a1a1a; --muted: #666;
-    --line: #e2e2df; --accent: #1a56b8; --tint: #f1f3f7; --tint-line: #dde2ec;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--ink);
-    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
-  }
-  a { color: var(--accent); }
-  code, kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; }
-  :not(pre) > code { background: rgba(0,0,0,0.05); padding: 1px 4px; border-radius: 3px; }
-  pre {
-    margin: 0 0 16px; padding: 15px 16px; overflow: auto; background: #1d1f21; color: #e6e6e6;
-    border-radius: 7px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
-  }
-  pre .c { color: #8d9499; }
-  /* ---- top bar: a wordmark and the few links that matter -------------- */
-  .topbar { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid var(--line); }
-  .topbar .inner {
-    max-width: 1120px; margin: 0 auto; padding: 0 24px;
-    height: 56px; display: flex; align-items: center; gap: 20px;
-  }
-  .brand {
-    display: flex; align-items: center; gap: 9px; text-decoration: none;
-    color: var(--ink); font-weight: 650; font-size: 16px; letter-spacing: -0.015em;
-  }
-  .brand img { height: 26px; width: auto; display: block; }
-  .topbar nav { margin-left: auto; display: flex; flex-wrap: wrap; gap: 19px; font-size: 14px; }
-  .topbar nav a { color: #454545; text-decoration: none; }
-  .topbar nav a:hover { color: var(--accent); }
-  .topbar nav a[aria-current] { color: var(--accent); font-weight: 600; }
-
+  /* developers.html only: a narrower measure, and the page title block that
+     sits under the bar. Everything else comes from site.css. */
+  :root { --page-max: 1120px; }
   .masthead { border-bottom: 1px solid var(--line); background: #fff; }
-  .masthead .inner { max-width: 1120px; margin: 0 auto; padding: 28px 24px 24px; }
-  .crumb { font-size: 13.5px; color: var(--muted); margin: 0 0 12px; }
-  h1 { font-size: 29px; margin: 0 0 8px; letter-spacing: -0.02em; }
-  .lede { color: var(--muted); margin: 0; font-size: 16px; max-width: 72ch; }
-
-  .page {
-    max-width: 1120px; margin: 0 auto; padding: 0 24px 72px;
-    display: grid; grid-template-columns: 164px minmax(0, 1fr); gap: 30px; align-items: start;
-  }
-  nav.toc { position: sticky; top: 56px; padding: 32px 0; font-size: 13px; }
-  nav.toc h2 {
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
-    margin: 0 0 10px; font-weight: 600;
-  }
-  nav.toc ol { list-style: none; margin: 0; padding: 0; }
-  nav.toc li { margin-bottom: 9px; }
-  nav.toc a { text-decoration: none; }
-  nav.toc a:hover { text-decoration: underline; }
-  nav.toc .divider { border-top: 1px solid var(--line); margin: 18px 0; }
-
-  main { padding: 32px 0 0; min-width: 0; }
-  section { scroll-margin-top: 20px; }
-  main section + section { margin-top: 42px; }
-  h2 { font-size: 21px; margin: 0 0 10px; letter-spacing: -0.01em; }
-  h3 { font-size: 16px; margin: 26px 0 8px; }
-  p, ul { max-width: 76ch; }
-  ul { padding-left: 20px; }
-  li { margin-bottom: 6px; }
+  .masthead .inner { max-width: var(--page-max); margin: 0 auto; padding: 28px 24px 24px; }
+  .masthead .lede { color: var(--muted); margin: 0; max-width: 72ch; }
   .note {
-    background: #fff8e6; border: 1px solid #f0dca8; border-radius: 7px;
-    padding: 12px 14px; font-size: 13.5px; margin: 0 0 20px; max-width: 76ch;
+    background: var(--tint); border: 1px solid var(--tint-line); border-left: 3px solid var(--cyan);
+    border-radius: 7px; padding: 10px 14px; font-size: 13.5px; margin: 0 0 16px;
   }
-  .note code { background: rgba(0,0,0,0.06); }
-  table { border-collapse: collapse; width: 100%; font-size: 13.5px; margin-bottom: 16px; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
-  td:first-child code { white-space: nowrap; }
-  footer {
-    max-width: 1120px; margin: 0 auto; padding: 20px 24px 56px; border-top: 1px solid var(--line);
-    font-size: 13.5px; color: var(--muted);
-  }
-  @media (max-width: 860px) {
-    .page { grid-template-columns: 1fr; gap: 0; }
-    nav.toc { position: static; padding: 28px 0 0; }
-    .masthead .inner, .page, footer { padding-left: 16px; padding-right: 16px; }
-    h1 { font-size: 24px; }
-  }
+  .note code { white-space: nowrap; }
 </style>
 </head>
 <body>
 
 <header class="topbar">
   <div class="inner">
-    <!-- The logo drops in here when it exists:
-         <img src="logo.svg" alt="" /> before the wordmark. -->
-    <a class="brand" href="./">cng-map-widgets</a>
+    <a class="brand" href="./"><img src="assets/logo-64.png" alt="" width="27" height="27" />cng-map-widgets</a>
     <nav aria-label="Site">
       <a href="./">Widgets</a>
       <a href="agents.html">Build with an agent</a>
@@ -324,7 +257,7 @@ python3 serve.py 8000 &amp;                  <span class="c"># real Range suppor
       <tr><td><code>node examples/parquet-query/verify.mjs 8000</code></td><td>Two published files, one with column statistics and one without: columns typed from the footer, conditions compiled to <code>where[]</code>, the matches as pixels, and the one operator the predicate model refuses.</td></tr>
       <tr><td><code>node examples/layers-demo/verify.mjs 8000</code></td><td>A styled collection, a COG and a GeoJSON layer in one stack: order, opacity, hide, remove, add by URL, the basemap chooser, and the credits owed.</td></tr>
       <tr><td><code>node examples/imagery-search/verify.mjs 8000</code></td><td>One search over Sentinel-2, NAIP and OpenAerialMap: scenes found, footprints drawn, a scene added by a click on its card and on its footprint, “Add all” started and stopped, and its pixels on the map.</td></tr>
-      <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer. <strong>Blocked today</strong>: the registry's <code>collections.parquet</code> returns 404.</td></tr>
+      <tr><td><code>node examples/catalog-search/verify.mjs 8000</code></td><td>The registry index loaded once, searched by text and map area, and a result added as a layer. 23 checks against the live registry, which publishes 12,326 collections today.</td></tr>
       <tr><td><code>node examples/seamless-raster/verify.mjs 8000</code></td><td>One raster collection as one map: the overview COG, footprints from the item mirror's bbox covering, the items' own GeoTIFFs, and a mocked tile service whose mosaic collapses the ladder to one XYZ source.</td></tr>
       <tr><td><code>node examples/timeline-firms/verify.mjs 8000</code></td><td>Chunks loaded as the view needs them, a selection that recolours with no request, days ↔ months, play, and a failed chunk retried.</td></tr>
       <tr><td><code>node examples/iceberg-viewer/verify.mjs 8000</code></td><td>icebird loaded from its pinned CDN, a live Iceberg v3 table drawn from its own manifests, a snapshot picked and the map redrawn, a sample declared as one, a bare table root resolved through <code>version-hint.text</code>, and a dropped table folder read with no request for the table at all.</td></tr>
