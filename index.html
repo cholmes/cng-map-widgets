@@ -621,15 +621,15 @@ One static HTML file, an import map, no build step. Follow the recipes, and keep
   </p>
   <table>
     <tr><th>Package</th><th>What it does</th></tr>
-    <tr><td><code>@cngeo/spec</code></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry helpers.</td></tr>
-    <tr><td><code>@cngeo/geocoder-core</code></td><td>Place-name and address search over a published cloud-native gazetteer. Emits an <code>Area</code>.</td></tr>
-    <tr><td><code>@cngeo/upload-core</code></td><td>The same <code>Area</code>, from a dropped GeoJSON file, with repairs reported.</td></tr>
-    <tr><td><code>@cngeo/extract-core</code></td><td>Filters a GeoParquet table, STAC collection or hive catalog to an <code>Area</code> and writes a file.</td></tr>
-    <tr><td><code>@cngeo/raster-core</code></td><td>Clips a COG to an <code>Area</code>, with band selection and an exact size estimate.</td></tr>
-    <tr><td><code>@cngeo/stac</code></td><td>STAC for the map: a collection as layers, imagery search over STAC-GeoParquet, catalog search, Iceberg tables.</td></tr>
-    <tr><td><code>@cngeo/timeline</code></td><td>A histogram timeline over data published as chunks of time, with no map library.</td></tr>
-    <tr><td><code>@cngeo/maplibre</code>, <code>@cngeo/openlayers</code></td><td>The map adapters. On MapLibre: the layer stack and its panel, the basemap chooser, and the search, timeline and Iceberg controls.</td></tr>
-    <tr><td><code>@cngeo/format-*</code></td><td>Optional output formats: GeoPackage, Shapefile, FlatGeobuf.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/spec/README.md"><code>@cngeo/spec</code></a></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry helpers.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/geocoder-core/README.md"><code>@cngeo/geocoder-core</code></a></td><td>Place-name and address search over a published cloud-native gazetteer. Emits an <code>Area</code>.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/upload-core/README.md"><code>@cngeo/upload-core</code></a></td><td>The same <code>Area</code>, from a dropped GeoJSON file, with repairs reported.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/extract-core/README.md"><code>@cngeo/extract-core</code></a></td><td>Filters a GeoParquet table, STAC collection or hive catalog to an <code>Area</code> and writes a file.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/raster-core/README.md"><code>@cngeo/raster-core</code></a></td><td>Clips a COG to an <code>Area</code>, with band selection and an exact size estimate.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/stac/README.md"><code>@cngeo/stac</code></a></td><td>STAC for the map: a collection as layers, imagery search over STAC-GeoParquet, catalog search, Iceberg tables.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/timeline/README.md"><code>@cngeo/timeline</code></a></td><td>A histogram timeline over data published as chunks of time, with no map library.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/maplibre/README.md"><code>@cngeo/maplibre</code></a>, <a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/openlayers/README.md"><code>@cngeo/openlayers</code></a></td><td>The map adapters. On MapLibre: the layer stack and its panel, the basemap chooser, and the search, timeline and Iceberg controls.</td></tr>
+    <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-gpkg/README.md"><code>@cngeo/format-gpkg</code></a>, <a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-shapefile/README.md"><code>@cngeo/format-shapefile</code></a>, <a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-flatgeobuf/README.md"><code>@cngeo/format-flatgeobuf</code></a>, <a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-extras/README.md"><code>@cngeo/format-extras</code></a></td><td>Optional output formats: GeoPackage, Shapefile, FlatGeobuf, CSV and EsriJSON.</td></tr>
   </table>
 </section>
 

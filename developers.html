@@ -97,6 +97,7 @@
     <li><a href="#node">Node and bundlers</a></li>
     <li><a href="#serving">Serving the files</a></li>
     <li><a href="#verify">Verifying the demos</a></li>
+    <li><a href="#packages">The packages, one by one</a></li>
   </ol>
   <div class="divider"></div>
   <h2>Elsewhere</h2>
@@ -308,6 +309,34 @@ python3 serve.py 8000 &amp;                  <span class="c"># real Range suppor
     <a href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md#verifying-your-work">AGENTS.md</a>
     has the commands and says what each one covers.
   </p>
+</section>
+
+<section id="packages">
+  <h2>The packages, one by one</h2>
+  <p>
+    Each package carries its own README: what it exports, every option, the errors it raises and
+    what each one costs. They are the reference for the API; <a
+    href="https://github.com/cholmes/cng-map-widgets/blob/main/AGENTS.md">AGENTS.md</a> is the
+    reference for wiring them together.
+  </p>
+  <table>
+    <thead><tr><th>Package</th><th>What it is</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/spec/README.md"><code>@cngeo/spec</code></a></td><td>The shared contracts: <code>Area</code>, <code>LayerSpec</code>, the error taxonomy, the geometry and predicate helpers.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/geocoder-core/README.md"><code>@cngeo/geocoder-core</code></a></td><td>The gazetteer reader: place names, addresses, and the <code>Area</code> they resolve to.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/upload-core/README.md"><code>@cngeo/upload-core</code></a></td><td>A dropped or pasted GeoJSON file as the same <code>Area</code>, with its repairs reported.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/extract-core/README.md"><code>@cngeo/extract-core</code></a></td><td>The read engine: planning, pruning, estimating and writing a filtered file.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/raster-core/README.md"><code>@cngeo/raster-core</code></a></td><td>COG reading and clipping, with an exact size estimate before the read.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/stac/README.md"><code>@cngeo/stac</code></a></td><td>STAC and Iceberg: collections as layers, imagery search, catalog search, table history.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/timeline/README.md"><code>@cngeo/timeline</code></a></td><td>Chunked time: which files a view needs, and the histogram over them.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/maplibre/README.md"><code>@cngeo/maplibre</code></a></td><td>The MapLibre adapter: the layer stack, its panel, the basemap chooser and every control.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/openlayers/README.md"><code>@cngeo/openlayers</code></a></td><td>The OpenLayers adapter: the area layer, the geocoder control and the draw tools.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-gpkg/README.md"><code>@cngeo/format-gpkg</code></a></td><td>GeoPackage output, over SQLite in OPFS where the browser has it.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-shapefile/README.md"><code>@cngeo/format-shapefile</code></a></td><td>Shapefile output, spooled to OPFS and zipped at close.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-flatgeobuf/README.md"><code>@cngeo/format-flatgeobuf</code></a></td><td>FlatGeobuf output.</td></tr>
+      <tr><td><a href="https://github.com/cholmes/cng-map-widgets/blob/main/packages/format-extras/README.md"><code>@cngeo/format-extras</code></a></td><td>CSV and Esri JSON output, with no dependency and no wasm.</td></tr>
+    </tbody>
+  </table>
 </section>
 
 </main>
