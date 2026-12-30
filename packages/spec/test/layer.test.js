@@ -162,6 +162,21 @@ test('a dropped iceberg table names itself instead of a URL', () => {
   assert.throws(() => validateLayerSpec(iceberg({ local: true })), (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.ref');
 });
 
+test('an iceberg spec can ask for a working copy, with or without its rails', () => {
+  const base = { url: 'https://h/t/metadata/v1.metadata.json' };
+  assert.equal(validateLayerSpec(iceberg({ ...base, copy: true })).source.copy, true);
+  assert.equal(validateLayerSpec(iceberg({ ...base, copy: false })).source.copy, false, 'false is as valid as absent');
+  assert.equal(validateLayerSpec(iceberg(base)).source.copy, undefined);
+  const sized = validateLayerSpec(iceberg({ ...base, copy: { budget: 48 * 1024 * 1024, maxRows: 200000 } }));
+  assert.equal(sized.source.copy.maxRows, 200000);
+  // The one that mattered: a truthy value the renderer cannot act on used to
+  // pass, and the layer then silently took the re-read path instead.
+  assert.throws(
+    () => validateLayerSpec(iceberg({ ...base, copy: 'yes-please' })),
+    (err) => err.code === 'LAYER_INVALID' && err.context.field === 'source.copy',
+  );
+});
+
 for (const [name, source, field] of [
   ['no url at all', {}, 'source.url'],
   ['an s3 url', { url: 's3://bucket/t/metadata/v1.metadata.json' }, 'source.url'],
@@ -171,6 +186,11 @@ for (const [name, source, field] of [
   ['fields that are not names', { url: 'https://h/t/metadata/v1.metadata.json', fields: [1, 2] }, 'source.fields'],
   ['a maxFeatures of zero', { url: 'https://h/t/metadata/v1.metadata.json', maxFeatures: 0 }, 'source.maxFeatures'],
   ['a followView that is not a boolean', { url: 'https://h/t/metadata/v1.metadata.json', followView: 'yes' }, 'source.followView'],
+  ['a copy that is a bare string', { url: 'https://h/t/metadata/v1.metadata.json', copy: 'yes-please' }, 'source.copy'],
+  ['a copy that is an array', { url: 'https://h/t/metadata/v1.metadata.json', copy: [48] }, 'source.copy'],
+  ['a copy budget of zero', { url: 'https://h/t/metadata/v1.metadata.json', copy: { budget: 0 } }, 'source.copy.budget'],
+  ['a fractional copy maxRows', { url: 'https://h/t/metadata/v1.metadata.json', copy: { maxRows: 1.5 } }, 'source.copy.maxRows'],
+  ['an infinite copy budget', { url: 'https://h/t/metadata/v1.metadata.json', copy: { budget: Infinity } }, 'source.copy.budget'],
 ]) {
   test(`an iceberg spec with ${name} is refused, naming the field`, () => {
     assert.throws(

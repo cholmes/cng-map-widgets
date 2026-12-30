@@ -100,6 +100,13 @@ export function clearCrsRegistry() {
  * The PROJ definition of `code`, from the registry, or null when it has
  * none. Looked up once per code; a failure is not remembered, so a lookup
  * that failed on a flaky network is tried again next time.
+ *
+ * `options.signal` is deliberately NOT passed to the fetch. The promise is
+ * SHARED by every caller asking for the same code, so binding it to the first
+ * caller's signal let one cancelled layer abort a lookup a live layer was
+ * awaiting -- which surfaced as `ICEBERG_CRS_UNSUPPORTED` on a table that is
+ * perfectly drawable. One small text file, fetched once per code, is not
+ * worth that. The signal is still honoured everywhere ELSE on the read path.
  * @param {string} code e.g. `EPSG:2263`
  * @param {{ fetch?: typeof fetch, signal?: AbortSignal }} [options]
  * @returns {Promise<string|null>}
@@ -116,7 +123,7 @@ export function lookupCrsDefinition(code, options = {}) {
     if (!match) return null;
     const url = EPSG_DEFINITION_URL.replace('{code}', match[1]);
     const doFetch = options.fetch ?? globalThis.fetch;
-    const response = await doFetch(url, { signal: options.signal });
+    const response = await doFetch(url);
     if (!response.ok) return null;
     const text = (await response.text()).trim();
     // A code it does not have answers 200 with an HTML page or an empty
@@ -301,7 +308,18 @@ export function reprojectGeometry(geometry, transform) {
  */
 export const BOX_EDGE_SAMPLES = 9;
 
-/** The outline of a box, sampled along its edges, in the box's own units. */
+/**
+ * The outline of a box, sampled along its edges, in the box's own units.
+ *
+ * It interpolates `bbox[0] -> bbox[2]` linearly, which is the long way round
+ * for an ANTIMERIDIAN-WRAPPED lon/lat box (`w > e`, e.g. `[170, -10, -170,
+ * 10]`). That is deliberately not handled here: the callers normalise such a
+ * box to the full longitude range BEFORE it reaches a transform
+ * (`unwrapViewBbox`), so what arrives is always `w <= e`. Were one to slip
+ * through, the samples would cover more of the world than the view, which
+ * widens the projected box and therefore prunes LESS -- the conservative
+ * failure, not a wrong box.
+ */
 function outline(bbox, samples = BOX_EDGE_SAMPLES) {
   const points = [];
   const steps = Math.max(2, samples) - 1;
@@ -315,16 +333,40 @@ function outline(bbox, samples = BOX_EDGE_SAMPLES) {
 
 /**
  * The smallest box in `units` that holds every point of `bbox`'s outline,
- * or null when nothing survives the transform.
+ * or null when the transform cannot express the whole box.
+ *
+ * ANY non-finite sample makes the answer null, not just all of them. A view
+ * that reaches outside a projection's domain -- a State Plane or UTM zone,
+ * next to which proj4 happily answers Infinity rather than refusing -- loses
+ * some edge samples and keeps others, and the box the survivors describe is
+ * SMALLER than the view. Pruning files and row groups against a box that is
+ * too small drops data that really is in view, and reports `complete: true`
+ * while doing it. A null here becomes `bboxUnusable` on the read, which says
+ * so.
  * @param {[number, number, number, number]} bbox
  * @param {(p: number[]) => number[]} project
  */
 export function projectBox(bbox, project) {
   const points = outline(bbox).map((p) => project(p));
-  const xs = points.map((p) => p[0]).filter(Number.isFinite);
-  const ys = points.map((p) => p[1]).filter(Number.isFinite);
-  if (!xs.length || !ys.length) return null;
+  if (!points.length) return null;
+  if (!points.every((p) => Number.isFinite(p?.[0]) && Number.isFinite(p?.[1]))) return null;
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
   return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+/**
+ * A lon/lat view box with any antimeridian wrap taken out of it: `w > e`
+ * means the box spans the dateline, and every pruning rule here compares
+ * `[xmin, …, xmax]` boxes with `boxesIntersect`, which reads such a box as
+ * its own COMPLEMENT -- so a file at 175°E would be pruned away from a view
+ * of 170°E..170°W. Widening the longitude span to the whole world prunes by
+ * latitude only: less narrowing, never a wrong answer.
+ * @param {[number, number, number, number]|null} bbox `[w, s, e, n]` in lon/lat
+ */
+export function unwrapViewBbox(bbox) {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return bbox;
+  return bbox[0] > bbox[2] ? [-180, bbox[1], 180, bbox[3]] : bbox;
 }
 
 /**

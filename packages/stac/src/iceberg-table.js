@@ -37,7 +37,7 @@ import { CngError } from '@cngeo/spec';
 import { decodeWkbGeometry } from '@cngeo/extract-core';
 import { loadIcebird } from './icebird-loader.js';
 import { locationPrefix, patchedResolver } from './icebird-patches/index.js';
-import { bboxToCrs, crsOfGeoType, lonLatTransform, projectBox, reprojectGeometry } from './iceberg-crs.js';
+import { bboxToCrs, crsOfGeoType, lonLatTransform, projectBox, reprojectGeometry, unwrapViewBbox } from './iceberg-crs.js';
 
 /** Features one `features()` call returns when the caller names no limit. */
 export const DEFAULT_FEATURE_LIMIT = 5000;
@@ -189,6 +189,26 @@ export function decodeGeoBound(bounds, fieldId) {
 
 
 /**
+ * A manifest entry's lower/upper geometry bound as an `[xmin, ymin, xmax,
+ * ymax]` box, or null when there is nothing prunable there.
+ *
+ * `lower.x > upper.x` does NOT mean a writer swapped them: Iceberg v3 defines
+ * it as a bound that WRAPS THE ANTIMERIDIAN (a file holding features at both
+ * 179°E and 179°W). `Math.min`/`Math.max` would turn that into its
+ * complement -- a box covering everything BUT the file's data -- and prune
+ * away exactly the files a view of Fiji or Chukotka needs. So the x extent is
+ * unprunable there and the whole box is dropped, which keeps the file.
+ * Latitude never wraps, so y is still normalised.
+ * @param {[number, number]|null} lower
+ * @param {[number, number]|null} upper
+ */
+export function boundsToBox(lower, upper) {
+  if (!lower || !upper) return null;
+  if (lower[0] > upper[0]) return null;
+  return [lower[0], Math.min(lower[1], upper[1]), upper[0], Math.max(lower[1], upper[1])];
+}
+
+/**
  * The row ranges of a data file whose geometry could be inside `bbox`, from
  * the file footer's native Parquet GeospatialStatistics -- a per-row-group
  * bounding box that DuckDB and every other GeoParquet 2.0 writer publishes
@@ -235,17 +255,31 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
       return sum + Number(col?.meta_data?.total_compressed_size ?? 0);
     }, 0);
 
+  // With no bbox the rows wanted are the FIRST ones, so planning stops as
+  // soon as enough row groups are covered. Without this the plan charged the
+  // budget for groups `clipRanges` then threw away, and a read bounded by its
+  // ROW limit reported `budgetStopped: true` and a bytes reason.
+  const maxRows = Number.isFinite(options.maxRows) && options.maxRows > 0 ? options.maxRows : Infinity;
+
   /** @type {Array<[number, number]>} */
   const ranges = [];
   let rowStart = 0;
   let kept = 0;
+  let keptRows = 0;
   let bytes = 0;
   let budgetStopped = false;
   for (const group of groups) {
     const rows = Number(group.num_rows) || 0;
     const rowEnd = rowStart + rows;
     const box = path ? statsOf((group.columns ?? []).find((col) => pathOf(col) === path)) : null;
-    const usable = box && [box.xmin, box.ymin, box.xmax, box.ymax].every((v) => typeof v === 'number' && Number.isFinite(v));
+    const usable =
+      box &&
+      [box.xmin, box.ymin, box.xmax, box.ymax].every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+      // xmin > xmax is an ANTIMERIDIAN-WRAPPED bound, not a broken one (the
+      // same convention as a manifest's, see `boundsToBox`). Comparing it as
+      // an ordinary box reads it as its own complement and drops a group that
+      // really is in view, so it is treated as unprunable and kept.
+      box.xmin <= box.xmax;
     // A group with no usable statistics cannot be ruled out, so it is kept.
     const inView = !bbox || !usable || boxesIntersect([box.xmin, box.ymin, box.xmax, box.ymax], bbox);
     if (inView) {
@@ -259,9 +293,16 @@ export function rowRangesForBbox(metadata, column, bbox, options = {}) {
       }
       bytes += cost;
       kept += 1;
+      keptRows += rows;
       const last = ranges[ranges.length - 1];
       if (last && last[1] === rowStart) last[1] = rowEnd;
       else ranges.push([rowStart, rowEnd]);
+      // Enough rows for the caller's limit: stop PLANNING, so nothing beyond
+      // it is charged to the budget. Not a budget stop -- the limit bound it.
+      if (keptRows >= maxRows) {
+        rowStart = rowEnd;
+        break;
+      }
     }
     rowStart = rowEnd;
   }
@@ -316,30 +357,74 @@ export function settleIntegers(features, columns, unsafeColumns) {
   }
 }
 
-/** A resolver that counts requests and bytes, and caches the small files. */
-function instrumentedResolver(base, stats) {
-  /** @type {Map<string, Promise<any>>} */
-  const sources = new Map();
-  const cacheable = (path) => /\.(avro|json)(\.gz)?(\?|$)/i.test(path);
+/**
+ * How much of the END of a data file counts as "the footer" for caching. A
+ * parquet footer is the last few KB, but hyparquet asks for a generous tail
+ * (and then the page index beside it), and icebird's `readDataFile` re-reads
+ * that tail on EVERY call -- once per row range, per file, per read. One MiB
+ * is well past any real footer and far short of a data page.
+ */
+const TAIL_CACHE_BYTES = 1024 * 1024;
+
+/**
+ * A resolver that counts requests and bytes, and caches what is worth caching.
+ *
+ * Two kinds of read are held:
+ *   - a whole `.avro`/`.json` file (the manifest list, the manifests, the
+ *     metadata): small, read repeatedly, and immutable for a commit;
+ *   - the TAIL of any other file -- a data file's parquet footer. Both this
+ *     class and icebird re-read it, so without this a follow-view pan pays
+ *     for every selected file's footer again on every read.
+ *
+ * Data pages are never cached: they are the bytes the budget exists to bound.
+ *
+ * A SHORT read -- fewer bytes back than the range asked for -- is never
+ * cached. `icebird-patches/short-reads.js` retries exactly that case, and a
+ * cache that answered the retry with the same short slice would make the
+ * retry pointless.
+ *
+ * The caches are handed in rather than closed over so the table can drop
+ * them: see `close()` and the manifest TTL in `_loadManifests`.
+ * @param {{ sources: Map<string, Promise<any>>, slices: Map<string, Promise<ArrayBuffer>> }} caches
+ */
+function instrumentedResolver(base, stats, caches = { sources: new Map(), slices: new Map() }) {
+  const { sources, slices } = caches;
+  const whole = (path) => /\.(avro|json)(\.gz)?(\?|$)/i.test(path);
   return {
     ...base,
     reader(path, byteLength) {
       const open = async () => {
         const source = await base.reader(path, byteLength);
-        /** @type {Map<string, Promise<ArrayBuffer>>} */
-        const slices = new Map();
+        const size = Number(source.byteLength ?? byteLength);
+        /**
+         * Is this range worth holding on to? Keyed by PATH as well as range,
+         * because the cache outlives the reader: one `features()` call opens
+         * a reader per file and icebird opens its own beside it.
+         */
+        const tailFrom = size - TAIL_CACHE_BYTES;
+        const holdable = (start, end) =>
+          whole(path) ||
+          // `size > TAIL_CACHE_BYTES` matters: without it every byte of a file
+          // smaller than the window counts as its tail, and the cache would
+          // hold DATA PAGES -- the bytes the budget exists to bound -- and
+          // answer a second read of a small file from memory.
+          (Number.isFinite(size) && size > TAIL_CACHE_BYTES && Number(start) >= tailFrom && (end == null || Number(end) >= tailFrom));
         return {
           ...source,
           slice(start, end) {
-            const key = `${start}:${end ?? ''}`;
-            const held = cacheable(path) ? slices.get(key) : undefined;
+            const key = `${path}#${start}:${end ?? ''}`;
+            const keep = holdable(start, end);
+            const held = keep ? slices.get(key) : undefined;
             if (held) return held;
             const read = Promise.resolve(source.slice(start, end)).then((buffer) => {
               stats.requests += 1;
               stats.bytes += buffer.byteLength ?? 0;
+              // A short answer is the one `short-reads.js` retries. Holding it
+              // would hand the retry the same short bytes for ever.
+              if (keep && end != null && (buffer.byteLength ?? 0) < Number(end) - Number(start) && slices.get(key) === read) slices.delete(key);
               return buffer;
             });
-            if (cacheable(path)) {
+            if (keep) {
               slices.set(key, read);
               read.catch(() => {
                 if (slices.get(key) === read) slices.delete(key);
@@ -349,7 +434,10 @@ function instrumentedResolver(base, stats) {
           },
         };
       };
-      if (!cacheable(path)) return open();
+      // Only the small immutable files share a READER; a data file's reader is
+      // opened per call, because the byte length a caller passes differs
+      // between them and a stale one would read the footer in the wrong place.
+      if (!whole(path)) return open();
       let opened = sources.get(path);
       if (!opened) {
         opened = open();
@@ -383,7 +471,8 @@ export async function openIcebergTable(url, options = {}) {
   }
   const icebird = await loadIcebird();
   const stats = { requests: 0, bytes: 0 };
-  const { resolver, rebase } = patchedResolver(instrumentedResolver(icebird.urlResolver(), stats), split.tableUrl);
+  const caches = { sources: new Map(), slices: new Map() };
+  const { resolver, rebase } = patchedResolver(instrumentedResolver(icebird.urlResolver(), stats, caches), split.tableUrl);
   let metadata;
   try {
     metadata = await icebird.icebergMetadata({ tableUrl: split.tableUrl, metadataFileName: split.metadataFileName, resolver });
@@ -399,7 +488,7 @@ export async function openIcebergTable(url, options = {}) {
   }
   // Only now is `location` known, which is what the rebase patch needs.
   rebase.from = locationPrefix(metadata);
-  return new IcebergTable({ url, ...split, metadata, icebird, resolver, stats, options });
+  return new IcebergTable({ url, ...split, metadata, icebird, resolver, stats, caches, options });
 }
 
 /**
@@ -434,7 +523,8 @@ export async function openIcebergTableWith({ metadata, metadataText, tableUrl, r
   }
   const icebird = icebirdModules;
   const stats = { requests: 0, bytes: 0 };
-  const { resolver, rebase } = patchedResolver(instrumentedResolver(given, stats), tableUrl);
+  const caches = { sources: new Map(), slices: new Map() };
+  const { resolver, rebase } = patchedResolver(instrumentedResolver(given, stats, caches), tableUrl);
   rebase.from = locationPrefix(metadata);
   return new IcebergTable({
     url: url ?? `${tableUrl}/metadata/(dropped)`,
@@ -444,6 +534,7 @@ export async function openIcebergTableWith({ metadata, metadataText, tableUrl, r
     icebird,
     resolver,
     stats,
+    caches,
     options,
   });
 }
@@ -473,7 +564,7 @@ async function explainFetchFailure(url, cause, options = {}) {
 
 export class IcebergTable {
   /** @param {any} parts Built by `openIcebergTable`; not a public constructor. */
-  constructor({ url, tableUrl, metadataFileName, metadata, icebird, resolver, stats, options }) {
+  constructor({ url, tableUrl, metadataFileName, metadata, icebird, resolver, stats, caches, options }) {
     /** The metadata.json URL it was opened from. */
     this.url = url;
     /** The table root URL. */
@@ -486,18 +577,37 @@ export class IcebergTable {
     this._icebird = icebird;
     this._resolver = resolver;
     this._stats = stats;
+    /** The resolver's own read caches, so `close()` can let go of them. */
+    this._caches = caches ?? { sources: new Map(), slices: new Map() };
     this._options = options ?? {};
     /** @type {Map<string, Promise<any>>} snapshot id (or '') -> manifests */
     this._manifests = new Map();
+    /** @type {Map<string, Promise<any>>} data file path -> its parquet footer */
+    this._footers = new Map();
     /** @type {Map<string, any>} */
     this._transforms = new Map();
+    /** @type {Array<any>|null} `snapshots`, built once: the metadata never changes. */
+    this._snapshotList = null;
     this._closed = false;
   }
 
-  /** The table's current snapshot id, as a decimal string, or null. */
+  /** True once `close()` has been called. Reads still work; they pay again. */
+  get closed() {
+    return this._closed;
+  }
+
+  /**
+   * The table's current snapshot id, as a decimal string, or null.
+   *
+   * A NEGATIVE id is null: the Iceberg spec writes `current-snapshot-id: -1`
+   * for a table that has no snapshot at all (an empty v1 table), and carrying
+   * that through would ask the manifests for snapshot `-1n`.
+   */
   get currentSnapshotId() {
     const id = this.metadata['current-snapshot-id'];
-    return id === null || id === undefined ? null : String(id);
+    if (id === null || id === undefined) return null;
+    const text = String(id);
+    return digits.test(text) ? text : null;
   }
 
   /**
@@ -512,6 +622,10 @@ export class IcebergTable {
    * @returns {Array<{id: string, timestamp: string|null, operation: string|null, rows: number|null, files: number|null, current: boolean, schemaId: number|null, sequence: number}>}
    */
   get snapshots() {
+    // Built once and kept: a panel reads this getter on every render, and
+    // `rowCount()`/`features()` read it per call, over metadata that cannot
+    // change for the life of the table.
+    if (this._snapshotList) return this._snapshotList;
     const current = this.currentSnapshotId;
     const list = (this.metadata.snapshots ?? []).map((snapshot) => {
       const total = summaryCount(snapshot.summary, 'total-records');
@@ -529,7 +643,8 @@ export class IcebergTable {
         sequence: Number(snapshot['sequence-number']) || 0,
       };
     });
-    return list.sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? '') || b.sequence - a.sequence);
+    this._snapshotList = list.sort((a, b) => (b.timestamp ?? '').localeCompare(a.timestamp ?? '') || b.sequence - a.sequence);
+    return this._snapshotList;
   }
 
   /**
@@ -618,12 +733,24 @@ export class IcebergTable {
     return { requests: this._stats.requests, bytes: this._stats.bytes };
   }
 
+  /** Forget the manifest-list and manifest bytes the resolver is holding. */
+  _dropManifestCaches() {
+    for (const map of [this._caches.sources, this._caches.slices]) {
+      for (const key of [...map.keys()]) if (/\.avro(\.gz)?(#|\?|$)/i.test(key)) map.delete(key);
+    }
+  }
+
   async _loadManifests(snapshotId) {
     const key = snapshotId ?? '';
     let held = this._manifests.get(key);
     if (held && Date.now() - held.at > CACHE_TTL_MS) {
       this._manifests.delete(key);
       held = undefined;
+      // The resolver's own cache has to go with it, or the TTL buys nothing:
+      // re-decoding the SAME avro bytes can never reveal a new commit. Only
+      // the manifest files are dropped; a data file's footer is immutable
+      // (its path names one written file) and is kept.
+      this._dropManifestCaches();
     }
     if (!held) {
       const promise = (async () => {
@@ -666,15 +793,25 @@ export class IcebergTable {
     const snapshotId = this.resolveSnapshotId(options.snapshotId);
     const { geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
     const { dataEntries, deleteEntries } = await this._loadManifests(snapshotId);
+    // ONLY a native v3 geo type has geometry bounds in its manifest. For a
+    // pre-v3 table the geometry is a `binary` column read as WKB by
+    // convention (`schema()` says `encoding: 'wkb'`), and Iceberg truncates a
+    // binary column's bounds as BYTES -- so the first 16 of them are the head
+    // of a WKB blob, not two float64s. Decoding them yields denormals near
+    // zero: every file's box lands at 0/0, a view bbox prunes all of them,
+    // `extent()` frames the map on the Gulf of Guinea, and the read reports
+    // `complete: true`. A null bbox is the honest answer -- the file is kept
+    // and never pruned, which is what every other unreadable bound does here.
+    const bounded = geometry?.id != null && geometry.encoding === 'native';
     const files = dataEntries.map((entry) => {
       const file = entry.data_file;
-      const lower = geometry?.id == null ? null : decodeGeoBound(file.lower_bounds, geometry.id);
-      const upper = geometry?.id == null ? null : decodeGeoBound(file.upper_bounds, geometry.id);
+      const lower = bounded ? decodeGeoBound(file.lower_bounds, geometry.id) : null;
+      const upper = bounded ? decodeGeoBound(file.upper_bounds, geometry.id) : null;
       return {
         url: file.file_path,
         rows: asNumber(file.record_count) || 0,
         bytes: asNumber(file.file_size_in_bytes) || 0,
-        bbox: lower && upper ? [Math.min(lower[0], upper[0]), Math.min(lower[1], upper[1]), Math.max(lower[0], upper[0]), Math.max(lower[1], upper[1])] : null,
+        bbox: boundsToBox(lower, upper),
         entry,
       };
     });
@@ -702,6 +839,9 @@ export class IcebergTable {
     const { geometry } = this.schema({ snapshotId, geometryColumn: options.geometryColumn });
     if (!geometry) return null;
     const { files } = await this.files({ snapshotId, geometryColumn: options.geometryColumn });
+    // Every box here is already `xmin <= xmax`: `boundsToBox` drops an
+    // antimeridian-wrapped bound rather than inverting it, so this union
+    // cannot emit a box's complement as the table's extent.
     const boxes = files.map((f) => f.bbox).filter(Boolean);
     if (!boxes.length) return null;
     const box = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
@@ -714,6 +854,31 @@ export class IcebergTable {
     // Sampled along the edges, not corner to corner: a conic projection
     // curves them, and this box is what a map is framed on.
     return transform ? projectBox(box, (p) => transform.forward(p)) : box;
+  }
+
+  /**
+   * A data file's parquet footer, read once for the life of the table.
+   *
+   * A file's path names ONE written file, so its footer cannot change: a
+   * follow-view pan that re-reads the same files should not pay for their
+   * footers again (icebird's `readDataFile` re-reads the tail itself, which
+   * the resolver's tail cache covers). Dropped by `close()`.
+   * @param {{ file_path: string, file_size_in_bytes?: number|bigint }} dataFile
+   */
+  _footerOf(dataFile) {
+    const path = dataFile.file_path;
+    let held = this._footers.get(path);
+    if (!held) {
+      held = (async () => {
+        const source = await this._resolver.reader(path, asNumber(dataFile.file_size_in_bytes) || undefined);
+        return this._icebird.readParquetMetadata(source);
+      })();
+      this._footers.set(path, held);
+      held.catch(() => {
+        if (this._footers.get(path) === held) this._footers.delete(path);
+      });
+    }
+    return held;
   }
 
   async _transformFor(crs) {
@@ -792,7 +957,10 @@ export class IcebergTable {
 
     const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.trunc(options.limit) : DEFAULT_FEATURE_LIMIT;
     const maxBytes = options.maxBytes === Infinity || (Number.isFinite(options.maxBytes) && options.maxBytes > 0) ? options.maxBytes : DEFAULT_BYTE_BUDGET;
-    const viewBbox = Array.isArray(options.bbox) && options.bbox.length === 4 ? options.bbox : null;
+    // A view that crosses the antimeridian arrives as `w > e`, which every
+    // box comparison here would read as the box's complement. It is widened
+    // to the whole world instead: narrowed by latitude only, never wrongly.
+    const viewBbox = Array.isArray(options.bbox) && options.bbox.length === 4 ? unwrapViewBbox(options.bbox) : null;
     // File bounds and row coordinates are in the TABLE's CRS, so the view box
     // moves into that CRS rather than every bound moving out of it. That
     // transform can fail -- a view outside a projection's domain comes back
@@ -833,6 +1001,8 @@ export class IcebergTable {
     let budgetStopped = false;
     /** Set when `onFeatures` resolved `false`: the caller has what it wants. */
     let stoppedByCaller = false;
+    /** How many features have already been through `settleIntegers`. */
+    let settledThrough = 0;
 
     for (const file of selected) {
       if (features.length >= limit) break;
@@ -864,14 +1034,22 @@ export class IcebergTable {
       /** @type {Array<[number, number]>} */
       let ranges = [[0, bboxInCrs ? file.rows : Math.min(file.rows, limit - features.length)]];
       {
+        let footer;
         try {
-          const source = await this._resolver.reader(file.entry.data_file.file_path, asNumber(file.entry.data_file.file_size_in_bytes) || undefined);
-          const footer = await this._icebird.readParquetMetadata(source);
+          footer = await this._footerOf(file.entry.data_file);
+        } catch {
+          footer = null;
+        }
+        if (footer) {
           const narrowed = rowRangesForBbox(footer, geometry.name, bboxInCrs, {
             maxBytes: maxBytes === Infinity ? Infinity : Math.max(0, maxBytes - bytesPlanned),
             columns: [geometry.name, ...attributes],
             // Only the very first group of the whole read may go over.
             allowOverBudget: bytesPlanned === 0,
+            // With no bbox, planning stops once the rows still wanted are
+            // covered, so the budget is charged for what is read and not for
+            // what `clipRanges` is about to discard.
+            maxRows: bboxInCrs ? Infinity : limit - features.length,
           });
           if (narrowed) {
             rowGroupsRead += narrowed.groups;
@@ -885,8 +1063,19 @@ export class IcebergTable {
             // With a bbox, matching rows can be anywhere in the group.
             ranges = bboxInCrs ? narrowed.ranges : clipRanges(narrowed.ranges, limit - features.length);
           }
-        } catch {
-          /* a footer this cannot read is a file read whole, not a failure */
+        } else {
+          // A footer this cannot read is a file read WHOLE -- which is the one
+          // thing the byte budget exists to prevent. A transient footer
+          // failure on the 554 MB unosat table would otherwise pull all of it
+          // with nothing charged. The manifest's declared size is what there
+          // is to charge, and it is always published.
+          const declared = asNumber(file.entry.data_file.file_size_in_bytes) || 0;
+          if (bytesPlanned > 0 && maxBytes !== Infinity && bytesPlanned + declared > maxBytes) {
+            budgetStopped = true;
+            filesRead -= 1;
+            break;
+          }
+          bytesPlanned += declared;
         }
         stop();
       }
@@ -905,6 +1094,13 @@ export class IcebergTable {
             positionDeletesMap: deleteMaps.positionDeletesMap,
             equalityDeleteGroups: deleteMaps.equalityDeleteGroups,
             wantedColumns: [geometry.name, ...attributes],
+            // icebird's own default is 1 group at a time, which makes a
+            // multi-group range a serial round trip each. Four is what
+            // icebird's `icebergRead` uses, and it bounds peak memory at
+            // about four decoded row groups -- this repo's engine default of
+            // 12 would be four times the heap on a table of 15 MB groups,
+            // which is the case the byte budget above exists for.
+            rowGroupConcurrency: 4,
             signal,
           })) {
             stop();
@@ -974,7 +1170,16 @@ export class IcebergTable {
         // reads) must never be given a BigInt. The shared Set keeps the
         // whole read's columns to one type.
         const batch = features.slice(batchStart);
+        const knownUnsafe = new Set(unsafeColumns);
         settleIntegers(batch, attributes, unsafeColumns);
+        settledThrough = features.length;
+        // A column this batch found unsafe makes every EARLIER batch's values
+        // strings too, or the column has two types in one source. Only the
+        // newly-unsafe columns are revisited, and only over what came before:
+        // re-scanning every feature and every column after every batch is
+        // quadratic on a long read.
+        const late = [...unsafeColumns].filter((name) => !knownUnsafe.has(name));
+        if (late.length && batchStart > 0) settleIntegers(features.slice(0, batchStart), late, unsafeColumns);
         // AWAITED, and `false` stops the read. Awaiting is what makes the
         // back-pressure real: a caller accounting for what it has been given
         // (a working copy charging its byte budget) gets to decide before the
@@ -988,15 +1193,29 @@ export class IcebergTable {
       }
     }
 
-    settleIntegers(features, attributes, unsafeColumns);
+    // Only what no batch has settled yet; a column a late batch found unsafe
+    // was carried back over the earlier ones when it was found.
+    if (settledThrough < features.length) {
+      const knownUnsafe = new Set(unsafeColumns);
+      settleIntegers(features.slice(settledThrough), attributes, unsafeColumns);
+      const late = [...unsafeColumns].filter((name) => !knownUnsafe.has(name));
+      if (late.length && settledThrough > 0) settleIntegers(features.slice(0, settledThrough), late, unsafeColumns);
+    }
 
+    // `budgetStopped` counts whatever it drew, ZERO INCLUDED. A read that
+    // spent its budget on files whose rows all fell outside the view used to
+    // report `complete: true` with no features and no reason -- so a panel
+    // said "nothing in this view" about a table most of whose files it never
+    // opened. Being empty is not the same as being finished.
     const truncated =
-      (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) ||
-      (budgetStopped && features.length > 0);
+      (features.length >= limit && (filesRead < selected.length || rowsScanned < selected.reduce((sum, f) => sum + f.rows, 0))) || budgetStopped;
+    const megabytes = (bytesPlanned / 1024 / 1024).toFixed(0);
     const reason = stoppedByCaller
       ? `${features.length} features, and the caller stopped the read`
-      : budgetStopped && features.length > 0
-      ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${(bytesPlanned / 1024 / 1024).toFixed(0)} MB of this table holds — the rest was not read`
+      : budgetStopped && features.length === 0
+      ? `nothing in this view in the ${megabytes} MB of this table that could be read — the rest was not read, so zoom in or raise the byte budget`
+      : budgetStopped
+      ? `${features.length.toLocaleString()} feature${features.length === 1 ? '' : 's'} is what ${megabytes} MB of this table holds — the rest was not read`
       : bboxUnusable
       ? `the view could not be expressed in the table's own CRS (${geometry.crs}), so the whole table was read up to the limit`
       : truncated
@@ -1060,10 +1279,22 @@ export class IcebergTable {
     };
   }
 
-  /** Drop the cached manifests. The metadata stays; re-`open()` for a new commit. */
+  /**
+   * Let go of everything this table is holding: the decoded manifests, the
+   * data files' footers, the CRS transforms, AND the resolver's own cached
+   * bytes -- a manifest file is held whole, so without that last one a closed
+   * table still pinned every manifest it had read.
+   *
+   * The metadata stays, and so does the ability to read: a `features()` call
+   * after `close()` works, it just pays for the manifests again. (Re-`open()`
+   * the table for a new commit; `closed` says whether this was called.)
+   */
   close() {
     this._closed = true;
     this._manifests.clear();
+    this._footers.clear();
     this._transforms.clear();
+    this._caches.sources.clear();
+    this._caches.slices.clear();
   }
 }

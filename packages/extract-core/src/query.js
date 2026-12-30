@@ -141,7 +141,11 @@ export async function queryRows(dataset, area, filter, options = {}) {
       enginePlan,
       async (batch) => {
         const out = batch.objects.map((raw) => projectRow(raw, outputColumns, geometryColumn, mode));
-        rows.push(...out);
+        // One batch is one row group, whose size nobody here controls --
+        // the live registry index reached 121,144 rows in a single group,
+        // and `push(...out)` passes each row as an argument, which blows
+        // the call stack somewhere past ~65k. A loop has no such limit.
+        for (const row of out) rows.push(row);
         await options.onRows?.(out);
       },
       {

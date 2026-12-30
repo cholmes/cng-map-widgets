@@ -589,12 +589,52 @@ test('files: every data file with its rows, bytes and manifest geometry bounds -
   assert.equal(icebird.calls.readDataFile.length, 0, 'the manifests answer this; the data files are not touched');
 });
 
-test('files: bounds are normalised, so a writer that swaps them cannot invert the box', async () => {
+test('files: a latitude bound the writer swapped is normalised', async () => {
   const swapped = dataEntry('https://h/d/a.parquet', 10, null);
-  swapped.data_file.lower_bounds = [{ key: GEOM_FIELD_ID, value: bound(10, 20) }];
-  swapped.data_file.upper_bounds = [{ key: GEOM_FIELD_ID, value: bound(-10, -20) }];
+  swapped.data_file.lower_bounds = [{ key: GEOM_FIELD_ID, value: bound(-10, 20) }];
+  swapped.data_file.upper_bounds = [{ key: GEOM_FIELD_ID, value: bound(10, -20) }];
   const { table } = await tableWith({ dataEntries: [swapped] });
-  assert.deepEqual((await table.files()).files[0].bbox, [-10, -20, 10, 20]);
+  assert.deepEqual((await table.files()).files[0].bbox, [-10, -20, 10, 20], 'y is min/max; latitude never wraps');
+});
+
+test('files: a bound whose x wraps the antimeridian is kept unprunable, not inverted', async () => {
+  // Iceberg v3 defines `lower.x > upper.x` as a bound that WRAPS the
+  // antimeridian -- a file with features at 179E and 179W. Normalising it
+  // with min/max produces the box's COMPLEMENT: everything but the data.
+  // A view of Fiji then prunes away the one file that holds Fiji, and the
+  // read says `complete: true`.
+  const wrapped = dataEntry('https://h/d/a.parquet', 10, null);
+  wrapped.data_file.lower_bounds = [{ key: GEOM_FIELD_ID, value: bound(179, -18) }];
+  wrapped.data_file.upper_bounds = [{ key: GEOM_FIELD_ID, value: bound(-179, -16) }];
+  const { table } = await tableWith({ dataEntries: [wrapped], rowsFor: () => pointBatches(2, 179, 179.5, -17) });
+  assert.equal((await table.files()).files[0].bbox, null, 'no box, so the file can never be pruned');
+  const out = await table.features({ bbox: [178, -19, 180, -15] });
+  assert.equal(out.counts.filesPruned, 0);
+  assert.equal(out.features.length, 2, 'and the features in view are drawn');
+});
+
+test('files: a pre-v3 WKB column publishes no usable bounds, and none are invented', async () => {
+  // A pre-v3 geometry is a `binary` column read as WKB by convention, and
+  // Iceberg truncates a binary column's bounds as BYTES: the first 16 of them
+  // are the head of a WKB blob, which as two float64s decodes to denormals
+  // near zero. Every file's box then lands at 0/0, a bbox prunes all of them,
+  // and `extent()` frames the map on the Gulf of Guinea.
+  const wkbBytes = new Uint8Array([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const entry = dataEntry('https://h/d/a.parquet', 4, null);
+  entry.data_file.lower_bounds = [{ key: 7, value: wkbBytes }];
+  entry.data_file.upper_bounds = [{ key: 7, value: wkbBytes }];
+  const { table } = await tableWith({
+    metadata: metadataDoc({
+      'current-schema-id': 31,
+      schemas: [{ 'schema-id': 31, fields: [{ id: 7, name: 'geometry', type: 'binary' }] }],
+      snapshots: [{ 'snapshot-id': 1, 'timestamp-ms': 1, 'sequence-number': 1, 'schema-id': 31 }],
+      'current-snapshot-id': 1,
+    }),
+    dataEntries: [entry],
+  });
+  assert.equal(table.schema().geometry.encoding, 'wkb');
+  assert.equal((await table.files()).files[0].bbox, null, 'truncated WKB is not a bounding box');
+  assert.equal(await table.extent(), null, 'and the map is not framed on 0/0');
 });
 
 test('files: a table with delete manifests says so', async () => {
@@ -1776,4 +1816,122 @@ test('features: a batch handed to onFeatures is settled before it is handed over
   // -- in BOTH batches, including the one handed over before it was seen.
   assert.deepEqual(out.features.map((f) => f.properties.big), ['7', '9007199254740993']);
   assert.deepEqual(batches[0].map((f) => f.properties.big), ['7']);
+});
+
+// --- what the budget says it did -------------------------------------------
+
+test('features: a budget-stopped read that drew NOTHING still says it is incomplete', async () => {
+  // The one that looked like an empty view and was not: the budget was spent
+  // on row groups whose rows all fell outside the box, and `truncated` only
+  // counted a budget stop when at least one feature came back. The read then
+  // reported `complete: true` with no features and no reason, so the panel
+  // said "nothing in this view" about a table most of whose files it had
+  // never opened.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, [-100, 0, 100, 50], 80e6), dataEntry('https://h/d/b.parquet', 2, [-100, 0, 100, 50], 80e6)],
+    // Every row is far from the view box below, so nothing is drawn.
+    rowsFor: () => [[{ geometry: point(90, 45), id: 'far' }]],
+    footer: fatFooter([40, 40]), // no statistics: the groups cannot be pruned, only afforded
+  });
+  const out = await table.features({ bbox: [-1, -1, 1, 1], maxBytes: 32e6 });
+  assert.equal(out.features.length, 0);
+  assert.equal(out.budgetStopped, true);
+  assert.equal(out.complete, false, 'being empty is not the same as being finished');
+  assert.equal(out.truncated, true);
+  assert.match(out.reason, /nothing in this view/);
+  assert.match(out.reason, /the rest was not read/);
+  assert.ok(out.counts.filesRead < out.counts.filesSelected, 'and a file was never opened');
+});
+
+test('features: a read the ROW limit bounds is not reported as a budget stop', async () => {
+  // The plan charged the budget for row groups `clipRanges` then discarded,
+  // so a 10-row read of 40 one-row groups reported 32 MB planned and
+  // `budgetStopped: true` -- a bytes reason for a read that spent 1 MB.
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 40, null, 40e6)],
+    rowsFor: () => pointBatches(10),
+    footer: fatFooter(Array.from({ length: 40 }, () => 1)),
+  });
+  const out = await table.features({ limit: 10 });
+  assert.equal(out.features.length, 10);
+  assert.equal(out.budgetStopped, false, 'the row limit bound it, not the bytes');
+  assert.equal(out.truncated, true, 'and it IS a sample: 10 of 40 rows');
+  assert.match(out.reason, /stopped at the limit/);
+  assert.ok(out.counts.bytesPlanned <= 11e6, `planned ${(out.counts.bytesPlanned / 1e6).toFixed(1)} MB for 10 of 40 rows`);
+  assert.deepEqual(icebird.calls.readDataFile.map((c) => [c.fileRowStart, c.fileRowEnd]), [[0, 10]]);
+});
+
+test('features: a file whose footer cannot be read is charged its declared size', async () => {
+  // Reading a file WHOLE is what the budget exists to prevent, and a footer
+  // that fails transiently is no reason to do it unbudgeted: 554 MB of the
+  // unosat table would arrive with nothing charged.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null, 30e6), dataEntry('https://h/d/b.parquet', 2, null, 30e6)],
+    rowsFor: () => [[{ geometry: point(1, 2), id: 'a' }]],
+    footer: null, // readParquetMetadata throws
+  });
+  const out = await table.features({ limit: 50, maxBytes: 32e6 });
+  assert.equal(out.counts.filesRead, 1, 'the second file would have blown the budget and was not opened');
+  assert.equal(out.counts.bytesPlanned, 30e6, "the manifest's declared size is what there is to charge");
+  assert.equal(out.budgetStopped, true);
+  assert.equal(out.complete, false);
+});
+
+test('rowRangesForBbox: a row group whose x bound wraps the antimeridian is kept', async () => {
+  // Parquet GeospatialStatistics carry the same convention as a manifest
+  // bound: xmin > xmax means the group wraps the dateline. Compared as an
+  // ordinary box it reads as its own complement.
+  const footer = fakeFooter({ rowsPer: 10, boxes: [[179, -18, -179, -16], [0, 0, 1, 1]] });
+  const out = rowRangesForBbox(footer, 'geometry', [178, -19, 180, -15]);
+  assert.deepEqual(out.ranges, [[0, 10]], 'the wrapped group is read; the other one really is elsewhere');
+});
+
+test('features: a view that crosses the antimeridian prunes by latitude, never by its complement', async () => {
+  // `[170, -10, -170, 10]` is a real map view. Compared as `[xmin … xmax]` it
+  // is the whole world EXCEPT the view, so the file holding 175E is pruned.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/fiji.parquet', 2, [174, -18, 179, -16]), dataEntry('https://h/d/arctic.parquet', 2, [10, 70, 20, 80])],
+    rowsFor: () => [[{ geometry: point(175, -17), id: 'a' }]],
+  });
+  const out = await table.features({ bbox: [170, -20, -170, -10] });
+  assert.equal(out.counts.filesPruned, 1, 'the Arctic file is out on latitude alone');
+  assert.equal(out.features.length, 1, 'and the file in view was read');
+});
+
+test('a v1 table whose current-snapshot-id is -1 reads as an empty table, not a crash', async () => {
+  // The spec writes -1 for "this table has no snapshot". It reached
+  // `BigInt('-1')` and asked the manifests for a snapshot that cannot exist.
+  const { table } = await tableWith({
+    metadata: {
+      'format-version': 1,
+      location: 'https://h/warehouse/t',
+      schema: { fields: [{ id: 1, name: 'g', type: 'geometry' }] },
+      snapshots: [],
+      'current-snapshot-id': -1,
+    },
+  });
+  assert.equal(table.currentSnapshotId, null);
+  assert.deepEqual(table.snapshots, []);
+  assert.equal(table.rowCount(), null);
+  const got = await table.files();
+  assert.deepEqual(got.files, []);
+  const out = await table.features();
+  assert.deepEqual(out.features, []);
+  assert.equal(out.snapshotId, null);
+});
+
+test('close(): the manifests, the footers and the resolver\'s own bytes all go', async () => {
+  const { table, icebird } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 2, null)],
+    rowsFor: () => [[{ geometry: point(1, 2), id: 'a' }]],
+  });
+  await table.features();
+  const footers = icebird.calls.footers.length;
+  await table.features();
+  assert.equal(icebird.calls.footers.length, footers, 'a second read re-uses the footer it already has');
+  assert.equal(table.closed, false);
+  table.close();
+  assert.equal(table.closed, true);
+  await table.features();
+  assert.ok(icebird.calls.footers.length > footers, 'and after close() it pays for it again');
 });

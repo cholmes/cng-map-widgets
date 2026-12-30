@@ -1029,7 +1029,12 @@ Three things worth knowing before you turn it on:
   the table's own CRS.
 - **A map move costs nothing** with a copy in hand — no debounce, because
   there is nothing to debounce. A snapshot change is still a refetch: another
-  snapshot is another table.
+  snapshot is another table. A layer with `followView: false` does not even
+  re-query the copy on a move: every row held is drawn wherever the map is,
+  so only the coverage sentence can change.
+- **`setConditions` and `setSort` both throw `COPY_INVALID` on a layer with
+  no copy**, rather than recording a filter or an order that is applied to
+  nothing.
 - The engine arrives lazily, like everything else here:
   `setCopyEngineModules(core)` beside `setIcebergModules()`, both checked
   when a copy layer is added rather than at load.
@@ -1042,7 +1047,11 @@ twice is refused by the manager rather than drawn twice.
 A **dropped** table is read from `File` objects the page holds, which no spec
 can carry, so the spec is `{ local: true, ref }` and the open table is handed
 over separately: `provideIcebergTable(ref, table)`. Call it yourself to draw a
-table you opened. `entriesFromDataTransfer(dataTransfer)` is the drop walk —
+table you opened — and **keep the disposer it returns**: the renderer never
+closes a table it did not open (the page owns it), so forgetting it and
+closing it when the layer goes is the caller's job. `IcebergControl`'s model
+does exactly that for a dropped table, including closing one it offered and
+nobody added. `entriesFromDataTransfer(dataTransfer)` is the drop walk —
 a dropped folder is not in `dataTransfer.files` at all, only in
 `webkitGetAsEntry()`, whose `readEntries()` returns at most 100 entries per
 call in Chromium and must be called until it comes back empty.

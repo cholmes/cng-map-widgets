@@ -463,3 +463,51 @@ test('projectBox: edges are sampled, because a conic projection curves them', ()
 test('projectBox: nothing finite is null, not a box of Infinity', () => {
   assert.equal(projectBox([0, 0, 1, 1], () => [Number.NaN, Number.NaN]), null);
 });
+
+test('projectBox: a box only SOME of whose samples survive is null, not a smaller box', async () => {
+  // The case the `half` transforms above step around, and the one that
+  // actually happens: a view that reaches past the edge of a State Plane or
+  // UTM zone, where proj4 answers Infinity for the outside rather than
+  // refusing. The survivors describe a box SMALLER than the view, and
+  // pruning files and row groups against it drops data that is really in
+  // view while the read reports `complete: true`.
+  const { projectBox: project, bboxToCrs: toCrs } = await import('../src/iceberg-crs.js');
+  const halfGone = ([x, y]) => (x > 0 ? [x, y] : [Number.POSITIVE_INFINITY, y]);
+  assert.equal(project([-1, -1, 1, 1], halfGone), null, 'half the outline is outside the domain');
+  assert.equal(toCrs([-1, -1, 1, 1], { inverse: halfGone }), null, 'and bboxToCrs says so too');
+  // A NaN in one ordinate of one sample is enough.
+  let n = 0;
+  assert.equal(project([0, 0, 1, 1], ([x, y]) => (n++ === 7 ? [Number.NaN, y] : [x, y])), null);
+});
+
+test('unwrapViewBbox: an antimeridian-crossing view widens rather than inverting', async () => {
+  const { unwrapViewBbox } = await import('../src/iceberg-crs.js');
+  // `w > e` is a real map view across the dateline. Every box comparison on
+  // the read path treats `[xmin … xmax]` literally, so such a box reads as
+  // its own complement and prunes away the files that hold the view.
+  assert.deepEqual(unwrapViewBbox([170, -10, -170, 10]), [-180, -10, 180, 10]);
+  assert.deepEqual(unwrapViewBbox([-10, -5, 10, 5]), [-10, -5, 10, 5], 'an ordinary box is untouched');
+  assert.deepEqual(unwrapViewBbox(null), null);
+});
+
+test('lookupCrsDefinition: a shared lookup is not bound to one caller\'s signal', async () => {
+  // Two layers ask for the same code; the promise is shared. Binding it to
+  // the first caller's signal let a cancelled layer abort the lookup a LIVE
+  // layer was awaiting, which surfaced as ICEBERG_CRS_UNSUPPORTED on a
+  // perfectly drawable table.
+  clearCrsRegistry();
+  const controller = new AbortController();
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push(init);
+    controller.abort();
+    return { ok: true, text: async () => '+proj=lcc +lat_1=1' };
+  };
+  const first = lookupCrsDefinition('EPSG:9999', { fetch: fetchImpl, signal: controller.signal });
+  const second = lookupCrsDefinition('EPSG:9999', { fetch: fetchImpl });
+  assert.equal(await first, '+proj=lcc +lat_1=1');
+  assert.equal(await second, '+proj=lcc +lat_1=1', 'the second caller is not punished for the first');
+  assert.equal(seen.length, 1, 'one fetch for one code');
+  assert.equal(seen[0]?.signal, undefined, 'and it carries no signal at all');
+  clearCrsRegistry();
+});

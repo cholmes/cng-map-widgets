@@ -383,6 +383,30 @@ test('fillWorkingCopy: a condition on a column outside the projection leaves the
   assert.match(copy.provenance.reason, /could not be applied/);
 });
 
+test('fillWorkingCopy: one unapplicable condition does not switch the others off', async () => {
+  // It used to: `const where = outside.length ? [] : compiled.where` dropped
+  // EVERY predicate as soon as one named a column the projection excludes, so
+  // a copy asked for "id contains 1 AND size_rank >= 1" held all five rows --
+  // a superset so wide it was no longer the thing the definition asked for,
+  // and the opposite of `queryCopy`, which matches NOTHING in that situation.
+  const { table } = await tableWith({
+    dataEntries: [dataEntry('https://h/d/a.parquet', 5, [-100, 40, -80, 40])],
+    rowsFor: () => [rowsAlong(5)],
+  });
+  const source = icebergCopySource(table, { fields: ['id'] });
+  const definition = createCopyDefinition({
+    conditions: [
+      { column: 'id', kind: 'text', op: 'contains', value: 'row-1' },
+      { column: 'size_rank', kind: 'number', op: 'gte', value: '1' },
+    ],
+  });
+  const { copy } = await fillWorkingCopy(source, definition);
+
+  assert.deepEqual(copy.rows.map((r) => r.id), ['row-1'], 'the condition that CAN be applied still is');
+  assert.equal(copy.provenance.complete, false, 'and the one that cannot still makes the copy incomplete');
+  assert.match(copy.provenance.reason, /size_rank/);
+});
+
 // --- the caller stopping the read -----------------------------------------
 
 test('read: onBatch resolving false stops the read and reports it, without cancelling the caller', async () => {

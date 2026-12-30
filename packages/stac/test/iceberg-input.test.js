@@ -547,6 +547,12 @@ test('a REST catalog whose namespaces cannot be read says so, naming the status'
     assert.equal(err.code, 'ICEBERG_METADATA_NOT_FOUND');
     assert.match(err.message, /HTTP 401/);
     assert.match(err.message, /credentials/);
+    // AGENTS.md: "a failure says what was tried" -- `context.tried` is the
+    // list. This branch used to drop it, so a reader was told about one URL
+    // and not about the config document that led there.
+    assert.ok(Array.isArray(err.context.tried), 'the tried list survives the REST branch');
+    assert.ok(err.context.tried.some((t) => t.url === CONFIG), 'including the config document');
+    assert.ok(err.context.tried.some((t) => t.url.endsWith('/v1/namespaces')));
     return true;
   });
 });

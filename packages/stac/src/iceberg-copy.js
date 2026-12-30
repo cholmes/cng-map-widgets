@@ -143,6 +143,21 @@ export function icebergCopySource(table, options = {}) {
 }
 
 /**
+ * Does this predicate read a column the copy does not hold? A predicate is
+ * either a leaf (`{ col, op, value? }`) or a group (`{ op: 'and'|'or', args }`)
+ * -- a group is dropped when ANY of its leaves is unreadable, because an
+ * ANDed group with a missing arm cannot be narrowed and an ORed one cannot be
+ * widened.
+ * @param {any} predicate @param {Set<string>} missing
+ */
+function namesMissingColumn(predicate, missing) {
+  if (Array.isArray(predicate?.args)) return predicate.args.some((arg) => namesMissingColumn(arg, missing));
+  // A covering-struct path (`bbox.xmin`) names its column before the dot.
+  const col = typeof predicate?.col === 'string' ? predicate.col : null;
+  return col !== null && (missing.has(col) || missing.has(col.split('.')[0]));
+}
+
+/**
  * One read of one snapshot into one copy.
  *
  * ### The two currencies
@@ -243,7 +258,16 @@ async function readIntoCopy(table, source, req) {
     ...compiled.unsupported.map((u) => `${u.column} ${u.op} (${u.reason})`),
     ...outside.map((name) => `${name} (not in this copy's columns)`),
   ];
-  const where = outside.length ? [] : compiled.where;
+  // Only the predicates naming a column this source did not fetch are
+  // dropped; the rest still run. Dropping the WHOLE list on one unapplicable
+  // condition filled the copy with everything -- a superset so wide it was no
+  // longer the thing the definition asked for, and the opposite of what
+  // `queryCopy` does for the same situation (there a condition naming an
+  // absent column matches nothing). Either extreme is wrong on its own; what
+  // is right is applying what can be applied and SAYING what could not, which
+  // `unapplied` above and `complete: false` below do.
+  const missing = new Set(outside);
+  const where = compiled.where.filter((predicate) => !namesMissingColumn(predicate, missing));
 
   // Both areas narrow: the definition's own, and the one a geometry
   // `intersects` condition compiles to (`compileConditions` turns that into an

@@ -138,6 +138,16 @@ test('a world-wrapping or antimeridian view widens to the whole world rather tha
   assert.deepEqual(viewBbox(mapWithBounds([170, -20, -170, 20])), [-180, -20, 180, 20]);
 });
 
+// MapLibre keeps panning past 180 in ORDERED, out-of-range coordinates --
+// west 170, east 190 for a view straddling the antimeridian -- which passes
+// both guards above and used to be CLAMPED to [170, 180]: half the view
+// dropped, its features never read, and the read still reporting `complete`.
+test('bounds that run past 180 are wrapped, not clipped to it', () => {
+  assert.deepEqual(viewBbox(mapWithBounds([170, -20, 190, 20])), [-180, -20, 180, 20], 'it crosses the antimeridian: no narrowing');
+  assert.deepEqual(viewBbox(mapWithBounds([190, 10, 200, 20])), [-170, 10, -160, 20], 'a wholly wrapped view is the same box in range');
+  assert.deepEqual(viewBbox(mapWithBounds([-200, 10, -190, 20])), [160, 10, 170, 20]);
+});
+
 test('a map that cannot say where it is looking gives no bbox, not a broken one', () => {
   assert.equal(viewBbox(createFakeMap()), null);
   assert.equal(viewBbox({ getBounds: () => ({ getWest: () => NaN, getSouth: () => 0, getEast: () => 1, getNorth: () => 2 }) }), null);
@@ -445,6 +455,116 @@ test('removing a layer while its first read is in flight leaves nothing on the m
   assert.deepEqual(map.sourceIds(), []);
   assert.equal(seen.aborted, true);
   assert.equal(typeof release, 'function');
+});
+
+// --- the progressive draw --------------------------------------------------
+
+/** Watch every `setData` the renderer makes on its own source. */
+function watchSetData(map) {
+  const drawn = [];
+  const addSource = map.addSource.bind(map);
+  map.addSource = (id, def) => {
+    addSource(id, def);
+    const source = map.getSource(id);
+    source.setData = (data) => {
+      source.data = data;
+      drawn.push(data.features.length);
+    };
+  };
+  return drawn;
+}
+
+// Every mid-stream draw hands MapLibre the WHOLE growing collection, which it
+// re-serializes and re-indexes: one draw per batch is quadratic in the
+// features read. The result's own draw is never throttled, so nothing read is
+// left undrawn.
+test('a read in flight redraws at most once per throttle window; the result always lands', async () => {
+  const batches = [[point(1, 1)], [point(2, 2)], [point(3, 3)], [point(4, 4)], [point(5, 5)]];
+  const reader = fakeReader({
+    features: async (opts) => {
+      const all = [];
+      for (const batch of batches) {
+        all.push(...batch);
+        await opts.onFeatures(batch);
+      }
+      return result(all);
+    },
+  });
+  const map = mapWithBounds();
+  const drawn = watchSetData(map);
+  const m = manager(map);
+  await m.add(spec());
+
+  assert.equal(reader.reads.length, 1);
+  assert.equal(drawn.length, 2, 'one throttled mid-stream draw, then the result');
+  assert.deepEqual(drawn, [1, 5]);
+  assert.equal(map.getSource(SOURCE_ID).data.features.length, 5, 'everything read is drawn');
+});
+
+// --- opening the table -----------------------------------------------------
+
+/** A reader whose `openIcebergTable` waits for `release()`. */
+function slowReader() {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let opens = 0;
+  let closed = 0;
+  const table = {
+    snapshots: SNAPSHOTS,
+    currentSnapshotId: '300',
+    formatVersion: 3,
+    resolveSnapshotId: () => '300',
+    rowCount: () => 20000,
+    schema: () => ({ schemaId: 0, fields: [], geometry: { name: 'geometry', crs: 'OGC:CRS84' } }),
+    extent: async () => [-180, -90, 180, 90],
+    features: async () => result([point(0, 0)]),
+    close: () => {
+      closed += 1;
+    },
+  };
+  setIcebergModules({
+    openIcebergTable: async () => {
+      opens += 1;
+      await gate;
+      return table;
+    },
+    openIcebergTableWith: async () => table,
+    resolveIcebergInput: async () => ({ kind: 'table', url: URL_A, tables: [] }),
+  });
+  return { release: () => release(), opens: () => opens, closed: () => closed };
+}
+
+test('a second read that starts while the table is still opening shares the one open', async () => {
+  const reader = slowReader();
+  const m = manager(mapWithBounds());
+  const adding = m.add(spec());
+  await until(() => reader.opens() === 1, 'the first open');
+  // A refresh (or a snapshot change, or a pan) before the first open lands
+  // used to start a SECOND `openIcebergTable`, and only the last of the two
+  // was ever closed.
+  const refreshing = m.handle('dams').refresh();
+  reader.release();
+  await Promise.all([adding, refreshing]);
+
+  assert.equal(reader.opens(), 1);
+  m.remove('dams');
+  assert.equal(reader.closed(), 1);
+});
+
+test('a layer removed while its table is opening closes the table that arrives afterwards', async () => {
+  const reader = slowReader();
+  const m = manager(mapWithBounds());
+  const adding = m.add(spec());
+  await until(() => reader.opens() === 1, 'the open');
+  m.remove('dams'); // `table` is still null here: only the open itself can close it
+  reader.release();
+  await adding;
+  await m.settled();
+
+  assert.equal(reader.closed(), 1, 'the table that resolved into a dead renderer was closed');
+  assert.deepEqual(m.list(), []);
 });
 
 // Before the fix this re-read the whole table over the network on every

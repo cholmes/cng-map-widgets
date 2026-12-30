@@ -53,6 +53,21 @@ export function snapshotLabel(snapshot) {
  */
 export function icebergSpecFromTable(entry, options = {}) {
   const url = text(entry?.url);
+  // The options half of the source, which is the same whichever half of this
+  // function builds the rest of it. `copyOf` is called ONCE: it builds a fresh
+  // object, so calling it twice per branch (to test it, then to use it) meant
+  // two objects per spec and a second chance for the two to disagree.
+  const copy = copyOf(options);
+  const shared = {
+    ...(entry?.snapshotId ? { snapshotId: String(entry.snapshotId) } : {}),
+    ...(entry?.geometryColumn ? { geometryColumn: entry.geometryColumn } : {}),
+    ...(Array.isArray(entry?.fields) && entry.fields.length ? { fields: entry.fields.slice(0, 12) } : {}),
+    ...(Number.isFinite(entry?.rowCount) ? { rowCount: entry.rowCount } : {}),
+    ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
+    ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
+    ...(copy ? { copy } : {}),
+    ...(options.followView === false ? { followView: false } : {}),
+  };
   // A dropped table is named, not addressed: `{ local: true, ref }`, with the
   // open table handed to the renderer separately (see `provideIcebergTable`).
   if (entry?.local) {
@@ -65,14 +80,7 @@ export function icebergSpecFromTable(entry, options = {}) {
       source: {
         local: true,
         ref,
-        ...(entry.snapshotId ? { snapshotId: String(entry.snapshotId) } : {}),
-        ...(entry.geometryColumn ? { geometryColumn: entry.geometryColumn } : {}),
-        ...(Array.isArray(entry.fields) && entry.fields.length ? { fields: entry.fields.slice(0, 12) } : {}),
-        ...(Number.isFinite(entry.rowCount) ? { rowCount: entry.rowCount } : {}),
-        ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
-        ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
-        ...(copyOf(options) ? { copy: copyOf(options) } : {}),
-        ...(options.followView === false ? { followView: false } : {}),
+        ...shared,
       },
       attribution: Array.isArray(entry.attribution) ? entry.attribution : [],
     };
@@ -94,15 +102,8 @@ export function icebergSpecFromTable(entry, options = {}) {
     kind: 'iceberg',
     source: {
       url,
-      ...(entry?.snapshotId ? { snapshotId: String(entry.snapshotId) } : {}),
-      ...(entry?.geometryColumn ? { geometryColumn: entry.geometryColumn } : {}),
-      ...(Array.isArray(entry?.fields) && entry.fields.length ? { fields: entry.fields.slice(0, 12) } : {}),
-      ...(Number.isFinite(entry?.rowCount) ? { rowCount: entry.rowCount } : {}),
       ...(entry?.tableId ? { tableId: entry.tableId } : {}),
-      ...(Number.isFinite(options.maxFeatures) ? { maxFeatures: options.maxFeatures } : {}),
-      ...(Number.isFinite(options.maxBytes) ? { maxBytes: options.maxBytes } : {}),
-      ...(copyOf(options) ? { copy: copyOf(options) } : {}),
-      ...(options.followView === false ? { followView: false } : {}),
+      ...shared,
     },
     attribution: Array.isArray(entry?.attribution) ? entry.attribution : [],
   };
@@ -291,9 +292,65 @@ export function createIcebergModel(options = {}) {
   const listeners = new Set();
   /** @type {Map<string, {handle: any, off: () => void}>} per-layer session subscriptions */
   const sessions = new Map();
-  /** @type {AbortController|null} */
+  /**
+   * The resolve OR drop in flight. One variable for both: a drop and a catalog
+   * walk answer the same question -- "what tables is the panel offering?" --
+   * and whichever starts last is the one a reader asked for.
+   * @type {AbortController|null}
+   */
   let resolving = null;
   let destroyed = false;
+
+  /** Supersede whatever was in flight and claim the state for this call. */
+  function startWork() {
+    resolving?.abort();
+    const controller = new AbortController();
+    resolving = controller;
+    return controller;
+  }
+
+  /** Has this call been superseded (or the model destroyed)? Then it writes nothing. */
+  function stale(controller) {
+    return controller.signal.aborted || destroyed || (resolving !== null && resolving !== controller);
+  }
+  /**
+   * Dropped tables this model handed to the renderer, by layer id:
+   * `{ forget, table }`. The renderer deliberately never closes one -- the
+   * page owns it -- so closing it, and taking it out of the renderer's
+   * module-global map, is this model's job when the layer goes.
+   * @type {Map<string, {forget: () => void, table: any}>}
+   */
+  const provided = new Map();
+
+  /** Forget one provided table and close it. Unknown ids are ignored. */
+  function releaseProvided(id) {
+    const entry = provided.get(id);
+    if (!entry) return;
+    provided.delete(id);
+    entry.forget();
+    try {
+      entry.table?.close?.();
+    } catch {
+      /* a table that cannot be closed is not worth failing a removal for */
+    }
+  }
+
+  /**
+   * Close the open tables of resolved-but-never-added drops, which nothing
+   * else would: a second drop replaces `state.tables`, and the reader behind
+   * the first one stayed open with no layer and no reference to it.
+   */
+  function discardUnaddedTables() {
+    for (const entry of state.tables) {
+      if (!entry?.table) continue;
+      if (provided.has(entry.id)) continue; // it is on the map; the layer owns it
+      try {
+        entry.table.close?.();
+      } catch {
+        /* same */
+      }
+    }
+  }
 
   const state = {
     input: '',
@@ -314,7 +371,6 @@ export function createIcebergModel(options = {}) {
     layers: [],
     /** @type {string|null} which of them the panel is showing */
     activeId: null,
-    adding: false,
   };
 
   const emit = () => {
@@ -329,11 +385,6 @@ export function createIcebergModel(options = {}) {
 
   const modelState = () => ({ ...state, tables: [...state.tables], layers: state.layers.map((l) => ({ ...l })) });
 
-  async function reader() {
-    const mod = await loadIcebergReader();
-    return mod;
-  }
-
   /** Keep `state.layers` in step with the manager's `iceberg` layers and their sessions. */
   function syncLayers() {
     if (destroyed) return;
@@ -344,6 +395,12 @@ export function createIcebergModel(options = {}) {
         held.off();
         sessions.delete(id);
       }
+    }
+    // The same answer to the same question for the provided tables: a layer
+    // that is no longer listed has been removed, and the renderer has already
+    // let go of the table by then.
+    for (const id of [...provided.keys()]) {
+      if (!ids.has(id)) releaseProvided(id);
     }
     state.layers = entries.map((entry) => {
       const handle = manager.handle(entry.id);
@@ -421,9 +478,7 @@ export function createIcebergModel(options = {}) {
      * writes to the state.
      */
     async resolve(input = state.input) {
-      resolving?.abort();
-      const controller = new AbortController();
-      resolving = controller;
+      const controller = startWork();
       // `input` is usually a URL string, but a dropped STAC document arrives
       // as `{ url, document }` -- which the resolver takes and must be handed
       // on WHOLE. It used to be resolved as `state.input`, i.e. as
@@ -433,15 +488,16 @@ export function createIcebergModel(options = {}) {
       state.input = typeof input === 'string' ? input : text(input?.url);
       state.status = 'resolving';
       state.error = null;
+      discardUnaddedTables();
       state.tables = [];
       state.skipped = [];
       state.truncated = false;
       state.kind = null;
       emit();
       try {
-        const { resolveIcebergInput } = options.resolveInput ? { resolveIcebergInput: options.resolveInput } : await reader();
+        const { resolveIcebergInput } = options.resolveInput ? { resolveIcebergInput: options.resolveInput } : await loadIcebergReader();
         const found = await resolveIcebergInput(input, { signal: controller.signal, maxCollections: MAX_LISTED_TABLES });
-        if (controller.signal.aborted || destroyed) return modelState();
+        if (stale(controller)) return modelState();
         state.kind = found.kind;
         state.tables = (found.tables ?? []).slice(0, MAX_LISTED_TABLES);
         state.skipped = found.skipped ?? [];
@@ -451,7 +507,7 @@ export function createIcebergModel(options = {}) {
         state.status = 'resolved';
         emit();
       } catch (cause) {
-        if (controller.signal.aborted || destroyed) return modelState();
+        if (stale(controller)) return modelState();
         state.status = 'error';
         state.error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'ICEBERG_FETCH_FAILED', { cause });
         emit();
@@ -477,21 +533,31 @@ export function createIcebergModel(options = {}) {
         }
         return this.resolve(drop.url);
       }
+      // Superseded exactly as `resolve()` is, and for a sharper reason: a
+      // catalog walk still running when a folder is dropped used to land on
+      // top of the dropped table's state -- the panel then offered tables from
+      // a URL nobody had asked about any more -- and two drops raced each
+      // other the same way.
+      const controller = startWork();
       state.status = 'resolving';
       state.error = null;
       state.kind = 'local';
+      discardUnaddedTables();
       state.tables = [];
       emit();
+      /** The table this drop opened, closed again if the drop is superseded. */
+      let opened = null;
       try {
         // The reader is loaded only for the parts that were not handed in:
         // a host (or a test) that supplies all three never fetches
         // `@cngeo/stac` here, which is what the injection is for.
         const needed = !options.classifyLocal || !options.openLocal || !options.openTableWith;
-        const mod = needed ? await reader() : {};
+        const mod = needed ? await loadIcebergReader() : {};
         const classify = options.classifyLocal ?? mod.classifyLocalDrop;
         const open = options.openLocal ?? mod.localIcebergSource;
         const openTableWith = options.openTableWith ?? mod.openIcebergTableWith;
         const seen = await classify(entries);
+        if (stale(controller)) return modelState();
         if (seen.kind === 'stac') {
           const document = JSON.parse(await seen.doc.file.text());
           return this.resolve({ url: seen.doc.path, document });
@@ -500,7 +566,9 @@ export function createIcebergModel(options = {}) {
           throw new CngError(`That drop is not an Iceberg table: ${seen.reason}`, 'ICEBERG_NOT_A_TABLE', { retryable: false, context: { reason: seen.reason } });
         }
         const source = await open(entries);
-        const table = await openTableWith(source);
+        if (stale(controller)) return modelState();
+        const table = (opened = await openTableWith(source));
+        if (stale(controller)) return modelState();
         // A local table is not a URL anything can re-open, so it is added as
         // a layer whose data this model holds, rather than a spec to share.
         state.tables = [
@@ -519,11 +587,24 @@ export function createIcebergModel(options = {}) {
         ];
         state.selected = [state.tables[0].url];
         state.status = 'resolved';
+        opened = null; // it is in `state.tables` now, and that is what closes it
         emit();
       } catch (cause) {
+        if (stale(controller)) return modelState();
         state.status = 'error';
         state.error = cause instanceof CngError ? cause : new CngError(String(cause?.message ?? cause), 'ICEBERG_NOT_A_TABLE', { cause, retryable: false });
         emit();
+      } finally {
+        // A drop that was superseded (or that failed after opening) opened a
+        // table nothing else holds a reference to.
+        if (opened) {
+          try {
+            opened.close?.();
+          } catch {
+            /* nothing to do about a table that will not close */
+          }
+        }
+        if (resolving === controller) resolving = null;
       }
       return modelState();
     },
@@ -548,8 +629,6 @@ export function createIcebergModel(options = {}) {
      */
     async add() {
       const chosen = state.tables.filter((t) => state.selected.includes(t.url));
-      state.adding = true;
-      emit();
       const added = [];
       const skipped = [];
       for (const entry of chosen) {
@@ -558,15 +637,24 @@ export function createIcebergModel(options = {}) {
           // A dropped table reads from Files this model holds, which no spec
           // can carry: the already-open table is handed to the renderer under
           // the ref the spec names.
-          if (entry.table) provideIcebergTable(spec.source.ref, entry.table);
+          // The disposer is HELD, by layer id: without it the table stayed in
+          // the renderer's module-global map for the life of the page, so
+          // removing a dropped layer released neither the map entry nor the
+          // open table behind it.
+          if (entry.table) provided.set(spec.id, { forget: provideIcebergTable(spec.source.ref, entry.table), table: entry.table });
           await manager.add(spec);
           added.push(spec.id);
           state.activeId = spec.id;
         } catch (err) {
+          // An add that failed holds nothing: take the table out of the
+          // renderer's map rather than leaving it there with no layer to draw
+          // it. (It stays in `state.tables` and open, so the panel's retry can
+          // add it again -- what `discardUnaddedTables` later closes.)
+          provided.get(spec.id)?.forget();
+          provided.delete(spec.id);
           skipped.push({ title: spec.title, reason: err?.message ?? String(err) });
         }
       }
-      state.adding = false;
       // Frame the map on what was added, when the host gave us the map. A
       // table is somewhere in particular -- a dropped Swiss aerodromes table
       // on a map of the United States read correctly and drew nothing, which
@@ -577,6 +665,9 @@ export function createIcebergModel(options = {}) {
       }
       if (added.length) {
         state.status = 'idle';
+        // A dropped table that was listed and never added is open with nothing
+        // holding it: the ones that WERE added are in `provided`, and skipped.
+        discardUnaddedTables();
         state.tables = [];
         state.selected = [];
       }
@@ -641,6 +732,11 @@ export function createIcebergModel(options = {}) {
     destroy() {
       destroyed = true;
       resolving?.abort();
+      // Tables that were offered and never added belong to nobody now. The
+      // ones that WERE added belong to their layers, which outlive this model
+      // (a control removed from the map does not take its layers off it), so
+      // `provided` is deliberately left alone.
+      discardUnaddedTables();
       offManager();
       for (const held of sessions.values()) held.off();
       sessions.clear();

@@ -170,6 +170,26 @@ const SOURCE_CHECKS = {
     if (source.followView !== undefined && typeof source.followView !== 'boolean') {
       throw invalid('An iceberg LayerSpec\'s source.followView must be a boolean', 'source.followView');
     }
+    // The working copy: `true` to check the table out with the defaults, or
+    // `{ budget, maxRows }` to size the two rails yourself. It is checked
+    // here because the renderer branches on it and nothing downstream would
+    // complain: `copy: 'yes-please'` is truthy to a reader, and a spec that
+    // meant to ask for a copy would silently take the re-read path instead.
+    if (source.copy !== undefined && source.copy !== null && source.copy !== false) {
+      const copy = source.copy;
+      if (copy !== true) {
+        if (typeof copy !== 'object' || Array.isArray(copy)) {
+          throw invalid(`An iceberg LayerSpec's source.copy must be true or { budget, maxRows }, got ${JSON.stringify(copy)}`, 'source.copy');
+        }
+        for (const field of ['budget', 'maxRows']) {
+          if (copy[field] === undefined) continue;
+          const n = copy[field];
+          if (typeof n !== 'number' || !Number.isInteger(n) || n <= 0) {
+            throw invalid(`An iceberg LayerSpec's source.copy.${field} must be a positive whole number`, `source.copy.${field}`);
+          }
+        }
+      }
+    }
   },
   scenes(source) {
     requireUrl(source.collectionUrl, 'source.collectionUrl');

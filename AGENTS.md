@@ -2111,8 +2111,8 @@ particular. The three levels, in order, each with its count in
 3. **rows**, by decoding each surviving geometry (`outsideBbox`).
 
 A level that cannot rule something out keeps it: a file or a group with no
-bounds is read, and `rowGroupsTotal: null` means "nothing was narrowed", not
-"nothing was pruned".
+bounds is read, and `rowGroupsTotal: null` means no row-group narrowing was
+possible at all -- by bbox or by byte budget -- not "nothing was pruned".
 
 Two more things about what is read:
 
@@ -2187,8 +2187,13 @@ Rules it follows, each of which was a bug first:
 - an `iceberg` LayerSpec carries it as `source.maxBytes`, and
   `IcebergControl` takes `maxBytes`.
 
-`maxBytes: Infinity` turns it off. Do that only where a user cannot be hurt
-by it.
+`maxBytes: Infinity` turns it off **in the reader call only** —
+`table.features({ maxBytes: Infinity })`. A layer cannot say it: `Infinity`
+does not survive a JSON round trip, so `validateLayerSpec` refuses a
+non-finite `source.maxBytes` outright, and `IcebergControl({ maxBytes })`
+(like `createIcebergModel`) drops a non-finite value silently rather than
+carrying it onto the specs it writes. On those paths pass a very large finite
+number instead. Turn it off at all only where a user cannot be hurt by it.
 
 ### 19. Only scalars become feature properties, and now they say so
 

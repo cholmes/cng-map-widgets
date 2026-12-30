@@ -565,6 +565,21 @@ export function coversBbox(copy, bbox) {
   const area = copy?.definition?.area ?? null;
   const complete = copy?.provenance?.complete === true;
 
+  // A SIGNED box -- `w > e`, the antimeridian-wrapping form `Area.bbox` keeps
+  // and `Area.bboxes` does not (AGENTS.md pitfall 6) -- means nothing to the
+  // unsigned comparisons below: `a[0] <= b[2] && a[2] >= b[0]` is simply
+  // false for one, so a box wrapping the Pacific over a copy of Fiji came
+  // back OUTSIDE, which is as much of a promise as INSIDE is. Split it into
+  // the two boxes it really is and combine the answers the way `coversArea`
+  // does over an area's own split boxes.
+  if (Array.isArray(bbox) && bbox[0] > bbox[2]) {
+    const halves = [[bbox[0], bbox[1], 180, bbox[3]], [-180, bbox[1], bbox[2], bbox[3]]];
+    const answers = halves.map((half) => coversBbox(copy, /** @type {BBox} */ (half)));
+    if (answers.every((a) => a === COVERS_INSIDE)) return COVERS_INSIDE;
+    if (answers.every((a) => a === COVERS_OUTSIDE)) return COVERS_OUTSIDE;
+    return COVERS_PARTIAL;
+  }
+
   if (!area) {
     // Nothing bounds the copy: it is a copy of the whole table, so every box
     // is inside it -- once the read has finished.
@@ -574,10 +589,17 @@ export function coversBbox(copy, bbox) {
   // A box that lies in a NOTCH of a concave boundary -- inside the area's
   // bbox, outside its outline -- holds none of the copy's rows, and saying
   // PARTIAL there would send a reader to the network for nothing.
-  if (area.filterGeometry && !geometriesIntersect(boxPolygon(bbox), area.filterGeometry)) return COVERS_OUTSIDE;
+  // Both outline tests need RINGS -- `geometriesIntersect` walks them and so
+  // does `boxInsideGeometry`. A filter geometry is entitled to be something
+  // else (a GeometryCollection, which `pointInGeometry` happily answers for),
+  // and walking `coordinates` there threw. Such an area is answered from its
+  // boxes alone: PARTIAL where the outline would have decided, which is the
+  // conservative reading of both tests.
+  const polygonal = isPolygonal(area.filterGeometry);
+  if (polygonal && !geometriesIntersect(boxPolygon(bbox), area.filterGeometry)) return COVERS_OUTSIDE;
   if (!complete) return COVERS_PARTIAL;
   if (!area.bboxes.some((box) => bboxContains(box, bbox))) return COVERS_PARTIAL;
-  if (area.filterGeometry && !boxInsideGeometry(bbox, area.filterGeometry)) return COVERS_PARTIAL;
+  if (area.filterGeometry && !(polygonal && boxInsideGeometry(bbox, area.filterGeometry))) return COVERS_PARTIAL;
   return COVERS_INSIDE;
 }
 
@@ -595,6 +617,11 @@ export function coversArea(copy, area) {
   if (answers.every((a) => a === COVERS_INSIDE)) return COVERS_INSIDE;
   if (answers.every((a) => a === COVERS_OUTSIDE)) return COVERS_OUTSIDE;
   return COVERS_PARTIAL;
+}
+
+/** Has this geometry rings the exact tests in `spatial.js` can walk? */
+function isPolygonal(geometry) {
+  return geometry?.type === 'Polygon' || geometry?.type === 'MultiPolygon';
 }
 
 /** A box as a closed Polygon ring, for the exact tests in `spatial.js`. */
@@ -635,6 +662,14 @@ function boxInsideGeometry(bbox, geometry) {
   for (const corner of corners) {
     if (!pointInGeometry(/** @type {[number, number]} */ (corner), geometry)) return false;
   }
+  // Only a Polygon or a MultiPolygon has rings to scan. `pointInGeometry`
+  // also answers for a GeometryCollection (and for points and lines, which
+  // contain nothing), and a filter geometry is entitled to be one -- walking
+  // `coordinates` there read `undefined` and threw. The conservative answer
+  // is the one this function's caller turns into COVERS_PARTIAL: a box whose
+  // corners are all in the geometry may still straddle an edge, and without
+  // the vertex scan there is no way to know.
+  if (geometry.type !== 'Polygon' && geometry.type !== 'MultiPolygon') return false;
   const polygons = geometry.type === 'MultiPolygon' ? geometry.coordinates : [geometry.coordinates];
   for (const rings of polygons) {
     for (const ring of rings) {
@@ -791,6 +826,8 @@ export async function fillWorkingCopy(source, definition, options = {}) {
   let bytes = 0;
   let byteLimited = false;
   let rowLimited = false;
+  /** A batch that was actually CUT SHORT, as against a rail merely reached. */
+  let rowsWereCut = false;
 
   const result = await source.read({
     definition,
@@ -801,7 +838,10 @@ export async function fillWorkingCopy(source, definition, options = {}) {
     onBatch: async (incoming) => {
       throwIfAborted(signal);
       const batch = clampBatch(incoming, maxRows - copy.rows.length);
-      if (batch.rows.length < (incoming?.rows?.length ?? 0)) rowLimited = true;
+      if (batch.rows.length < (incoming?.rows?.length ?? 0)) {
+        rowLimited = true;
+        rowsWereCut = true;
+      }
 
       copy = appendToWorkingCopy(copy, batch);
       for (let i = 0; i < batch.rows.length; i++) {
@@ -822,9 +862,19 @@ export async function fillWorkingCopy(source, definition, options = {}) {
     },
   });
 
-  byteLimited = byteLimited || result?.byteLimited === true;
-  rowLimited = rowLimited || result?.rowLimited === true;
-  const complete = result?.complete === true && !byteLimited && !rowLimited;
+  // A rail REACHED is not a rail that stopped anything. The two tests above
+  // are `>=` so that the NEXT batch is never fetched, which means a read that
+  // ended exactly on a rail trips them: a table of exactly `maxRows` rows,
+  // read to its last row, reported `complete: false` and scope `sample` while
+  // holding every row it has. So when the source says the read finished and
+  // nothing was actually cut short -- no batch clamped here, no limit the
+  // source itself hit -- completeness wins, and neither rail is reported
+  // (`defaultReason` would otherwise say "stopped at the row limit" about a
+  // read that stopped at the end of the table).
+  const cutShort = rowsWereCut || result?.byteLimited === true || result?.rowLimited === true;
+  const complete = result?.complete === true && !cutShort;
+  byteLimited = complete ? false : byteLimited || result?.byteLimited === true;
+  rowLimited = complete ? false : rowLimited || result?.rowLimited === true;
   const rows = copy.rows.length;
   const totalRows = result?.totalRows ?? null;
 

@@ -111,6 +111,10 @@ export class IcebergControl {
     this._options = options;
     this._manager = options.manager;
     this._off = [];
+    this._foundKey = null;
+    this._boxes = new Map();
+    /** The error `onError` was last told about, so one failure is reported once. */
+    this._reportedError = null;
   }
 
   onAdd(map) {
@@ -247,6 +251,15 @@ export class IcebergControl {
     if (!this._options.model) this._model?.destroy();
     this._root?.remove();
     this._root = null;
+    // The found-list cache belongs to the DOM that has just gone. A control
+    // re-added with a SHARED model (the `model` option) renders into a fresh
+    // list, and a `_foundKey` left over from the old one matched the state's
+    // tables, so the rebuild was skipped: "N tables found" over an empty list,
+    // with every checkbox detached.
+    this._foundKey = null;
+    this._boxes = new Map();
+    // An error already reported belongs to the panel that reported it.
+    this._reportedError = null;
   }
 
   /** The model, for a page that wants to drive the panel itself. */
@@ -380,7 +393,14 @@ export class IcebergControl {
     const state = this._model.state;
     const failed = state.status === 'error' || state.layers.find((l) => l.id === state.activeId)?.status === 'error';
     this._say(icebergStatusOf(state), Boolean(failed));
-    if (state.error) this._options.onError?.(state.error);
+    // Once per ERROR, not once per render. A failure stays on the state until
+    // the next resolve, and every emit re-rendered -- so a host's `onError`
+    // fired again on every `moveend`, every tick of a box, every snapshot
+    // change, for one failure.
+    if (state.error !== this._reportedError) {
+      this._reportedError = state.error ?? null;
+      if (state.error) this._options.onError?.(state.error);
+    }
 
     // What was found, when there is a choice to make.
     const showFound = state.status === 'resolved' && state.tables.length > 1;
@@ -448,7 +468,7 @@ export class IcebergControl {
         );
       }
       const sample = active.result && !active.result.complete;
-      this._note.textContent = active.note ?? (active.error ? '' : '');
+      this._note.textContent = active.note ?? '';
       this._note.classList.toggle('is-sample', Boolean(sample));
       this._follow.setAttribute('aria-pressed', active.followView ? 'true' : 'false');
       this._zoom.hidden = !active.extent;

@@ -60,7 +60,9 @@ page.on('pageerror', (e) => {
 const network = [];
 page.on('requestfinished', async (request) => {
   const url = request.url();
-  if (!url.startsWith('http://localhost')) {
+  // localhost is the page serving itself and stays out of `network` -- but
+  // the vendored icebird bundle is the one local fetch a check cares about.
+  if (!url.startsWith('http://localhost') || /\/packages\/stac\/vendor\/icebird\.js$/.test(url)) {
     let bytes = 0;
     try {
       bytes = (await request.sizes()).responseBodySize ?? 0;

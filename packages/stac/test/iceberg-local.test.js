@@ -24,6 +24,7 @@ import {
   looksLikeTableMetadata,
   matchBySuffix,
   pathSuffixIndex,
+  rangeFetchResolver,
 } from '../src/iceberg-local.js';
 
 const TESTBED = '/Users/cholmes/repos/iceberg-testbed/build/tables';
@@ -190,6 +191,27 @@ test('chooseMetadataFile prefers version-hint.text, then vN, then the last name'
   assert.equal(last.path, 't/metadata/b.metadata.json');
 });
 
+test('classifyLocalDrop lets the sibling classifier decide, where a shape test alone would not', async () => {
+  // A STAC 1.0 collection with no `type` member and no `links`: the regex
+  // fallback in this module recognises NEITHER, and `classifyIcebergDocument`
+  // recognises it by `stac_version` + `extent`. It used to be tested as
+  // `seen?.kind`, which is `undefined` for the STRING that function returns,
+  // so every branch consulting it was dead and this document was reported as
+  // "neither table metadata nor a STAC document".
+  const old = await classifyLocalDrop(
+    drop({ 'c.json': JSON.stringify({ stac_version: '1.0.0', id: 'x', extent: { spatial: { bbox: [[-1, -1, 1, 1]] } } }) }),
+  );
+  assert.equal(old.kind, 'stac');
+  assert.equal(old.stac, 'collection');
+});
+
+test('classifyLocalDrop recognises an Iceberg REST config and says why it cannot be opened', async () => {
+  const seen = await classifyLocalDrop(drop({ 'config.json': JSON.stringify({ defaults: {}, overrides: {} }) }));
+  assert.equal(seen.kind, 'unknown');
+  assert.match(seen.reason, /REST catalog/);
+  assert.match(seen.reason, /no endpoint/, 'and says what is missing, not just that it failed');
+});
+
 // --- opening a dropped table ------------------------------------------------
 
 test('localIcebergSource refuses a drop that is not a table', async () => {
@@ -250,6 +272,61 @@ test('localIcebergSource refuses an ambiguous local match at read time', async (
     (err) => err.code === 'ICEBERG_LOCAL_PATHS' && /Two or more dropped files/.test(err.message),
   );
   assert.equal(source.local.ambiguous.length, 2);
+});
+
+test('localIcebergSource carries the metadata TEXT of a file recognised by its contents', async () => {
+  // A 64-bit snapshot id is a bare JSON number and `JSON.parse` rounds it
+  // (AGENTS.md pitfall 14). A file NAMED `*.metadata.json` had its text read
+  // for exactly that reason; one recognised by its contents instead skipped
+  // it, so a dropped `table.json` time-travelled to an id that does not exist.
+  const text = '{"format-version":3,"location":"https://host/tables/t","current-snapshot-id":7026158470797148354,'
+    + '"schemas":[{"schema-id":0,"fields":[]}],"snapshots":[]}';
+  const source = await localIcebergSource(drop({ 'table.json': text }));
+  assert.equal(source.metadataText, text, 'the bytes, for icebird’s BigInt-preserving parser');
+  assert.notEqual(
+    String(JSON.parse(text)['current-snapshot-id']),
+    '7026158470797148354',
+    'and this is why: JSON.parse loses the last digits',
+  );
+});
+
+test('localIcebergSource says a recorded path matched TWO dropped files, not none', async () => {
+  // The suffix index found the file twice over. Reporting that as "was not in
+  // what was dropped" sent a reader to drop MORE files, which is the opposite
+  // of the fix; the resolver's own branch already worded it correctly.
+  const metadata = {
+    'format-version': 3,
+    location: 'file:///tmp/c',
+    schemas: [],
+    snapshots: [{ 'snapshot-id': 1, 'manifest-list': 'file:///tmp/c/metadata/snap-1.avro' }],
+  };
+  await assert.rejects(
+    () => localIcebergSource(
+      drop({
+        'c/metadata/v1.metadata.json': JSON.stringify(metadata),
+        'a/metadata/snap-1.avro': 'Obj\u0001',
+        'b/metadata/snap-1.avro': 'Obj\u0001',
+      }),
+    ),
+    (err) => err.code === 'ICEBERG_LOCAL_PATHS'
+      && /Two or more dropped files/.test(err.message)
+      && !/not in what was dropped/.test(err.message),
+  );
+});
+
+test('rangeFetchResolver answers a zero-length read without asking the network', async () => {
+  // `(end ?? size) - 1` does not catch `end: 0`: `bytes=0--1` is malformed and
+  // a store answers 416, which surfaced as ICEBERG_READ_FAILED.
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push(init?.headers?.Range ?? null);
+    return { ok: true, headers: new Headers({ 'content-range': 'bytes 0-0/8' }), arrayBuffer: async () => new ArrayBuffer(1) };
+  };
+  const resolver = rangeFetchResolver({ fetch: fetchImpl });
+  const reader = await resolver.reader('https://host/t/metadata/snap.avro', 8);
+  const empty = await reader.slice(0, 0);
+  assert.equal(empty.byteLength, 0);
+  assert.deepEqual(calls, [], 'nothing was fetched for a read of nothing');
 });
 
 test('localIcebergSource names an unfetchable path that was not dropped', async () => {
