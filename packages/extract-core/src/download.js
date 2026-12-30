@@ -7,6 +7,7 @@ import { CngError, CancelledError, CeilingExceededError, fromAreaDocument } from
 import { Emitter, LatestWinsStream } from './events.js';
 import { planRequest, finalizeEstimate, schemaFor } from './estimate.js';
 import { createHyparquetEngine } from './engine-hyparquet.js';
+import { createMemoryEngine, isMemoryDataset } from './engine-memory.js';
 import { resolveFormat, getFormat, formatLoadState, formats } from './registry.js';
 import { createGeoJsonFormat } from './formats/geojson.js';
 import { createGeoParquetFormat } from './formats/geoparquet.js';
@@ -92,7 +93,12 @@ export function download(dataset, area, filter, output, options = {}) {
     else options.signal.addEventListener('abort', () => controller.abort(options.signal.reason));
   }
 
-  const engine = options.engine ?? createHyparquetEngine();
+  // The engine follows the SOURCE, not the caller: a `source.kind:
+  // 'memory'` dataset (`engine-memory.js`) is read by the memory engine,
+  // everything else by hyparquet. An explicit `options.engine` still wins
+  // -- it is the documented seam for an alternative engine, and for this
+  // package's own fake-engine tests.
+  const engine = options.engine ?? (isMemoryDataset(dataset) ? createMemoryEngine() : createHyparquetEngine());
 
   /** @type {'planning'|'blocked'|'running'|'paused'|'done'|'cancelled'|'failed'} */
   let state = 'planning';
@@ -272,6 +278,17 @@ export function download(dataset, area, filter, output, options = {}) {
       // Everything else -- state machine, ceiling gate, sink lifecycle,
       // cancel/abort -- is shared with the code below it.
       if (output.format === RAW_FORMAT_ID) {
+        // Raw passthrough copies the PUBLISHED FILES, byte for byte. An
+        // in-memory dataset has none -- `planRaw` would otherwise fail
+        // somewhere inside part enumeration with a message about a source
+        // it cannot list, for a request that was never answerable.
+        if (isMemoryDataset(dataset)) {
+          throw new CngError(
+            'parquet-raw copies a dataset\'s published files; an in-memory dataset has none. Choose a format that writes rows (geoparquet, geojson, …).',
+            'FORMAT_CAPABILITY',
+            { context: { format: RAW_FORMAT_ID, sourceKind: dataset.source.kind } },
+          );
+        }
         await runRawDownload();
         return;
       }

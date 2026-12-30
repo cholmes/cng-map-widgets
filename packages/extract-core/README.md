@@ -1206,11 +1206,75 @@ create a sink per download.
 (`test/browser/filesystem-sink.verify.mjs` holds this against a real
 `FileSystemWritableFileStream`.)
 
+### Rows you already have (`source.kind: 'memory'`)
+
+Every writer here is reachable only through `download()`, and `download()`
+normally reads parquet over HTTP. When the rows are already decoded on the
+page — a working copy, the table someone is looking at — `createMemoryDataset()`
+wraps them as a `DatasetDescriptor`, and `download()` runs over it unchanged:
+same handle, same `state`/`progress`/`done` events, same `pause`/`resume`/
+`cancel`, same ceiling gate, same sinks, same lazy format registry.
+
+```js
+import { createMemoryDataset, download, memorySink } from '@cngeo/extract-core';
+
+const dataset = createMemoryDataset({
+  id: 'selection',
+  columns: [{ name: 'id', type: 'string' }, { name: 'pop', type: 'int64' }],
+  rows: [{ id: 'a', pop: 10 }],                                  // geometry stripped out
+  geometries: [{ type: 'Point', coordinates: [-122.6, 45.5] }],  // lon/lat GeoJSON, parallel to rows
+  crs: 'lonlat',                                                 // or 'OGC:CRS84'/'EPSG:4326'
+});
+
+const filter = { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' } };
+const handle = download(dataset, null, filter, { format: 'geojson' }, { sink: memorySink() });
+const { rows, requests } = await handle.result;   // 1 row, 0 requests: nothing was fetched
+```
+
+Any registered format writes it — `geojson` and `geoparquet` from core,
+`gpkg`/`shapefile`/`flatgeobuf`/`csv`/`esrijson` once their plugin is
+registered. Nothing in a writer changes: `batch.geometry[i]` is already
+documented as "raw WKB bytes **or** an already-decoded GeoJSON object", and
+every writer in this project normalizes both.
+
+That is exactly a working copy's own `rows`/`geometries` shape
+([the working copy](#the-working-copy)), so `createMemoryDataset(copy)` is
+the intended call. A host whose rows carry geometry inline may omit
+`geometries`; the geometry is then read from `row[geometryColumn]`, and raw
+WKB bytes are accepted there too.
+
+Worth knowing:
+
+- **The descriptor is not serializable.** `source.rows`/`source.geometries`
+  are your arrays, by reference — nothing is copied, so wrapping a
+  500,000-row copy is free, and in exchange such a descriptor must never go
+  into a `DownloadRequest`. Everything that reads a descriptor sees a small
+  stand-in instead (`{ kind: 'memory', rowCount }`), which is what
+  `requestDigest` is hashed over.
+- **`area` and `filter` are applied exactly as on the parquet path** — the
+  same spatial test, the same `where[]`, the same `columns` projection and
+  `limit`. A host that has already filtered (the normal case: the copy *is*
+  the filter's result) passes `area: null` and no `where`, and every row is
+  written. This engine assumes nothing either way.
+- `readBytes`, `requests` and the pruning stages are all zero/empty, and
+  `metadataSource` is `'memory'`. `Estimate.rowGroups` counts the batches
+  `onBatch` will fire (`MEMORY_BATCH_ROWS` rows each), which is also the
+  granularity of progress events and of a cancel.
+- `output.format: 'parquet-raw'` is refused with `FORMAT_CAPABILITY`: raw
+  passthrough copies published files, and there are none.
+- `queryRows()`/`describeDataset()`/`warmParts()` do **not** take a memory
+  dataset — they are the remote-read API, and the rows are already in hand.
+
 ### Engines
 
-`createHyparquetEngine()` is the only one in core: `id: 'hyparquet'`,
-`capabilities: ['bbox', 'intersects']`. `registerEngine(engine)` / `engines()`
-add and list. A filter needing a capability the engine lacks fails with
+`createHyparquetEngine()` is the default: `id: 'hyparquet'`,
+`capabilities: ['bbox', 'intersects']`, and the only one `engines()` lists.
+`createMemoryEngine()` (`id: 'memory'`, the same capabilities) is the one
+above: `download()` picks it from `dataset.source.kind`, never from the
+registry, so it is exported but not registered. An explicit `options.engine`
+wins over both. `registerEngine(engine)` / `engines()` add and list.
+
+A filter needing a capability the engine lacks fails with
 `FILTER_REQUIRES_ENGINE` **before a byte is fetched**:
 
 ```js

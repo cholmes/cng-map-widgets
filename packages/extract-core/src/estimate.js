@@ -855,7 +855,11 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
   /** @type {import('./types.js').EstimateWarning[]} */
   const warnings = [];
   const prunedNatively = plan.rowGroupBboxStage?.basis === 'native geometry statistics';
-  if ((!plan.covering || plan.covering.kind === 'none') && !prunedNatively) {
+  // `plan.inMemory` (engine-memory.js): there is no read to narrow, so
+  // "row-group pruning cannot narrow the read" would be true only in the
+  // sense that there is nothing to prune -- a warning about a cost this
+  // path does not have. Every other warning below still applies.
+  if (!plan.inMemory && (!plan.covering || plan.covering.kind === 'none') && !prunedNatively) {
     warnings.push({ code: 'no-covering', message: 'This dataset has no bbox covering column; row-group pruning cannot narrow the read.' });
   }
   const singleRowGroupFiles = plan.perPart.filter((p) => p.handle.rowGroups.length === 1 && p.selectedRowGroups.length === 1).length;
