@@ -742,6 +742,19 @@ function genericOutputBytesModel(plan) {
 }
 
 /**
+ * The field-wise maximum of two `Bounded` byte models: `a`, unless the
+ * floor `b` is higher. `exact` cannot survive a clamp -- neither input was
+ * a measurement of the other.
+ * @param {import('./bounded.js').Bounded} a
+ * @param {import('./bounded.js').Bounded} b
+ * @returns {import('./bounded.js').Bounded}
+ */
+function flooredBy(a, b) {
+  if (a.min >= b.min && a.max >= b.max && a.estimate >= b.estimate) return a;
+  return { min: Math.max(a.min, b.min), max: Math.max(a.max, b.max), estimate: Math.max(a.estimate, b.estimate), exact: false };
+}
+
+/**
  * design doc §3.4. **DEVIATION**: the published signature takes no
  * `OutputRequest`, so the standalone `estimate()` necessarily uses a
  * generic, format-agnostic bytes-per-row model for `outputBytes`
@@ -846,11 +859,32 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
     );
   }
 
-  const outputBytes =
+  const modelledBytes =
     options.outputBytesOverride ??
     (format
       ? format.estimateBytes(schemaFor(plan), plan.rows, { avgGeometryBytes: plan.avgGeometryBytes ?? null, geometryColumn: plan.geometryColumn })
       : genericOutputBytesModel(plan));
+  // A format whose geometry term had nothing to work from is floored by the
+  // generic model.
+  //
+  // Every `estimateBytes` in this project models geometry from
+  // `ctx.avgGeometryBytes` -- the geometry column's own bytes per row, read
+  // out of the footer -- and falls back to a flat per-row constant (70 for
+  // csv, 220 for geojson) when the footer carries no such figure for it.
+  // That constant is a guess about a quantity that routinely dominates the
+  // output: measured on a real CSV download, 134 kB modelled against 618 kB
+  // written. `genericOutputBytesModel` does not guess -- it derives bytes
+  // per row from `readBytes`, the exact compressed size of the column
+  // chunks this plan will read, geometry included -- so where the format's
+  // own model is blind, that number is the better floor.
+  //
+  // Narrow on purpose. It applies only when there is no `avgGeometryBytes`
+  // AND geometry is actually in the output: a plan whose footer DID report
+  // the figure keeps the format's own measured expansion factor (which is
+  // what makes a streaming format's estimate better than a generic one),
+  // and a `dropGeometry` request is not floored by bytes it will not write.
+  const geometryUnmodelled = plan.avgGeometryBytes == null && (plan.outputColumns ?? []).includes(plan.geometryColumn);
+  const outputBytes = geometryUnmodelled ? flooredBy(modelledBytes, genericOutputBytesModel(plan)) : modelledBytes;
 
   /** @type {import('./types.js').EstimateWarning[]} */
   const warnings = [];

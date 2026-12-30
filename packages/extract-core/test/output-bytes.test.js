@@ -9,6 +9,7 @@ import './helpers/hyparquet-setup.js';
 import { createGeoJsonFormat, estimateGeoJsonBytes } from '../src/formats/geojson.js';
 import { createGeoParquetFormat, estimateGeoParquetBytes } from '../src/formats/geoparquet.js';
 import { avgColumnBytesPerRow } from '../src/prune.js';
+import { finalizeEstimate } from '../src/estimate.js';
 import { download } from '../src/download.js';
 import { memorySink } from '../src/sinks.js';
 import { UNBOUNDED_BYTES } from '../src/ceiling.js';
@@ -16,6 +17,7 @@ import { openFakeHostedParquet, enginePlanFor } from './helpers/fake-parquet-hos
 
 const SCHEMA = [{ name: 'id', type: 'string' }, { name: 'confidence', type: 'float32' }, { name: 'geometry', type: 'geometry' }];
 const ROWS = { min: 0, max: 1000, estimate: 800, exact: false };
+const FILTER = { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' } };
 
 // --- avgColumnBytesPerRow: the footer-metadata half --------------------
 
@@ -261,4 +263,80 @@ test('a dataset whose geometry column has no chunks still estimates (null avgGeo
   assert.equal(avgColumnBytesPerRow(plan.plan.perPart[0].selectedRowGroups, 'not_a_column'), null);
   const fallback = estimateGeoJsonBytes(SCHEMA, ROWS, { avgGeometryBytes: null });
   assert.deepEqual(fallback, estimateGeoJsonBytes(SCHEMA, ROWS));
+});
+
+// --- the generic floor, for a geometry term with nothing to work from ---
+//
+// A format that fell back to its flat per-row geometry constant is
+// guessing about the quantity that usually dominates the output (measured:
+// 134 kB modelled against 618 kB written, for a real CSV download). The
+// generic model derives its per-row figure from `readBytes` -- the exact
+// compressed size of the column chunks this plan will read, geometry
+// included -- so where the format's own model is blind, it is the floor.
+
+/** A `planRequest()`-shaped plan, with the geometry/readBytes knobs this behaviour turns on. */
+function planWith({ avgGeometryBytes, outputColumns = ['id', 'geometry'], rows = 1000, readBytes = 500_000 }) {
+  return {
+    geometryColumn: 'geometry',
+    table: { crs: 'OGC:CRS84', columns: SCHEMA },
+    resolved: { attribution: [] },
+    outputColumns,
+    readColumns: ['id', 'geometry'],
+    covering: { kind: 'none' },
+    perPart: [],
+    partStages: [],
+    rowGroupBboxStage: { stage: 'row-group-bbox', before: 1, after: 1, basis: 'no area supplied' },
+    rowGroupStatsStage: { stage: 'row-group-stats', before: 1, after: 1, basis: 'no time filter' },
+    rowGroupWhereStage: { stage: 'row-group-where', before: 1, after: 1, basis: 'no where filter' },
+    whereDecidable: false,
+    whereStatsSeen: false,
+    avgGeometryBytes,
+    parts: [{ url: 'https://example.test/d.parquet' }],
+    selectedParts: [{ url: 'https://example.test/d.parquet' }],
+    allRowGroupsTotal: 1,
+    selectedRowGroupsTotal: 1,
+    maxRowsBeforeLimit: rows,
+    rows: { min: rows, max: rows, estimate: rows, exact: true },
+    readBytes: { min: readBytes, max: readBytes, estimate: readBytes, exact: true },
+    requests: 1,
+  };
+}
+
+/** A format whose geometry term is a flat guess, far under what the bytes say. */
+const BLIND_FORMAT = {
+  id: 'blind',
+  streaming: true,
+  capabilities: { nestedColumns: false, mixedGeometryTypes: true, crs: ['OGC:CRS84'] },
+  estimateBytes: (schema, rows) => ({ min: rows.min * 30, max: rows.max * 30, estimate: rows.estimate * 30, exact: false }),
+};
+
+// 500,000 read bytes over 1,000 rows is 500 B/row compressed; x1.6 is the
+// generic model's expansion. 800 B/row floors the format's own 30 B/row.
+const GENERIC_PER_ROW = 800;
+
+test('outputBytes is floored by the generic model when the format had no avgGeometryBytes to model geometry from', async () => {
+  const est = await finalizeEstimate(planWith({ avgGeometryBytes: null }), null, FILTER, { formatOverride: BLIND_FORMAT });
+  assert.equal(est.outputBytes.estimate, 1000 * GENERIC_PER_ROW);
+  assert.equal(est.outputBytes.max, 1000 * GENERIC_PER_ROW);
+  assert.equal(est.outputBytes.exact, false, 'a clamped number is not a measurement of anything');
+});
+
+test('a plan whose footer DID report avgGeometryBytes keeps the format\'s own measured model', async () => {
+  const est = await finalizeEstimate(planWith({ avgGeometryBytes: 400 }), null, FILTER, { formatOverride: BLIND_FORMAT });
+  assert.equal(est.outputBytes.estimate, 1000 * 30, 'not floored: the format had the real figure and chose this number');
+});
+
+test('dropGeometry is not floored by bytes the output will not carry', async () => {
+  const plan = planWith({ avgGeometryBytes: null, outputColumns: ['id'] });
+  const est = await finalizeEstimate(plan, null, { ...FILTER, columns: { dropGeometry: true } }, { formatOverride: BLIND_FORMAT });
+  assert.equal(est.outputBytes.estimate, 1000 * 30);
+});
+
+test('the floor never lowers an estimate that is already above it', async () => {
+  const big = {
+    ...BLIND_FORMAT,
+    estimateBytes: (schema, rows) => ({ min: rows.min * 5000, max: rows.max * 5000, estimate: rows.estimate * 5000, exact: false }),
+  };
+  const est = await finalizeEstimate(planWith({ avgGeometryBytes: null }), null, FILTER, { formatOverride: big });
+  assert.equal(est.outputBytes.estimate, 1000 * 5000);
 });

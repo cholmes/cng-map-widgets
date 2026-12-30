@@ -1013,6 +1013,19 @@ Both are a large improvement on "geometry contributes 220 bytes a row". Before,
 a 19 MB CSV modelled as 26 kB could never trip an `outputBytes` ceiling at all,
 which made the ceiling decorative on exactly the datasets it exists for.
 
+**A floor, for the case where none of that applies.** When
+`avgGeometryBytes` is `null` — the footer carries no size for the geometry
+column — every format falls back to its flat per-row constant, and that is
+the same decorative guess as before (measured on a real CSV download: 134 kB
+modelled against 618 kB written). So when geometry is in the output *and*
+there is no `avgGeometryBytes`, `outputBytes` is floored by the generic
+model, which derives bytes per row from `readBytes` — the exact compressed
+size of the chunks this plan will read, geometry included — times 1.6.
+Narrow on purpose: a plan whose footer *did* report the figure keeps the
+format's own measured expansion factor, and a `dropGeometry` request is
+never floored by bytes it will not write. The clamp sets `exact: false`,
+since a clamped number is not a measurement of anything.
+
 Two registration shapes:
 
 - **`registerFormat(plugin)`** — eager. You hand over a ready `FormatPlugin`.
