@@ -15,7 +15,7 @@
 /** @typedef {import('./types.js').AreaRepair} AreaRepair */
 /** @typedef {import('./types.js').Unsubscribe} Unsubscribe */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export { areaFromFile, areaFromGeoJson, attachDropTarget, registerReader } from './upload.js';
 export { geoJsonReader } from './geojson-reader.js';

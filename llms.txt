@@ -27,13 +27,13 @@ inside the block silently disables every import in it.
 <script type="importmap">
 {
   "imports": {
-    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.5.0/src/index.js",
-    "@cngeo/geocoder-core":  "https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.5.0/src/index.js",
-    "@cngeo/upload-core":    "https://cdn.jsdelivr.net/npm/@cngeo/upload-core@0.5.0/src/index.js",
-    "@cngeo/extract-core":   "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.5.0/src/index.js",
-    "@cngeo/stac":           "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.5.0/src/index.js",
-    "@cngeo/timeline":       "https://cdn.jsdelivr.net/npm/@cngeo/timeline@0.5.0/src/index.js",
-    "@cngeo/maplibre":       "https://cdn.jsdelivr.net/npm/@cngeo/maplibre@0.5.0/src/index.js"
+    "@cngeo/spec":          "https://cdn.jsdelivr.net/npm/@cngeo/spec@0.6.0/src/index.js",
+    "@cngeo/geocoder-core":  "https://cdn.jsdelivr.net/npm/@cngeo/geocoder-core@0.6.0/src/index.js",
+    "@cngeo/upload-core":    "https://cdn.jsdelivr.net/npm/@cngeo/upload-core@0.6.0/src/index.js",
+    "@cngeo/extract-core":   "https://cdn.jsdelivr.net/npm/@cngeo/extract-core@0.6.0/src/index.js",
+    "@cngeo/stac":           "https://cdn.jsdelivr.net/npm/@cngeo/stac@0.6.0/src/index.js",
+    "@cngeo/timeline":       "https://cdn.jsdelivr.net/npm/@cngeo/timeline@0.6.0/src/index.js",
+    "@cngeo/maplibre":       "https://cdn.jsdelivr.net/npm/@cngeo/maplibre@0.6.0/src/index.js"
   }
 }
 </script>
@@ -41,7 +41,7 @@ inside the block silently disables every import in it.
 
 Check `npm view @cngeo/<name> version` for what is released. The same lines can point at this
 site's own `packages/<name>/src/index.js` (tracks `main`) or at a git tag through
-`https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/<name>/src/index.js`.
+`https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.6.0/packages/<name>/src/index.js`.
 
 Do **not** put `hyparquet` in the import map: the packages `import()` it themselves from pinned
 CDN URLs. The same goes for deck.gl, PMTiles, MiniSearch, icebird and proj4. In Node or inside
