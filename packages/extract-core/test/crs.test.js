@@ -360,3 +360,15 @@ test('both writers still open for the lon/lat spellings they declare', async () 
     await w.abort();
   }
 });
+
+test('planRaw: an area against a projected table is refused, not reported as FILTER_NO_MATCH', async () => {
+  const { planRaw } = await import('../src/raw.js');
+  const projected = {
+    ...DATASET,
+    table: { geometryColumn: 'geometry', geometryEncoding: 'WKB', crs: 'EPSG:28992', bbox: { kind: 'none' } },
+  };
+  await assert.rejects(planRaw(projected, area(), FILTER, { fetch: () => assert.fail('nothing should be fetched') }), (err) => {
+    assert.equal(err.code, 'DATASET_CRS_UNSUPPORTED');
+    return true;
+  });
+});
