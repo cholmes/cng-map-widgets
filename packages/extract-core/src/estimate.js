@@ -438,7 +438,7 @@ export async function planRequest(dataset, area, filter, options = {}) {
 
   const requires = requirementsOf(filter, area);
   const engineCapabilities = options.engine?.capabilities ?? ['bbox', 'intersects'];
-  if (filter.spatial.mode === 'clip' && area?.crossesAntimeridian) {
+  if (filter.spatial?.mode === 'clip' && area?.crossesAntimeridian) {
     throw new CngError(
       'Exact clip is not available across the antimeridian. Use intersects.',
       'AREA_ANTIMERIDIAN_CLIP',

@@ -75,12 +75,64 @@ test('decodeWkbGeometry: delegates Polygon (and everything else) unchanged to @c
   assert.deepEqual(geom.coordinates, [ring]);
 });
 
-test('decodeWkbGeometry: an unsupported type still throws the same way @cngeo/spec does (e.g. LineString=2)', () => {
+test('decodeWkbGeometry: an unsupported type still throws the same way @cngeo/spec does (e.g. GeometryCollection=7)', () => {
   const buf = new Uint8Array(5);
   const view = new DataView(buf.buffer);
   view.setUint8(0, 1);
-  view.setUint32(1, 2, true); // LineString -- not handled by this file either
-  assert.throws(() => decodeWkbGeometry(buf), /unsupported geometry type 2/);
+  view.setUint32(1, 7, true); // GeometryCollection -- not handled by this file either
+  assert.throws(() => decodeWkbGeometry(buf), /unsupported geometry type 7/);
+});
+
+// WKB LineString: byte order + type + count + count xy pairs.
+function wkbLineString(points, littleEndian = true) {
+  const buf = new Uint8Array(9 + points.length * 16);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, littleEndian ? 1 : 0);
+  view.setUint32(1, 2, littleEndian);
+  view.setUint32(5, points.length, littleEndian);
+  points.forEach(([x, y], i) => {
+    view.setFloat64(9 + i * 16, x, littleEndian);
+    view.setFloat64(17 + i * 16, y, littleEndian);
+  });
+  return buf;
+}
+
+test('decodeWkbGeometry: LineString (us-ntad rail-lines, gridfinder -- every registry line layer)', () => {
+  const points = [[-122.5, 45.5], [-122.4, 45.6], [-122.3, 45.55]];
+  const geom = decodeWkbGeometry(wkbLineString(points));
+  assert.equal(geom.type, 'LineString');
+  assert.deepEqual(geom.coordinates, points);
+});
+
+test('decodeWkbGeometry: LineString, big-endian byte order', () => {
+  const points = [[1, 2], [3, 4]];
+  const geom = decodeWkbGeometry(wkbLineString(points, false));
+  assert.equal(geom.type, 'LineString');
+  assert.deepEqual(geom.coordinates, points);
+});
+
+test('decodeWkbGeometry: MultiLineString (portolan-nl nwb_wegen), each part a full nested WKB LineString', () => {
+  const parts = [[[0, 0], [1, 1]], [[5, 5], [6, 7], [8, 5]]];
+  const encoded = parts.map((part) => wkbLineString(part));
+  const total = 9 + encoded.reduce((sum, b) => sum + b.byteLength, 0);
+  const buf = new Uint8Array(total);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, 1);
+  view.setUint32(1, 5, true); // MultiLineString
+  view.setUint32(5, parts.length, true);
+  let offset = 9;
+  for (const part of encoded) {
+    buf.set(part, offset);
+    offset += part.byteLength;
+  }
+  const geom = decodeWkbGeometry(buf);
+  assert.equal(geom.type, 'MultiLineString');
+  assert.deepEqual(geom.coordinates, parts);
+});
+
+test('bboxOfAnyGeometry: LineString and MultiLineString cover every vertex', () => {
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'LineString', coordinates: [[-5, 2], [3, -4], [1, 10]] }), [-5, -4, 3, 10]);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[[0, 0], [1, 1]], [[-9, 5], [2, -3]]] }), [-9, -3, 2, 5]);
 });
 
 test('bboxOfAnyGeometry: a Point\'s bbox is a degenerate box at its own coordinate', () => {
