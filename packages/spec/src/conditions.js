@@ -123,10 +123,38 @@ const GEOMETRY_TYPE = /^geometry(?:\((.*)\))?$/;
 // `SRID:4326` is absent on purpose: a bare `srid:` code does not say which
 // authority defines it, so there is nowhere to look it up.
 // `sridGeometryColumns` names those columns for a warning instead.
-const LON_LAT_CRS = ['', 'OGC:CRS84', 'CRS84', 'EPSG:4326'];
+export const LON_LAT_CRS = Object.freeze(['', 'OGC:CRS84', 'CRS84', 'EPSG:4326', 'WGS84', 'WGS 84']);
 // `srid:0` says the geometry has no CRS, which GeoParquet recommends for
 // that case. A box in the column's own numbers can still filter it.
 const NO_CRS = /^SRID:0+$/i;
+// The URN spellings of the same two authorities' lon/lat codes. A published
+// `geometry(...)` type label or a STAC `proj:code` may carry either.
+const LON_LAT_URN = /^URN:OGC:DEF:CRS:(?:OGC:(?:1\.3:)?CRS84|EPSG:+4326)$/;
+
+/**
+ * True when a CRS identifier names lon/lat on WGS84 -- the system an `Area`
+ * is always in (`area.js`: `crs: 'EPSG:4326'`, the only legal value), and
+ * the one every format writer in this project can write.
+ *
+ * An EMPTY or absent value counts as lon/lat: GeoParquet says a column with
+ * no `crs` key "MUST use longitude, latitude based on the WGS84 datum", so
+ * absence is an assertion, not an unknown. An explicit `null` is the
+ * opposite ("CRS is undefined or unknown") and does NOT count -- normalize
+ * that to a marker before asking (`normalizeDeclaredCrs` in
+ * `@cngeo/extract-core`), because `null` stringifies to a falsy empty
+ * value here.
+ *
+ * `SRID:0` does not count either: "no CRS assigned" is not lon/lat, even
+ * though `columnKind` still offers such a column for filtering in the
+ * column's own numbers.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isLonLatCrs(value) {
+  if (value == null) return value === undefined;
+  const label = String(value).trim().toUpperCase();
+  return LON_LAT_CRS.includes(label) || LON_LAT_URN.test(label);
+}
 
 /**
  * The kind of a column from its type label. Returns `text`, `number`,
