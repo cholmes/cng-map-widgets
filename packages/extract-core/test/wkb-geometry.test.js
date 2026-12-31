@@ -75,12 +75,64 @@ test('decodeWkbGeometry: delegates Polygon (and everything else) unchanged to @c
   assert.deepEqual(geom.coordinates, [ring]);
 });
 
-test('decodeWkbGeometry: an unsupported type still throws the same way @cngeo/spec does (e.g. LineString=2)', () => {
+test('decodeWkbGeometry: an unsupported type still throws the same way @cngeo/spec does (e.g. GeometryCollection=7)', () => {
   const buf = new Uint8Array(5);
   const view = new DataView(buf.buffer);
   view.setUint8(0, 1);
-  view.setUint32(1, 2, true); // LineString -- not handled by this file either
-  assert.throws(() => decodeWkbGeometry(buf), /unsupported geometry type 2/);
+  view.setUint32(1, 7, true); // GeometryCollection -- not handled by this file either
+  assert.throws(() => decodeWkbGeometry(buf), /unsupported geometry type 7/);
+});
+
+// WKB LineString: byte order + type + count + count xy pairs.
+function wkbLineString(points, littleEndian = true) {
+  const buf = new Uint8Array(9 + points.length * 16);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, littleEndian ? 1 : 0);
+  view.setUint32(1, 2, littleEndian);
+  view.setUint32(5, points.length, littleEndian);
+  points.forEach(([x, y], i) => {
+    view.setFloat64(9 + i * 16, x, littleEndian);
+    view.setFloat64(17 + i * 16, y, littleEndian);
+  });
+  return buf;
+}
+
+test('decodeWkbGeometry: LineString (us-ntad rail-lines, gridfinder -- every registry line layer)', () => {
+  const points = [[-122.5, 45.5], [-122.4, 45.6], [-122.3, 45.55]];
+  const geom = decodeWkbGeometry(wkbLineString(points));
+  assert.equal(geom.type, 'LineString');
+  assert.deepEqual(geom.coordinates, points);
+});
+
+test('decodeWkbGeometry: LineString, big-endian byte order', () => {
+  const points = [[1, 2], [3, 4]];
+  const geom = decodeWkbGeometry(wkbLineString(points, false));
+  assert.equal(geom.type, 'LineString');
+  assert.deepEqual(geom.coordinates, points);
+});
+
+test('decodeWkbGeometry: MultiLineString (portolan-nl nwb_wegen), each part a full nested WKB LineString', () => {
+  const parts = [[[0, 0], [1, 1]], [[5, 5], [6, 7], [8, 5]]];
+  const encoded = parts.map((part) => wkbLineString(part));
+  const total = 9 + encoded.reduce((sum, b) => sum + b.byteLength, 0);
+  const buf = new Uint8Array(total);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, 1);
+  view.setUint32(1, 5, true); // MultiLineString
+  view.setUint32(5, parts.length, true);
+  let offset = 9;
+  for (const part of encoded) {
+    buf.set(part, offset);
+    offset += part.byteLength;
+  }
+  const geom = decodeWkbGeometry(buf);
+  assert.equal(geom.type, 'MultiLineString');
+  assert.deepEqual(geom.coordinates, parts);
+});
+
+test('bboxOfAnyGeometry: LineString and MultiLineString cover every vertex', () => {
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'LineString', coordinates: [[-5, 2], [3, -4], [1, 10]] }), [-5, -4, 3, 10]);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[[0, 0], [1, 1]], [[-9, 5], [2, -3]]] }), [-9, -3, 2, 5]);
 });
 
 test('bboxOfAnyGeometry: a Point\'s bbox is a degenerate box at its own coordinate', () => {
@@ -108,4 +160,56 @@ test('decodeWkbGeometry: passes an already-decoded GeoJSON geometry through unch
 test('bboxOfAnyGeometry: Polygon/MultiPolygon still delegate to @cngeo/spec\'s bboxOfGeometry', () => {
   const geom = { type: 'Polygon', coordinates: [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]] };
   assert.deepEqual(bboxOfAnyGeometry(geom), [0, 0, 10, 10]);
+});
+
+// --- Regression: an empty part must not widen the box -------------------
+//
+// `bboxOfAnyGeometry` boxed each MultiLineString part on its own and then
+// boxed the corners of those boxes. An empty part's box is the inverted
+// sentinel, whose two corners are `[Infinity, Infinity]` and
+// `[-Infinity, -Infinity]` -- fed back in as real corners, they collapsed the
+// union to the whole world, so the row matched EVERY area and a download
+// clipped to one continent wrote geometry from another.
+test('bboxOfAnyGeometry: an empty MultiLineString part does not widen the box', () => {
+  const portland = [[-122.6, 45.5], [-122.5, 45.6]];
+  const clean = bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland] });
+  const withEmpty = bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland, []] });
+  assert.deepEqual(withEmpty, clean);
+  assert.deepEqual(withEmpty, [-122.6, 45.5, -122.5, 45.6]);
+  // An empty part between two real ones, and a leading empty part.
+  const second = [[1, 2], [3, 4]];
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland, [], second] }),
+    [-122.6, 2, 3, 45.6],
+  );
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[], second] }),
+    [1, 2, 3, 4],
+  );
+});
+
+test('bboxOfAnyGeometry: a geometry with no coordinates covers no ground', () => {
+  // The inverted box, which `rowMatchesArea` finds no overlap with -- the same
+  // answer an empty LineString already gave. An all-empty MultiLineString
+  // returned the whole world instead, the exact inverse.
+  const inverted = [Infinity, Infinity, -Infinity, -Infinity];
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'LineString', coordinates: [] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[]] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiPoint', coordinates: [] }), inverted);
+});
+
+test('a decoded GeometryCollection is recognized, not coerced to bytes', () => {
+  // It carries `geometries`, not `coordinates`, so the decoded-object check
+  // missed it and the WKB path read past the end of a zero-length buffer.
+  const gc = {
+    type: 'GeometryCollection',
+    geometries: [{ type: 'Point', coordinates: [1, 1] }, { type: 'LineString', coordinates: [[0, 0], [5, 3]] }],
+  };
+  assert.deepEqual(decodeWkbGeometry(gc), gc);
+  assert.deepEqual(bboxOfAnyGeometry(gc), [0, 0, 5, 3]);
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'GeometryCollection', geometries: [] }),
+    [Infinity, Infinity, -Infinity, -Infinity],
+  );
 });

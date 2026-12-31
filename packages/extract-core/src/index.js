@@ -36,6 +36,7 @@
 /** @typedef {import('./types.js').PartitionEnumeration} PartitionEnumeration */
 /** @typedef {import('./types.js').PartitionKey} PartitionKey */
 /** @typedef {import('./types.js').PartitionValueFilter} PartitionValueFilter */
+/** @typedef {import('./types.js').MemorySource} MemorySource */
 /** @typedef {import('./types.js').PortolanCollectionSource} PortolanCollectionSource */
 /** @typedef {import('./types.js').Predicate} Predicate */
 /** @typedef {import('./types.js').PruneStage} PruneStage */
@@ -52,11 +53,19 @@
 export const VERSION = '0.5.0';
 
 export { resolveDataset, descriptorFromCollection, collectionDownloadSupport, attributionFromCollection } from './dataset-resolve.js';
+// What `table.crs` means, and who accepts it (crs.js). Exported because a
+// host that picks the format itself -- portolan-browser's download panel
+// does -- wants the same answer this package's gate gives, one step before
+// `download()` throws it.
+export { normalizeDeclaredCrs, formatAcceptsCrs, assertFormatSupportsCrs, assertSpatialFilterCrs, UNKNOWN_CRS, AREA_CRS } from './crs.js';
 export { CDN, loadHyparquet, loadHyparquetWriter, setHyparquetModules, clearHyparquetModules } from './cdn.js';
 export { download, downloadRequest } from './download.js';
 export { registerFormat, registerLazyFormat, formats, resolveFormat, getFormat, formatLoadState, onFormatState, registerEngine, engines } from './registry.js';
 export { memorySink, blobSink, streamSink, fileSystemSink, autoSink } from './sinks.js';
 export { createHyparquetEngine, HYPARQUET_ENGINE_ID, DEFAULT_MAX_CONCURRENT_REQUESTS } from './engine-hyparquet.js';
+// Rows a host already decoded, written by the same format writers a remote
+// download uses (`engine-memory.js`'s module doc for the whole of why).
+export { createMemoryDataset, createMemoryEngine, isMemoryDataset, MEMORY_SOURCE_KIND, MEMORY_ENGINE_ID, MEMORY_BATCH_ROWS } from './engine-memory.js';
 export { createGeoJsonFormat } from './formats/geojson.js';
 export { createGeoParquetFormat } from './formats/geoparquet.js';
 export { defaultCeiling, effectiveCeiling, memoryFactorOf, maxOutputBytesOf, requirementsOf, UNBOUNDED_BYTES, MEMORY_BUDGET_DEFAULT } from './ceiling.js';
@@ -165,8 +174,9 @@ import { registerFormat, registerEngine, getFormat, getEngine } from './registry
 import { createGeoJsonFormat } from './formats/geojson.js';
 import { createGeoParquetFormat } from './formats/geoparquet.js';
 import { createHyparquetEngine, HYPARQUET_ENGINE_ID } from './engine-hyparquet.js';
+import { createMemoryEngine, isMemoryDataset } from './engine-memory.js';
 import { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate } from './raw.js';
-import { estimate as estimateDecoded } from './estimate.js';
+import { estimate as estimateDecoded, finalizeEstimate } from './estimate.js';
 
 /**
  * Ruling R14: the public `estimate()` is a thin ROUTER, living here (not in
@@ -207,6 +217,17 @@ export async function estimate(dataset, area, filter, options = {}) {
     const rawPlan = await planRaw(dataset, area, filter, options);
     return rawEstimate(rawPlan, filter, options);
   }
+  // A memory dataset (`engine-memory.js`) has no parts to list and no
+  // footer to read, so `estimateDecoded`'s `planRequest` would fail on it;
+  // the memory engine's plan is the same shape, and `finalizeEstimate`
+  // takes a plan. Routed here for the same reason the raw path is: this
+  // file is the one place that can see every path without a cycle.
+  if (isMemoryDataset(dataset)) {
+    const t0 = performance.now();
+    const engine = options.engine ?? createMemoryEngine();
+    const { plan } = await engine.plan(dataset, area, filter, options);
+    return finalizeEstimate(plan, area, filter, options, t0);
+  }
   return estimateDecoded(dataset, area, filter, options);
 }
 
@@ -216,6 +237,12 @@ export async function estimate(dataset, area, filter, options = {}) {
 if (!getFormat('geojson')) registerFormat(createGeoJsonFormat());
 if (!getFormat('geoparquet')) registerFormat(createGeoParquetFormat());
 if (!getEngine(HYPARQUET_ENGINE_ID)) registerEngine(createHyparquetEngine());
+// `createMemoryEngine()` is deliberately NOT registered. The registry is how
+// a HOST names an alternative engine for a remote source; the memory engine
+// is chosen by `download()` from the dataset's own `source.kind` instead
+// (download.js), so registering it would add an entry to `engines()` that
+// nothing ever looks up -- and would quietly change what that list reports
+// to every existing consumer.
 // Task 6 left this unregistered deliberately (its own file has no
 // `registerFormat` call); Task 7 registers it here so `formats()` lists
 // it for a UI to offer, same as geojson/geoparquet above. It is listed,

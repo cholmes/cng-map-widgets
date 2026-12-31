@@ -29,6 +29,7 @@
 
 import { CngError, CancelledError } from '@cngeo/spec';
 import { resolveDataset } from './dataset-resolve.js';
+import { assertSpatialFilterCrs } from './crs.js';
 import { enumeratePartitions, partitionPruneCascade } from './partitions.js';
 import { boundedExact, boundedRange, addBounded } from './bounded.js';
 import { localHeader, dataDescriptor, centralHeader, endOfCentralDirectory, sanitizeEntryName, createZipWriter } from './zip.js';
@@ -289,6 +290,14 @@ export async function planRaw(dataset, area, filter, options = {}) {
   let requests = 0;
 
   const resolved = await resolveDataset(dataset, { fetch: fetchImpl, signal });
+  // Copying the published bytes is honest in any CRS -- the file keeps its
+  // own declaration, and this path rewrites nothing. The AREA is the part
+  // that cannot cross systems: a file's declared bbox is in the geometry's
+  // own CRS (GeoParquet requires it), so a lon/lat area would select no
+  // file at all and the run would end in FILTER_NO_MATCH, blaming the
+  // user's area for a mismatch of coordinate systems. Same refusal the
+  // decoded planners make, in the same words.
+  assertSpatialFilterCrs(resolved.table?.crs, area);
   const src = resolved.source;
   if (!SUPPORTED_SOURCE_KINDS.has(src.kind)) {
     throw new CngError(

@@ -62,8 +62,12 @@ test('finalizeEstimate does not throw when outputBytesOverride is supplied, even
   const plan = minimalPlan();
   const brokenFormat = { id: 'broken-format', streaming: true };
 
-  const est = await finalizeEstimate(plan, null, FILTER, { formatOverride: brokenFormat, outputBytesOverride: boundedExact(123) });
-  assert.equal(est.outputBytes.estimate, 123);
+  // Above the generic floor this plan carries (`avgGeometryBytes: null`
+  // with geometry in the output -- see `flooredBy` in estimate.js), so the
+  // override passes through untouched and this test keeps testing the one
+  // thing it is about: that no `TypeError` is thrown.
+  const est = await finalizeEstimate(plan, null, FILTER, { formatOverride: brokenFormat, outputBytesOverride: boundedExact(123_000) });
+  assert.equal(est.outputBytes.estimate, 123_000);
 });
 
 test('finalizeEstimate still works normally when format is absent (generic model)', async () => {

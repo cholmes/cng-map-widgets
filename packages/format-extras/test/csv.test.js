@@ -5,6 +5,7 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCsvFormat } from '../src/csv.js';
+import { geometryToWkt, isDecodedGeometry } from '../src/geometry.js';
 
 function hasCli(bin, args = ['--version']) {
   try {
@@ -82,4 +83,65 @@ test('csv format: duckdb reads the file back and the WKT parses to the right geo
   writeFileSync(path, text);
   const out = execFileSync('duckdb', ['-csv', '-c', `INSTALL spatial; LOAD spatial; SELECT name, ST_AsText(ST_GeomFromText(wkt)) FROM read_csv('${path}');`]).toString().trim();
   assert.equal(out.split('\n')[1], 'Vaduz,POINT (9.5215 47.141)');
+});
+
+test('csv format: a projected CRS is refused -- the file carries no CRS, so its numbers read as lon/lat', async () => {
+  // The guard `esrijson` has always carried, added here because
+  // `extract-core` used to launder every declared CRS into 'OGC:CRS84' and
+  // this writer therefore never saw a projected one. `download()` now gates
+  // on `capabilities.crs` before any writer opens; this is what answers when
+  // the plugin is driven directly.
+  const format = createCsvFormat();
+  for (const crs of ['EPSG:28992', 'UNKNOWN']) {
+    await assert.rejects(
+      format.open({
+        writer: { write: async () => {}, close: async () => {} },
+        schema: [{ name: 'geometry', type: 'geometry' }],
+        geometryColumn: 'geometry',
+        crs,
+        options: {},
+        attribution: [],
+      }),
+      (err) => {
+        assert.equal(err.code, 'FORMAT_CAPABILITY');
+        assert.match(err.message, new RegExp(crs));
+        return true;
+      },
+    );
+  }
+});
+
+test('csv format: every lon/lat spelling the capability list implies still opens', async () => {
+  const format = createCsvFormat();
+  for (const crs of ['OGC:CRS84', 'EPSG:4326', 'CRS84', '']) {
+    const writer = await format.open({
+      writer: { write: async () => {}, close: async () => {} },
+      schema: [{ name: 'geometry', type: 'geometry' }],
+      geometryColumn: 'geometry',
+      crs,
+      options: {},
+      attribution: [],
+    });
+    await writer.abort();
+  }
+});
+
+test('csv: a GeometryCollection and an empty geometry write parseable WKT', () => {
+  // `isDecodedGeometry` matched only on `coordinates`, so a GeometryCollection
+  // took the WKB path and died on `Offset is outside the bounds of the
+  // DataView`; and an empty geometry formatted its missing coordinates as
+  // `POINT (undefined undefined)`, which no WKT reader parses.
+  assert.equal(
+    geometryToWkt({ type: 'GeometryCollection', geometries: [
+      { type: 'Point', coordinates: [1, 1] },
+      { type: 'LineString', coordinates: [[0, 0], [1, 1]] },
+    ] }),
+    'GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 1))',
+  );
+  assert.equal(geometryToWkt({ type: 'Point', coordinates: [] }), 'POINT EMPTY');
+  assert.equal(geometryToWkt({ type: 'Polygon', coordinates: [] }), 'POLYGON EMPTY');
+  assert.equal(geometryToWkt({ type: 'GeometryCollection', geometries: [] }), 'GEOMETRYCOLLECTION EMPTY');
+  // A decoded collection is recognized as decoded, not coerced to bytes.
+  assert.equal(isDecodedGeometry({ type: 'GeometryCollection', geometries: [] }), true);
+  assert.equal(isDecodedGeometry(new Uint8Array([1, 2])), false);
 });

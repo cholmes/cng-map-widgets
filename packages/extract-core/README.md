@@ -165,10 +165,34 @@ QGIS plugin and produce the same rows.
 | `hive` | `{ scheme: 'hive', glob, keys[], strategy?, fileCount?, enumeration, parts? }` |
 | `stac-geoparquet` | the same, plus `stac: { datetimeColumn, idColumn, collectionColumn }` defaults. |
 | `portolan-collection` | `{ url, asset? }` — name a collection JSON and let `resolveDataset()` derive the rest. |
+| `memory` | `{ kind: 'memory', rows, geometries, … }` — rows a host already decoded, built by [`createMemoryDataset()`](#sourcekind-memory--rows-a-host-already-has). Write-only: no network, and the read API refuses it. |
 
 `table` is `{ geometryColumn, geometryEncoding, crs, bbox, timeColumn?,
-rowCount?, columns? }`. **`table.bbox` is the single most valuable field in the
-whole descriptor** — it is what makes row-group pruning possible without
+rowCount?, columns? }`.
+
+**`table.crs` is the CRS the source DECLARES, not a wish.** `resolveDataset()`
+normalizes whatever a collection says -- a GeoParquet `columns[geom].crs`
+(PROJJSON or a string), or the geometry column's own `geometry(EPSG:28992)`
+type label -- through `normalizeDeclaredCrs()`:
+
+| declared | `table.crs` |
+|---|---|
+| nothing at all | `'OGC:CRS84'` -- GeoParquet asserts lon/lat for a column with no `crs` key |
+| any lon/lat spelling (`CRS84`, `EPSG:4326`, `WGS84`, the OGC/EPSG URNs) | `'OGC:CRS84'` |
+| `'EPSG:28992'`, or PROJJSON with that `id` | `'EPSG:28992'` |
+| PROJJSON with no resolvable `id` | `'UNKNOWN'` |
+| an explicit `null` ("CRS undefined or unknown") | `'UNKNOWN'` |
+
+Nothing in this package reprojects. So a declared CRS that is not lon/lat is
+**refused, never laundered**: `download()` compares `table.crs` with the
+format's `capabilities.crs` before `open()` and throws
+`DATASET_CRS_UNSUPPORTED`, and a spatial filter against such a table is
+refused by the planner with the same code (an `Area` is always EPSG:4326, so
+the comparison would prune every row and call it a success). Convert the
+source first -- `ogr2ogr -t_srs EPSG:4326` -- or extract it whole, with no
+area, into a format that carries its own CRS.
+
+**`table.bbox` is the single most valuable field in the whole descriptor** — it is what makes row-group pruning possible without
 decoding geometry:
 
 | `bbox` | meaning |
@@ -1013,6 +1037,19 @@ Both are a large improvement on "geometry contributes 220 bytes a row". Before,
 a 19 MB CSV modelled as 26 kB could never trip an `outputBytes` ceiling at all,
 which made the ceiling decorative on exactly the datasets it exists for.
 
+**A floor, for the case where none of that applies.** When
+`avgGeometryBytes` is `null` — the footer carries no size for the geometry
+column — every format falls back to its flat per-row constant, and that is
+the same decorative guess as before (measured on a real CSV download: 134 kB
+modelled against 618 kB written). So when geometry is in the output *and*
+there is no `avgGeometryBytes`, `outputBytes` is floored by the generic
+model, which derives bytes per row from `readBytes` — the exact compressed
+size of the chunks this plan will read, geometry included — times 1.6.
+Narrow on purpose: a plan whose footer *did* report the figure keeps the
+format's own measured expansion factor, and a `dropGeometry` request is
+never floored by bytes it will not write. The clamp sets `exact: false`,
+since a clamped number is not a measurement of anything.
+
 Two registration shapes:
 
 - **`registerFormat(plugin)`** — eager. You hand over a ready `FormatPlugin`.
@@ -1206,11 +1243,84 @@ create a sink per download.
 (`test/browser/filesystem-sink.verify.mjs` holds this against a real
 `FileSystemWritableFileStream`.)
 
+### Rows you already have (`source.kind: 'memory'`)
+
+Every writer here is reachable only through `download()`, and `download()`
+normally reads parquet over HTTP. When the rows are already decoded on the
+page — a working copy, the table someone is looking at — `createMemoryDataset()`
+wraps them as a `DatasetDescriptor`, and `download()` runs over it unchanged:
+same handle, same `state`/`progress`/`done` events, same `pause`/`resume`/
+`cancel`, same ceiling gate, same sinks, same lazy format registry.
+
+```js
+import { createMemoryDataset, download, memorySink } from '@cngeo/extract-core';
+
+const dataset = createMemoryDataset({
+  id: 'selection',
+  columns: [{ name: 'id', type: 'string' }, { name: 'pop', type: 'int64' }],
+  rows: [{ id: 'a', pop: 10 }],                                  // geometry stripped out
+  geometries: [{ type: 'Point', coordinates: [-122.6, 45.5] }],  // lon/lat GeoJSON, parallel to rows
+  crs: 'lonlat',                                                 // or 'OGC:CRS84'/'EPSG:4326'
+});
+
+const filter = { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' } };
+const handle = download(dataset, null, filter, { format: 'geojson' }, { sink: memorySink() });
+const { rows, requests } = await handle.result;   // 1 row, 0 requests: nothing was fetched
+```
+
+Any registered format writes it — `geojson` and `geoparquet` from core,
+`gpkg`/`shapefile`/`flatgeobuf`/`csv`/`esrijson` once their plugin is
+registered. Nothing in a writer changes: `batch.geometry[i]` is already
+documented as "raw WKB bytes **or** an already-decoded GeoJSON object", and
+every writer in this project normalizes both.
+
+That is exactly a working copy's own `rows`/`geometries` shape
+([the working copy](#the-working-copy)), so `createMemoryDataset(copy)` is
+the intended call. A host whose rows carry geometry inline may omit
+`geometries`; the geometry is then read from `row[geometryColumn]`, and raw
+WKB bytes are accepted there too.
+
+Worth knowing:
+
+- **The descriptor is not serializable.** `source.rows`/`source.geometries`
+  are your arrays, by reference — nothing is copied, so wrapping a
+  500,000-row copy is free, and in exchange such a descriptor must never go
+  into a `DownloadRequest`. Everything that reads a descriptor sees a small
+  stand-in instead (`{ kind: 'memory', rowCount }`), which is what
+  `requestDigest` is hashed over.
+- **`area` and `filter` are applied exactly as on the parquet path** — the
+  same spatial test, the same `where[]`, the same `columns` projection and
+  `limit`. A host that has already filtered (the normal case: the copy *is*
+  the filter's result) passes `area: null` and no `where`, and every row is
+  written. This engine assumes nothing either way.
+- `readBytes`, `requests` and the pruning stages are all zero/empty, and
+  `metadataSource` is `'memory'`. `Estimate.rowGroups` counts the batches
+  `onBatch` will fire (`MEMORY_BATCH_ROWS` rows each), which is also the
+  granularity of progress events and of a cancel.
+- `output.format: 'parquet-raw'` is refused with `FORMAT_CAPABILITY`: raw
+  passthrough copies published files, and there are none.
+- **`crs` goes through `normalizeDeclaredCrs`, and anything else is taken at
+  its word.** Every lon/lat spelling that function accepts — `'lonlat'`,
+  `'lon/lat'`, `'longlat'`, `'wgs84'`, `'CRS84'`, `'EPSG:4326'`, the OGC URI
+  and URN forms, a quoted `"'EPSG:4326'"`, in any case, or nothing at all —
+  becomes `'OGC:CRS84'` and is written by any format. A `crs`
+  this package does not recognize is kept as declared — and is then refused
+  like any other projected source: `DATASET_CRS_UNSUPPORTED` from
+  `download()`'s format gate, or from the planner if an `area` is supplied.
+  Rows a map hands over are already lon/lat, so this never fires for them.
+- `queryRows()`/`describeDataset()`/`warmParts()` do **not** take a memory
+  dataset — they are the remote-read API, and the rows are already in hand.
+
 ### Engines
 
-`createHyparquetEngine()` is the only one in core: `id: 'hyparquet'`,
-`capabilities: ['bbox', 'intersects']`. `registerEngine(engine)` / `engines()`
-add and list. A filter needing a capability the engine lacks fails with
+`createHyparquetEngine()` is the default: `id: 'hyparquet'`,
+`capabilities: ['bbox', 'intersects']`, and the only one `engines()` lists.
+`createMemoryEngine()` (`id: 'memory'`, the same capabilities) is the one
+above: `download()` picks it from `dataset.source.kind`, never from the
+registry, so it is exported but not registered. An explicit `options.engine`
+wins over both. `registerEngine(engine)` / `engines()` add and list.
+
+A filter needing a capability the engine lacks fails with
 `FILTER_REQUIRES_ENGINE` **before a byte is fetched**:
 
 ```js
@@ -1416,7 +1526,7 @@ be reworded.**
 | `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. Two sub-cases carry a `context.reason` and are **not** retryable in the usual sense: `'file-changed'` (retryable, but only after a re-plan — see `createPlanCache`) and `'schema'` (`retryable: false`, `context.column`) for a read of a column the file does not have, which no second attempt can fix and which the engine therefore does not retry. |
 | `DATASET_UNSUPPORTED` | no | Design call #8's graceful refusal. "Downloads aren't supported for raster/zarr data." Names what was found. |
 | `DATASET_NO_GEOMETRY_COLUMN` | no | "This table has no geometry column." |
-| `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. |
+| `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. Raised in two places: `download()` compares `plan.table.crs` with the chosen format's `capabilities.crs` before a byte is written, and either planner refuses a spatial filter against a table that is not lon/lat (an `Area` is always EPSG:4326 and nothing here reprojects, so the comparison would match no rows and report a cheerful zero). `context`: `{ crs, format, accepted }` or `{ crs, areaCrs }`. |
 | `FILTER_UNKNOWN_COLUMN` | no | Name the column and the nearest match. |
 | `FILTER_UNSUPPORTED_PREDICATE` | no | The engine cannot express the predicate. |
 | `FILTER_REQUIRES_ENGINE` | no | "This filter needs the DuckDB engine plugin." Names the requirement (`sql`, `exact-clip`, `dissolve`). |
@@ -1441,7 +1551,7 @@ Plus everything `@cngeo/spec` can throw on an `Area` (`AREA_INVALID_CRS`,
 `AREA_UNSUPPORTED_GEOMETRY`, `AREA_EMPTY`, `AREA_VERTEX_CEILING`).
 
 Codes in the table that this build does not yet raise:
-`DATASET_NO_GEOMETRY_COLUMN`, `DATASET_CRS_UNSUPPORTED`,
+`DATASET_NO_GEOMETRY_COLUMN`,
 `FILTER_UNKNOWN_COLUMN`, `FILTER_UNSUPPORTED_PREDICATE` (raised only for an
 unknown operator), `CORS`, `HTTP_STATUS`, `AREA_ANTIMERIDIAN_CLIP` (reachable
 only once `clip` exists). They are reserved so a consumer can match on them

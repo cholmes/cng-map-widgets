@@ -16,6 +16,7 @@ import {
   CONDITION_ERROR_DATE,
   CONDITION_ERROR_BBOX,
   columnKind,
+  isLonLatCrs,
   sridGeometryColumns,
   filterableColumns,
   columnsFromTableColumns,
@@ -64,6 +65,22 @@ test('columnKind reads the Iceberg type names portolan-browser used', () => {
   assert.equal(columnKind('geometry'), 'geometry');
   assert.equal(columnKind('geometry(OGC:CRS84)'), 'geometry');
   assert.equal(columnKind('geometry(srid:0)'), 'geometry');
+});
+
+test('isLonLatCrs: the one vocabulary every CRS refusal in this project shares', () => {
+  // `columnKind` reads it out of a type label; `@cngeo/extract-core`'s
+  // `normalizeDeclaredCrs` and its `download()` gate read it out of a
+  // dataset's declared `table.crs`. One list, so a column a query panel
+  // offers and a file a writer accepts can never disagree.
+  for (const yes of ['OGC:CRS84', 'crs84', 'EPSG:4326', ' epsg:4326 ', 'WGS84', 'WGS 84', 'urn:ogc:def:crs:OGC:1.3:CRS84', 'urn:ogc:def:crs:EPSG::4326', '', undefined]) {
+    assert.equal(isLonLatCrs(yes), true, `${JSON.stringify(yes)} is lon/lat`);
+  }
+  for (const no of ['EPSG:28992', 'EPSG:3857', 'SRID:0', 'SRID:4326', 'UNKNOWN', null]) {
+    assert.equal(isLonLatCrs(no), false, `${JSON.stringify(no)} is not lon/lat`);
+  }
+  // An explicit null is not an absent value: GeoParquet gives them opposite
+  // meanings, and only absence means CRS84.
+  assert.notEqual(isLonLatCrs(null), isLonLatCrs(undefined));
 });
 
 test('columnKind refuses what no box filter can compare', () => {

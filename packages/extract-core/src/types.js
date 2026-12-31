@@ -194,6 +194,23 @@
  */
 
 /**
+ * Rows a host has already decoded (`engine-memory.js`'s
+ * `createMemoryDataset`), read by the memory engine rather than over HTTP.
+ *
+ * The one source kind that is NOT plain JSON: `rows`/`geometries` are the
+ * host's own live arrays, by reference, so a descriptor carrying one cannot
+ * travel in a `DownloadRequest`. `rowCount` is what the serializable
+ * stand-in carries in their place (what `Estimate.requestDigest` is hashed
+ * over).
+ * @typedef {{
+ *   kind: 'memory',
+ *   rows?: readonly Record<string, unknown>[],
+ *   geometries?: readonly (object|null)[]|null,
+ *   rowCount?: number,
+ * }} MemorySource
+ */
+
+/**
  * The columns a dataset's table declares, as read off `table:columns` --
  * loose on purpose: `type` is whatever string the publisher wrote
  * (`'string'`, `'geometry'`, `'float32'`, `'struct'`, …), not a closed
@@ -234,7 +251,7 @@
  *   spec?: 'cng-dataset/1.0',
  *   id: string,
  *   title?: string,
- *   source: ParquetSource | ParquetSetSource | HivePartitionedSource | StacGeoparquetSource | PortolanCollectionSource,
+ *   source: ParquetSource | ParquetSetSource | HivePartitionedSource | StacGeoparquetSource | PortolanCollectionSource | MemorySource,
  *   table?: DatasetTable,
  *   attribution?: import('@cngeo/spec').AreaAttribution[],
  *   extra?: unknown,
@@ -497,7 +514,7 @@
  *   rowGroups: { total: number, selected: number },
  *   requests: number,
  *   coalesce?: { wasteBytes: number, requestsWithout: number, [key: string]: unknown }|null,
- *   metadataSource?: 'footer'|'index'|'mixed',
+ *   metadataSource?: 'footer'|'index'|'mixed'|'memory',
  *   prune: PruneStage[],
  *   columns: string[],
  *   warnings: EstimateWarning[],

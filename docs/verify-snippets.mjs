@@ -945,6 +945,33 @@ async function groupDownload() {
     return [...phases].join(', ');
   });
 
+  await snippet('extract-core/README', "source.kind: 'memory' -- rows you already have, written by the same writers", async () => {
+    const { createMemoryDataset } = await import('@cngeo/extract-core');
+    const memoryDataset = createMemoryDataset({
+      id: 'selection',
+      columns: [{ name: 'id', type: 'string' }, { name: 'pop', type: 'int64' }],
+      rows: [{ id: 'a', pop: 10 }],
+      geometries: [{ type: 'Point', coordinates: [-122.6, 45.5] }],
+      crs: 'lonlat',
+    });
+    assert.equal(memoryDataset.table.crs, 'OGC:CRS84');
+
+    const handle = download(
+      memoryDataset,
+      null,
+      { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' } },
+      { spec: 'cng-output/1.0', format: 'geojson' },
+      { sink: memorySink() },
+    );
+    const result = await handle.result;
+    assert.equal(result.rows, 1);
+    assert.equal(result.requests, 0); // nothing was fetched
+    assert.equal(result.estimate.metadataSource, 'memory');
+    const fc = JSON.parse(Buffer.concat(result.sink.chunks.map((c) => Buffer.from(c))).toString('utf8'));
+    assert.deepEqual(fc.features[0].geometry, { type: 'Point', coordinates: [-122.6, 45.5] });
+    return `${result.rows} row, ${result.requests} requests`;
+  });
+
   await snippet('extract-core/README', 'requirementsOf() + FILTER_REQUIRES_ENGINE', async () => {
     assert.deepEqual([...requirementsOf({ spatial: { mode: 'intersects' } })], []);
     assert.deepEqual([...requirementsOf({ spatial: { mode: 'clip' } })], ['exact-clip']);

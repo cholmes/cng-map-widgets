@@ -55,7 +55,12 @@ export function wkbToGeoJson(bytes) {
 }
 
 export function isDecodedGeometry(v) {
-  return typeof v === 'object' && v !== null && !(v instanceof Uint8Array) && typeof v.type === 'string' && 'coordinates' in v;
+  if (typeof v !== 'object' || v === null || v instanceof Uint8Array) return false;
+  if (typeof v.type !== 'string') return false;
+  // A GeometryCollection keeps its coordinates in `geometries`. Matching only
+  // on `coordinates` sent it down the WKB path, where `new Uint8Array(object)`
+  // yields a zero-length buffer and the decode reads past the end.
+  return 'coordinates' in v || Array.isArray(v.geometries);
 }
 
 /** @param {unknown} raw @returns {GeoJSON.Geometry|null} */
@@ -71,9 +76,29 @@ function rings(coordsList) {
   return coordsList.map((r) => `(${ring(r)})`).join(', ');
 }
 
+/** GeoJSON type -> the WKT keyword, for the `EMPTY` spelling. */
+const WKT_KEYWORD = {
+  Point: 'POINT', MultiPoint: 'MULTIPOINT', LineString: 'LINESTRING',
+  MultiLineString: 'MULTILINESTRING', Polygon: 'POLYGON',
+  MultiPolygon: 'MULTIPOLYGON', GeometryCollection: 'GEOMETRYCOLLECTION',
+};
+
+/** @param {GeoJSON.Geometry} geometry */
+function isEmptyGeometry(geometry) {
+  if (geometry.type === 'GeometryCollection') return (geometry.geometries ?? []).length === 0;
+  const coords = /** @type {any} */ (geometry).coordinates;
+  return !Array.isArray(coords) || coords.length === 0;
+}
+
 /** @param {GeoJSON.Geometry} geometry @returns {string} WKT text */
 export function geometryToWkt(geometry) {
+  // An empty geometry is legal in GeoParquet, and WKT spells it `EMPTY`.
+  // Formatting its missing coordinates produced `POINT (undefined undefined)`,
+  // which no WKT reader parses.
+  if (isEmptyGeometry(geometry)) return `${WKT_KEYWORD[geometry.type] ?? geometry.type.toUpperCase()} EMPTY`;
   switch (geometry.type) {
+    case 'GeometryCollection':
+      return `GEOMETRYCOLLECTION (${(geometry.geometries ?? []).map(geometryToWkt).join(', ')})`;
     case 'Point':
       return `POINT (${geometry.coordinates[0]} ${geometry.coordinates[1]})`;
     case 'MultiPoint':

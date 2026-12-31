@@ -63,6 +63,8 @@ export {
   CONDITION_ERROR_NUMBER,
   CONDITION_ERROR_DATE,
   CONDITION_ERROR_BBOX,
+  LON_LAT_CRS,
+  isLonLatCrs,
   columnKind,
   sridGeometryColumns,
   filterableColumns,

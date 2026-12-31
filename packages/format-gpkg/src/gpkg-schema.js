@@ -101,9 +101,11 @@ export function unionBbox(a, b) {
  */
 export async function gpkgPlan(ctx) {
   const layerName = ctx.options?.layerName || 'features';
-  const srsId = (ctx.crs === 'EPSG:4326' || ctx.crs === 'OGC:CRS84' || !ctx.crs) ? 4326 : null;
+  // See the note in the other writers: `@cngeo/spec` owns the lon/lat
+  // vocabulary, and two string literals are not it.
+  const { CngError, isLonLatCrs } = await import('@cngeo/spec');
+  const srsId = isLonLatCrs(ctx.crs) ? 4326 : null;
   if (srsId === null) {
-    const { CngError } = await import('@cngeo/spec');
     throw new CngError(
       `@cngeo/format-gpkg only writes EPSG:4326/OGC:CRS84 geometry (GeoPackage's gpkg_spatial_ref_sys is written with that single row); got crs "${ctx.crs}".`,
       'FORMAT_CAPABILITY',

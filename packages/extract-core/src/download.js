@@ -7,10 +7,12 @@ import { CngError, CancelledError, CeilingExceededError, fromAreaDocument } from
 import { Emitter, LatestWinsStream } from './events.js';
 import { planRequest, finalizeEstimate, schemaFor } from './estimate.js';
 import { createHyparquetEngine } from './engine-hyparquet.js';
+import { createMemoryEngine, isMemoryDataset } from './engine-memory.js';
 import { resolveFormat, getFormat, formatLoadState, formats } from './registry.js';
 import { createGeoJsonFormat } from './formats/geojson.js';
 import { createGeoParquetFormat } from './formats/geoparquet.js';
 import { autoSink } from './sinks.js';
+import { assertFormatSupportsCrs } from './crs.js';
 import { effectiveCeiling } from './ceiling.js';
 import { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate, runRaw, rawSuggestedFilename } from './raw.js';
 
@@ -92,7 +94,12 @@ export function download(dataset, area, filter, output, options = {}) {
     else options.signal.addEventListener('abort', () => controller.abort(options.signal.reason));
   }
 
-  const engine = options.engine ?? createHyparquetEngine();
+  // The engine follows the SOURCE, not the caller: a `source.kind:
+  // 'memory'` dataset (`engine-memory.js`) is read by the memory engine,
+  // everything else by hyparquet. An explicit `options.engine` still wins
+  // -- it is the documented seam for an alternative engine, and for this
+  // package's own fake-engine tests.
+  const engine = options.engine ?? (isMemoryDataset(dataset) ? createMemoryEngine() : createHyparquetEngine());
 
   /** @type {'planning'|'blocked'|'running'|'paused'|'done'|'cancelled'|'failed'} */
   let state = 'planning';
@@ -272,6 +279,17 @@ export function download(dataset, area, filter, output, options = {}) {
       // Everything else -- state machine, ceiling gate, sink lifecycle,
       // cancel/abort -- is shared with the code below it.
       if (output.format === RAW_FORMAT_ID) {
+        // Raw passthrough copies the PUBLISHED FILES, byte for byte. An
+        // in-memory dataset has none -- `planRaw` would otherwise fail
+        // somewhere inside part enumeration with a message about a source
+        // it cannot list, for a request that was never answerable.
+        if (isMemoryDataset(dataset)) {
+          throw new CngError(
+            'parquet-raw copies a dataset\'s published files; an in-memory dataset has none. Choose a format that writes rows (geoparquet, geojson, …).',
+            'FORMAT_CAPABILITY',
+            { context: { format: RAW_FORMAT_ID, sourceKind: dataset.source.kind } },
+          );
+        }
         await runRawDownload();
         return;
       }
@@ -298,6 +316,18 @@ export function download(dataset, area, filter, output, options = {}) {
 
       const enginePlan = await engine.plan(dataset, area, filter, { fetch: options.fetch, signal: controller.signal, coalesce: options.coalesce });
       const plan = enginePlan.plan;
+      // THE CRS GATE. Before the sink is opened (no save dialog ahead of a
+      // refusal), before `format.open()`, before a byte is read: does the
+      // chosen format accept the CRS this table is actually declared in?
+      // Every writer here can write lon/lat only, and most carry their own
+      // check -- but a writer's check fires per-writer and only once the
+      // run is under way, and several were dead for years because
+      // `dataset-resolve.js` laundered every declared CRS into
+      // `'OGC:CRS84'`. This is the one place that compares
+      // `plan.table.crs` with `capabilities.crs`, which until now nothing
+      // read. A plan with no `table` at all means nothing was declared,
+      // which GeoParquet says is lon/lat -- so it passes.
+      assertFormatSupportsCrs(format, /** @type {{ table?: { crs?: string } }} */ (plan).table?.crs);
       // Test-only seam: a fake engine's `plan` can skip the (network-bound)
       // real planRequest/finalizeEstimate pipeline by supplying a
       // ready-made Estimate directly. Exercises the state machine

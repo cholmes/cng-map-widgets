@@ -27,7 +27,12 @@
 import { wkbToGeoJson, bboxOfGeometry } from '@cngeo/spec';
 
 const WKB_TYPE_POINT = 1;
+const WKB_TYPE_LINESTRING = 2;
 const WKB_TYPE_MULTIPOINT = 4;
+const WKB_TYPE_MULTILINESTRING = 5;
+
+/** The WKB types this decorator decodes itself rather than delegating. */
+const LOCAL_TYPES = new Set([WKB_TYPE_POINT, WKB_TYPE_LINESTRING, WKB_TYPE_MULTIPOINT, WKB_TYPE_MULTILINESTRING]);
 
 /**
  * True when `v` is already a decoded GeoJSON geometry object rather than
@@ -55,7 +60,17 @@ const WKB_TYPE_MULTIPOINT = 4;
  * @param {unknown} v
  */
 function isDecodedGeometry(v) {
-  return typeof v === 'object' && v !== null && typeof /** @type {any} */ (v).type === 'string' && 'coordinates' in v;
+  if (typeof v !== 'object' || v === null) return false;
+  const geometry = /** @type {any} */ (v);
+  if (typeof geometry.type !== 'string') return false;
+  // A GeometryCollection carries `geometries`, not `coordinates`. Testing only
+  // for `coordinates` left it unrecognized, so it took the WKB path and was
+  // coerced through `new Uint8Array(object)` -- the very zero-length-buffer
+  // trap this function was written to close, reached by the one GeoJSON type
+  // it did not match. `src/parquet.js` in portolan-browser decodes WKB type 7
+  // into exactly this shape, so a table that renders fine crashed every
+  // download with an opaque RangeError.
+  return 'coordinates' in geometry || Array.isArray(geometry.geometries);
 }
 
 /** @param {Uint8Array|ArrayBuffer} buf */
@@ -70,18 +85,32 @@ function peekWkbType(view) {
   return view.getUint32(1, littleEndian);
 }
 
+// A run of `count` xy pairs starting at `offset`. The shape every linear
+// WKB body shares: LineString's body, and each MultiLineString part.
+function readCoordinates(view, offset, count, littleEndian) {
+  const coordinates = new Array(count);
+  for (let i = 0; i < count; i++) {
+    coordinates[i] = [view.getFloat64(offset, littleEndian), view.getFloat64(offset + 8, littleEndian)];
+    offset += 16;
+  }
+  return { coordinates, offset };
+}
+
 /**
- * Decode any WKB geometry this project needs to handle: Point and
- * MultiPoint locally (see module doc for why they're not in @cngeo/spec),
+ * Decode any WKB geometry this project needs to handle: Point, MultiPoint,
+ * LineString and MultiLineString locally (see module doc for why they're
+ * not in @cngeo/spec -- the line types joined the list when the live
+ * registry benchmarks hit them: us-ntad rail-lines/transit-routes and
+ * gridfinder are LineString, portolan-nl nwb_wegen is MultiLineString),
  * everything else via @cngeo/spec's `wkbToGeoJson`.
  * @param {Uint8Array|ArrayBuffer} buf
- * @returns {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.Polygon|GeoJSON.MultiPolygon}
+ * @returns {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.LineString|GeoJSON.MultiLineString|GeoJSON.Polygon|GeoJSON.MultiPolygon}
  */
 export function decodeWkbGeometry(buf) {
   if (isDecodedGeometry(buf)) return /** @type {any} */ (buf); // see isDecodedGeometry's doc comment
   const view = toView(buf);
   const type = peekWkbType(view);
-  if (type !== WKB_TYPE_POINT && type !== WKB_TYPE_MULTIPOINT) return wkbToGeoJson(buf);
+  if (!LOCAL_TYPES.has(type)) return wkbToGeoJson(buf);
 
   const littleEndian = view.getUint8(0) === 1;
 
@@ -89,6 +118,30 @@ export function decodeWkbGeometry(buf) {
     const x = view.getFloat64(5, littleEndian);
     const y = view.getFloat64(13, littleEndian);
     return { type: 'Point', coordinates: [x, y] };
+  }
+
+  if (type === WKB_TYPE_LINESTRING) {
+    const numPoints = view.getUint32(5, littleEndian);
+    return { type: 'LineString', coordinates: readCoordinates(view, 9, numPoints, littleEndian).coordinates };
+  }
+
+  if (type === WKB_TYPE_MULTILINESTRING) {
+    // A count, then each part is itself a full nested WKB LineString
+    // (byte order + type + count + points) -- the same "each element
+    // re-states its own header" shape as MultiPoint below.
+    const numLines = view.getUint32(5, littleEndian);
+    let offset = 9;
+    const coordinates = new Array(numLines);
+    for (let i = 0; i < numLines; i++) {
+      const innerLE = view.getUint8(offset) === 1;
+      offset += 1 + 4; // inner byte-order + inner type (assumed LineString; not re-validated)
+      const numPoints = view.getUint32(offset, innerLE);
+      offset += 4;
+      const part = readCoordinates(view, offset, numPoints, innerLE);
+      coordinates[i] = part.coordinates;
+      offset = part.offset;
+    }
+    return { type: 'MultiLineString', coordinates };
   }
 
   // MultiPoint: a count, then each point is itself a full nested WKB
@@ -108,9 +161,42 @@ export function decodeWkbGeometry(buf) {
 }
 
 /**
- * bbox of any geometry this project needs to handle: Point/MultiPoint
- * locally, everything else via @cngeo/spec's `bboxOfGeometry`.
- * @param {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.Polygon|GeoJSON.MultiPolygon} geometry
+ * The inverted box an EMPTY position list produces: west above east, south
+ * above north, so `rowMatchesArea` finds no overlap with any area. A geometry
+ * with no coordinates covers no ground, and must not be taken to cover all of
+ * it.
+ */
+const EMPTY_BBOX = /** @type {const} */ ([Infinity, Infinity, -Infinity, -Infinity]);
+
+/**
+ * Grow `into` to cover every position. Accumulating in place is what keeps an
+ * empty part harmless: boxing each part on its own and then boxing the corners
+ * fed the inverted `EMPTY_BBOX` of an empty part back in as two real corners
+ * (`[Infinity, Infinity]` and `[-Infinity, -Infinity]`), which collapsed the
+ * union to the whole world -- so one empty part in a MultiLineString made its
+ * row match EVERY area, and a spatially filtered download wrote rows from the
+ * other side of the planet.
+ * @param {[number, number, number, number]} into
+ * @param {readonly GeoJSON.Position[]} positions
+ */
+function growBbox(into, positions) {
+  for (const [x, y] of positions) {
+    if (x < into[0]) into[0] = x;
+    if (y < into[1]) into[1] = y;
+    if (x > into[2]) into[2] = x;
+    if (y > into[3]) into[3] = y;
+  }
+  return into;
+}
+
+function bboxOfPositions(positions) {
+  return growBbox(/** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]), positions);
+}
+
+/**
+ * bbox of any geometry this project needs to handle: the point and line
+ * types locally, everything else via @cngeo/spec's `bboxOfGeometry`.
+ * @param {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.LineString|GeoJSON.MultiLineString|GeoJSON.Polygon|GeoJSON.MultiPolygon|GeoJSON.GeometryCollection} geometry
  * @returns {[number, number, number, number]}
  */
 export function bboxOfAnyGeometry(geometry) {
@@ -118,15 +204,23 @@ export function bboxOfAnyGeometry(geometry) {
     const [x, y] = geometry.coordinates;
     return [x, y, x, y];
   }
-  if (geometry.type === 'MultiPoint') {
-    let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
-    for (const [x, y] of geometry.coordinates) {
-      if (x < west) west = x;
-      if (x > east) east = x;
-      if (y < south) south = y;
-      if (y > north) north = y;
+  if (geometry.type === 'MultiPoint' || geometry.type === 'LineString') {
+    return bboxOfPositions(geometry.coordinates);
+  }
+  if (geometry.type === 'MultiLineString') {
+    const box = /** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]);
+    for (const part of geometry.coordinates) growBbox(box, part);
+    return box;
+  }
+  if (geometry.type === 'GeometryCollection') {
+    // `@cngeo/spec`'s `bboxOfGeometry` reads `coordinates` as rings, so a
+    // collection reached it as `poly is not iterable`. Union the members.
+    const box = /** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]);
+    for (const member of geometry.geometries ?? []) {
+      const [w, s2, e, n] = bboxOfAnyGeometry(member);
+      growBbox(box, [[w, s2], [e, n]]);
     }
-    return [west, south, east, north];
+    return box;
   }
   return bboxOfGeometry(geometry);
 }

@@ -14,6 +14,8 @@ import { effectiveCeiling, requirementsOf } from './ceiling.js';
 import { getFormat, formats } from './registry.js';
 import { boundedExact, boundedRange, sumBounded, capBounded, isEstimateWide } from './bounded.js';
 import { sha256Hex } from './digest.js';
+import { assertSpatialFilterCrs } from './crs.js';
+import { isMemoryDataset } from './engine-memory.js';
 import { bboxesIntersect } from '@cngeo/spec';
 
 /** Top-level column name(s) a BboxCovering reads statistics from. @param {import('./types.js').BboxCovering|undefined} covering */
@@ -282,6 +284,18 @@ export function projectionFor(table, filter, area) {
  *   (already-cached ones included -- it is an attempt count, not a "newly fetched" count).
  */
 export async function warmParts(dataset, window = {}, options = {}) {
+  // Documented as not taking a memory dataset (README: "`queryRows()`,
+  // `describeDataset()` and `warmParts()` do not take memory datasets"). It
+  // reached `resolveDataset` anyway and died on a bare `TypeError` about
+  // `undefined.replace`, in a package whose whole error story is a typed
+  // `CngError`.
+  if (isMemoryDataset(dataset)) {
+    throw new CngError(
+      `warmParts: an in-memory dataset has no published files to read. Its rows are already in hand; filter them directly, or use download() to write them out.`,
+      'DATASET_UNSUPPORTED',
+      { context: { sourceKind: dataset.source.kind } },
+    );
+  }
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
   const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
@@ -436,9 +450,16 @@ export async function planRequest(dataset, area, filter, options = {}) {
   const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
   const resolved = await resolveDataset(dataset, resolveOptions);
 
+  // An `Area` is always EPSG:4326 lon/lat, and nothing here reprojects: a
+  // box compared against a projected file's own eastings never intersects,
+  // so the filter would prune every row and the download would report a
+  // cheerful zero. Refused here, in the planner, so `estimate()` and
+  // `download()` answer the same way.
+  assertSpatialFilterCrs(resolved.table?.crs, area);
+
   const requires = requirementsOf(filter, area);
   const engineCapabilities = options.engine?.capabilities ?? ['bbox', 'intersects'];
-  if (filter.spatial.mode === 'clip' && area?.crossesAntimeridian) {
+  if (filter.spatial?.mode === 'clip' && area?.crossesAntimeridian) {
     throw new CngError(
       'Exact clip is not available across the antimeridian. Use intersects.',
       'AREA_ANTIMERIDIAN_CLIP',
@@ -742,6 +763,19 @@ function genericOutputBytesModel(plan) {
 }
 
 /**
+ * The field-wise maximum of two `Bounded` byte models: `a`, unless the
+ * floor `b` is higher. `exact` cannot survive a clamp -- neither input was
+ * a measurement of the other.
+ * @param {import('./bounded.js').Bounded} a
+ * @param {import('./bounded.js').Bounded} b
+ * @returns {import('./bounded.js').Bounded}
+ */
+function flooredBy(a, b) {
+  if (a.min >= b.min && a.max >= b.max && a.estimate >= b.estimate) return a;
+  return { min: Math.max(a.min, b.min), max: Math.max(a.max, b.max), estimate: Math.max(a.estimate, b.estimate), exact: false };
+}
+
+/**
  * design doc §3.4. **DEVIATION**: the published signature takes no
  * `OutputRequest`, so the standalone `estimate()` necessarily uses a
  * generic, format-agnostic bytes-per-row model for `outputBytes`
@@ -846,16 +880,41 @@ export async function finalizeEstimate(plan, area, filter, options = {}, t0 = pe
     );
   }
 
-  const outputBytes =
+  const modelledBytes =
     options.outputBytesOverride ??
     (format
       ? format.estimateBytes(schemaFor(plan), plan.rows, { avgGeometryBytes: plan.avgGeometryBytes ?? null, geometryColumn: plan.geometryColumn })
       : genericOutputBytesModel(plan));
+  // A format whose geometry term had nothing to work from is floored by the
+  // generic model.
+  //
+  // Every `estimateBytes` in this project models geometry from
+  // `ctx.avgGeometryBytes` -- the geometry column's own bytes per row, read
+  // out of the footer -- and falls back to a flat per-row constant (70 for
+  // csv, 220 for geojson) when the footer carries no such figure for it.
+  // That constant is a guess about a quantity that routinely dominates the
+  // output: measured on a real CSV download, 134 kB modelled against 618 kB
+  // written. `genericOutputBytesModel` does not guess -- it derives bytes
+  // per row from `readBytes`, the exact compressed size of the column
+  // chunks this plan will read, geometry included -- so where the format's
+  // own model is blind, that number is the better floor.
+  //
+  // Narrow on purpose. It applies only when there is no `avgGeometryBytes`
+  // AND geometry is actually in the output: a plan whose footer DID report
+  // the figure keeps the format's own measured expansion factor (which is
+  // what makes a streaming format's estimate better than a generic one),
+  // and a `dropGeometry` request is not floored by bytes it will not write.
+  const geometryUnmodelled = plan.avgGeometryBytes == null && (plan.outputColumns ?? []).includes(plan.geometryColumn);
+  const outputBytes = geometryUnmodelled ? flooredBy(modelledBytes, genericOutputBytesModel(plan)) : modelledBytes;
 
   /** @type {import('./types.js').EstimateWarning[]} */
   const warnings = [];
   const prunedNatively = plan.rowGroupBboxStage?.basis === 'native geometry statistics';
-  if ((!plan.covering || plan.covering.kind === 'none') && !prunedNatively) {
+  // `plan.inMemory` (engine-memory.js): there is no read to narrow, so
+  // "row-group pruning cannot narrow the read" would be true only in the
+  // sense that there is nothing to prune -- a warning about a cost this
+  // path does not have. Every other warning below still applies.
+  if (!plan.inMemory && (!plan.covering || plan.covering.kind === 'none') && !prunedNatively) {
     warnings.push({ code: 'no-covering', message: 'This dataset has no bbox covering column; row-group pruning cannot narrow the read.' });
   }
   const singleRowGroupFiles = plan.perPart.filter((p) => p.handle.rowGroups.length === 1 && p.selectedRowGroups.length === 1).length;

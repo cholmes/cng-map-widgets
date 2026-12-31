@@ -10,12 +10,13 @@
 // `filter.limit`, and read `plan.rowGroups.selected` (from `onPlan`) before
 // deciding a query is worth waiting for.
 
-import { CancelledError } from '@cngeo/spec';
+import { CancelledError, CngError } from '@cngeo/spec';
 import { createHyparquetEngine } from './engine-hyparquet.js';
 import { finalizeEstimate, listParts, schemaColumns, inferTableFromSchema, projectionFor } from './estimate.js';
 import { indexUrlForPart } from './partitions.js';
 import { resolveDataset } from './dataset-resolve.js';
 import { decodeWkbGeometry } from './wkb-geometry.js';
+import { isMemoryDataset } from './engine-memory.js';
 import { isFileChanged, isIndexStale, openParquetFile } from './parquet-io.js';
 
 /**
@@ -92,6 +93,18 @@ import { isFileChanged, isIndexStale, openParquetFile } from './parquet-io.js';
  * @returns {Promise<{ rows: object[], truncated: boolean, plan: QueryPlan }>}
  */
 export async function queryRows(dataset, area, filter, options = {}) {
+  // Documented as not taking a memory dataset (README: "`queryRows()`,
+  // `describeDataset()` and `warmParts()` do not take memory datasets"). It
+  // reached `resolveDataset` anyway and died on a bare `TypeError` about
+  // `undefined.replace`, in a package whose whole error story is a typed
+  // `CngError`.
+  if (isMemoryDataset(dataset)) {
+    throw new CngError(
+      `queryRows: an in-memory dataset has no published files to read. Its rows are already in hand; filter them directly, or use download() to write them out.`,
+      'DATASET_UNSUPPORTED',
+      { context: { sourceKind: dataset.source.kind } },
+    );
+  }
   const mode = options.geometry ?? 'geojson';
   if (mode !== 'geojson' && mode !== 'wkb' && mode !== 'none') {
     throw new TypeError(`queryRows: options.geometry must be 'geojson', 'wkb' or 'none' (got ${JSON.stringify(mode)}).`);
@@ -242,6 +255,18 @@ export async function queryRows(dataset, area, filter, options = {}) {
  * }>}
  */
 export async function describeDataset(dataset, options = {}) {
+  // Documented as not taking a memory dataset (README: "`queryRows()`,
+  // `describeDataset()` and `warmParts()` do not take memory datasets"). It
+  // reached `resolveDataset` anyway and died on a bare `TypeError` about
+  // `undefined.replace`, in a package whose whole error story is a typed
+  // `CngError`.
+  if (isMemoryDataset(dataset)) {
+    throw new CngError(
+      `describeDataset: an in-memory dataset has no published files to read. Its rows are already in hand; filter them directly, or use download() to write them out.`,
+      'DATASET_UNSUPPORTED',
+      { context: { sourceKind: dataset.source.kind } },
+    );
+  }
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
   // See `planRequest`'s identical comment: a fresh options object so
