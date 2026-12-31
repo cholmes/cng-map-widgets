@@ -1,51 +1,24 @@
 # Publish the @cngeo packages to npm with trusted publishing (OIDC).
 #
-# No npm token is stored anywhere. The job proves its identity to npm with a
-# short-lived GitHub OIDC token, which npm exchanges for a publish
-# credential. The `id-token: write` permission below is what lets the runner
-# mint that token. Without it the publish fails.
+# THE PROCEDURE IS IN docs/RELEASING.md. Read that, not this comment: what
+# to bump, what to check before the PR, and how to dispatch this workflow.
 #
-# BEFORE THE FIRST RUN, each package needs a trusted publisher on npm:
+# The short version. Dispatch-only; nothing publishes on a push or a tag.
+# There is no npm token anywhere -- the runner proves its identity with a
+# GitHub OIDC token that npm exchanges for a publish credential, which is
+# what `id-token: write` below is for. Remove it and the publish fails as
+# unauthorized.
 #
-#   npmjs.com -> Packages -> <package> -> Settings -> Trusted publishing
-#
-#   Organization or user   cholmes
-#   Repository            cng-map-widgets
-#   Workflow filename     release.yml
-#   Environment           (leave empty)
-#
-# Every field is case-sensitive. The workflow filename is the file name
-# alone, not a path. A configuration expires if it does not publish inside 2
-# days, so add the 13 entries just before a release, not in advance.
-#
-# npm cannot attach a trusted publisher to a package that does not exist, so
-# a package's FIRST version cannot go up from here. As of 0.4.0 that is two
-# of the thirteen: @cngeo/timeline and @cngeo/stac. For that release:
-#
-#   1. Add the trusted publisher for the eleven packages that exist.
-#   2. Run this workflow. It publishes spec, geocoder-core, upload-core and
-#      extract-core, then stops at `timeline`, which it cannot publish.
-#      Nothing is left broken: the four that went up do not depend on the
-#      two that did not.
-#   3. Publish the two by hand, with a short-lived granular token:
-#      `npm publish --access public` in packages/timeline, then packages/stac.
-#      Everything they depend on (@cngeo/spec and, for stac,
-#      @cngeo/extract-core, at this version) is on the registry by now.
-#   4. Add the trusted publisher for those two, and run this workflow again.
-#      It skips what is there and publishes the rest, maplibre among them.
-#
-# Do NOT publish the two by hand FIRST. They would be `latest` on npm while
-# naming versions of @cngeo/spec and @cngeo/extract-core that do not exist
-# yet -- uninstallable -- until this workflow got through its gates, and
-# those gates read live data from four hosts: one HTTP 520 and the two stay
-# broken until someone re-runs it.
-#
-# (Another way: publish a placeholder version of a new package first --
-# @cngeo/spec has a `0.0.0-stage` on the registry from doing so -- attach its
-# publisher, and let this workflow publish all thirteen in order.)
+# A trusted publisher is configured once per package and persists; an
+# ordinary release needs no setup on npm. (The two-day expiry npm documents
+# applies only to a configuration that has never published.) A brand-new
+# package is the exception, because npm cannot attach a publisher to a
+# package that does not exist yet -- see "Adding a package" in
+# docs/RELEASING.md.
 #
 # The run publishes nothing when a version is already on the registry, so a
 # re-run after a partial failure is safe.
+
 name: Release
 
 on:

@@ -105,6 +105,13 @@ Renaming these again would break consumers silently, with no test failure:
   their own request objects. They are not a published wire format — nobody
   else serves one — but they are a copy-paste API.
 
+## Releasing
+
+All thirteen packages version in lockstep, and a release is a version bump,
+a merge, a tag and one `workflow_dispatch`. The procedure, including what
+has to be bumped together and how to read `verify:docs`, is in
+[docs/RELEASING.md](docs/RELEASING.md).
+
 ## House style
 
 - Plain ESM with JSDoc. No TypeScript, no build step, no bundler — that
