@@ -13,3 +13,7 @@ data/
 # agent worktrees, never part of the tree
 .claude-worktrees/
 .claude/worktrees/
+
+# python bytecode
+__pycache__/
+*.pyc
