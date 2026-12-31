@@ -2,6 +2,7 @@
 // format-options table, §3.4 FormatPlugin). Streaming: writes bytes as
 // batches arrive, never buffers the whole result.
 
+import { CngError, isLonLatCrs } from '@cngeo/spec';
 import { decodeWkbGeometry } from '../wkb-geometry.js';
 
 const RS = '\u001e'; // RFC 8142 GeoJSON Text Sequences record separator
@@ -76,6 +77,21 @@ export function createGeoJsonFormat() {
     capabilities: { nestedColumns: true, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'], memoryFactor: 0 },
     estimateBytes: estimateGeoJsonBytes,
     async open(ctx) {
+      // RFC 7946 §4: "The coordinate reference system for all GeoJSON
+      // coordinates is a geographic coordinate reference system, using the
+      // World Geodetic System 1984 (WGS 84) datum, with longitude and
+      // latitude units of decimal degrees." There is no CRS member to
+      // write and nothing here reprojects, so projected coordinates in a
+      // .geojson would be a document that lies about where its features
+      // are. `download()` gates on this first; this is what protects the
+      // writer when it is driven directly.
+      if (!isLonLatCrs(ctx.crs)) {
+        throw new CngError(
+          `@cngeo/extract-core's geojson writer writes WGS84 lon/lat only (RFC 7946 allows no other CRS); got crs "${ctx.crs}".`,
+          'FORMAT_CAPABILITY',
+          { context: { crs: ctx.crs } },
+        );
+      }
       const precision = ctx.options.precision ?? 7;
       const newlineDelimited = ctx.options.newlineDelimited ?? false;
       const featureIdColumn = ctx.options.featureIdColumn;

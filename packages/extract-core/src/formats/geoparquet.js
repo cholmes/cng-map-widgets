@@ -22,7 +22,7 @@
 // VARCHAR, which is not STAC-GeoParquet any more. Inference remains the
 // fallback when no source schema is supplied.
 
-import { CngError } from '@cngeo/spec';
+import { CngError, isLonLatCrs } from '@cngeo/spec';
 import { loadHyparquetWriter } from '../cdn.js';
 import { decodeWkbGeometry, bboxOfAnyGeometry } from '../wkb-geometry.js';
 
@@ -109,6 +109,23 @@ export function createGeoParquetFormat() {
     capabilities: { nestedColumns: true, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'], memoryFactor: 0 },
     estimateBytes: estimateGeoParquetBytes,
     async open(ctx) {
+      // This writer hand-builds its `geo` metadata (see `close()`) with NO
+      // `crs` key, and GeoParquet is explicit about what that asserts: "If
+      // the `crs` key does not exist, all coordinates in the geometries
+      // MUST use longitude, latitude based on the WGS84 datum". So writing
+      // projected coordinates here would not be a shrug, it would be a
+      // false declaration -- and the written `bbox`, which "MUST be in the
+      // same coordinate reference system as the geometry", would be read as
+      // degrees too. Refused instead. (Teaching this writer to carry a
+      // source's PROJJSON through is a real option, but it is a feature,
+      // not this fix: `capabilities.crs` is what would have to change.)
+      if (!isLonLatCrs(ctx.crs)) {
+        throw new CngError(
+          `@cngeo/extract-core's geoparquet writer declares no \`crs\` in its \`geo\` metadata, which GeoParquet defines as lon/lat on WGS84; got crs "${ctx.crs}".`,
+          'FORMAT_CAPABILITY',
+          { context: { crs: ctx.crs } },
+        );
+      }
       const { geojsonToWkb, ParquetWriter, ByteWriter, schemaFromColumnData } = await loadHyparquetWriter();
 
       // Refused here, before a byte is written, rather than at `close()`

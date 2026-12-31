@@ -83,3 +83,44 @@ test('csv format: duckdb reads the file back and the WKT parses to the right geo
   const out = execFileSync('duckdb', ['-csv', '-c', `INSTALL spatial; LOAD spatial; SELECT name, ST_AsText(ST_GeomFromText(wkt)) FROM read_csv('${path}');`]).toString().trim();
   assert.equal(out.split('\n')[1], 'Vaduz,POINT (9.5215 47.141)');
 });
+
+test('csv format: a projected CRS is refused -- the file carries no CRS, so its numbers read as lon/lat', async () => {
+  // The guard `esrijson` has always carried, added here because
+  // `extract-core` used to launder every declared CRS into 'OGC:CRS84' and
+  // this writer therefore never saw a projected one. `download()` now gates
+  // on `capabilities.crs` before any writer opens; this is what answers when
+  // the plugin is driven directly.
+  const format = createCsvFormat();
+  for (const crs of ['EPSG:28992', 'UNKNOWN']) {
+    await assert.rejects(
+      format.open({
+        writer: { write: async () => {}, close: async () => {} },
+        schema: [{ name: 'geometry', type: 'geometry' }],
+        geometryColumn: 'geometry',
+        crs,
+        options: {},
+        attribution: [],
+      }),
+      (err) => {
+        assert.equal(err.code, 'FORMAT_CAPABILITY');
+        assert.match(err.message, new RegExp(crs));
+        return true;
+      },
+    );
+  }
+});
+
+test('csv format: every lon/lat spelling the capability list implies still opens', async () => {
+  const format = createCsvFormat();
+  for (const crs of ['OGC:CRS84', 'EPSG:4326', 'CRS84', '']) {
+    const writer = await format.open({
+      writer: { write: async () => {}, close: async () => {} },
+      schema: [{ name: 'geometry', type: 'geometry' }],
+      geometryColumn: 'geometry',
+      crs,
+      options: {},
+      attribution: [],
+    });
+    await writer.abort();
+  }
+});

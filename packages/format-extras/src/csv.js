@@ -5,6 +5,13 @@
 
 import { toGeoJsonGeometry, geometryToWkt } from './geometry.js';
 
+// The CRS spellings that mean lon/lat, inline so the happy path still
+// imports nothing: this package keeps `@cngeo/spec` out of its writers'
+// static graph and reaches for it only to throw (see `esrijson.js`).
+// `isLonLatCrs` in `@cngeo/spec` is the same test, and is what
+// `extract-core`'s central gate uses.
+const LON_LAT_CRS_LABEL = /^(?:|OGC:CRS84|CRS84|EPSG:4326|WGS\s?84|urn:ogc:def:crs:(?:OGC:(?:1\.3:)?CRS84|EPSG:+4326))$/i;
+
 function csvEscape(value, delimiter) {
   if (value === null || value === undefined) return '';
   const s = String(value);
@@ -64,6 +71,20 @@ export function createCsvFormat() {
     capabilities: { nestedColumns: false, mixedGeometryTypes: true, crs: ['OGC:CRS84', 'EPSG:4326'] },
     estimateBytes: estimateCsvBytes,
     async open(ctx) {
+      // The same guard `esrijson` carries, for the same reason: this writer
+      // declares `crs: ['OGC:CRS84', 'EPSG:4326']` and writes bare WKT with
+      // no CRS beside it, so a consumer reads the numbers as lon/lat. A
+      // projected table would produce a file whose coordinates look like
+      // nonsense degrees. `download()`'s central gate fires first; this is
+      // what answers when the writer is driven directly.
+      if (!LON_LAT_CRS_LABEL.test(String(ctx.crs ?? '').trim())) {
+        const { CngError } = await import('@cngeo/spec');
+        throw new CngError(
+          `@cngeo/format-extras's csv writer writes lon/lat WKT only (the file carries no CRS of its own); got crs "${ctx.crs}".`,
+          'FORMAT_CAPABILITY',
+          { context: { crs: ctx.crs } },
+        );
+      }
       const delimiter = ctx.options?.delimiter ?? ',';
       const geometryMode = ctx.options?.geometry ?? 'wkt';
       const encoder = new TextEncoder();
