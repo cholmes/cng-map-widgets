@@ -12,7 +12,7 @@
 // naming it resolves to nothing.
 /** @typedef {import('./types.js').OlGeocoderControlOptions} OlGeocoderControlOptions */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export { GeocoderControl } from './geocoder-control.js';
 export { addAreaLayer } from './area-layer.js';

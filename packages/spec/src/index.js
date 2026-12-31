@@ -31,7 +31,7 @@
 /** @typedef {import('./types.js').ColumnProjection} ColumnProjection */
 /** @typedef {import('./types.js').BboxCovering} BboxCovering */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export { AREA_VERSION, generateAreaId, buildArea, validateArea, toAreaDocument, fromAreaDocument } from './area.js';
 export {

@@ -140,7 +140,7 @@ pinned hyparquet; proj4 only for a table in a projected CRS).
 Do **not** add `hyparquet` to that map. The packages `import()` it themselves
 from pinned absolute CDN URLs (`src/cdn.js` in each). The packages are on
 npm too, so each line can instead be
-`https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.5.0/src/index.js` with no
+`https://cdn.jsdelivr.net/npm/@cngeo/<name>@0.6.0/src/index.js` with no
 module code changed (`@cngeo/stac` and `@cngeo/timeline` from 0.4.0; check
 `npm view @cngeo/<name> version` for what is released).
 
@@ -154,7 +154,7 @@ https://cholmes.github.io/cng-map-widgets/packages/<name>/src/index.js
 or, pinned to a tag,
 
 ```
-https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.5.0/packages/<name>/src/index.js
+https://cdn.jsdelivr.net/gh/cholmes/cng-map-widgets@v0.6.0/packages/<name>/src/index.js
 ```
 
 Either way, **map every package you need transitively**, not just the ones

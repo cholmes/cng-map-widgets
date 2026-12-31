@@ -20,7 +20,7 @@
 // resolves to nothing.
 /** @typedef {import('./orchestrator.js').ChunkFormat} ChunkFormat */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export {
   daysFromCivil, civilFromDays, keyIndex, indexKey, compareKeys, unitOfKey, formatKey, keyToISO, isoToKey,

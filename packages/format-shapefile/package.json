@@ -1,6 +1,6 @@
 {
   "name": "@cngeo/format-shapefile",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Shapefile output for @cngeo/extract-core: a zero-dependency, zero-wasm .shp/.shx/.dbf/.prj/.cpg writer bundled into one .shp.zip, with Shapefile's real limits (10-char field names, one shape type per file, ~2GiB size) surfaced as warnings instead of silent mangling.",
   "keywords": [
     "shapefile",
@@ -26,10 +26,10 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@cngeo/spec": "0.5.0"
+    "@cngeo/spec": "0.6.0"
   },
   "devDependencies": {
-    "@cngeo/extract-core": "0.5.0"
+    "@cngeo/extract-core": "0.6.0"
   },
   "publishConfig": {
     "access": "public"

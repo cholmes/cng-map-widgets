@@ -9,3 +9,7 @@ data/
 
 # generated parquet-footer indexes for examples/imagery-search/verify.mjs pqidx
 .pqidx/
+
+# agent worktrees, never part of the tree
+.claude-worktrees/
+.claude/worktrees/

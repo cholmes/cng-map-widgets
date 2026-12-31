@@ -50,7 +50,7 @@
 // this package.
 /** @typedef {import('./working-copy.js').CopySource} CopySource */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export { resolveDataset, descriptorFromCollection, collectionDownloadSupport, attributionFromCollection } from './dataset-resolve.js';
 // What `table.crs` means, and who accepts it (crs.js). Exported because a

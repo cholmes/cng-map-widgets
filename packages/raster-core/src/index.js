@@ -16,7 +16,7 @@
 // naming it resolves to nothing.
 /** @typedef {import('./types.js').PruneStage} PruneStage */
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 
 export { CDN, APPROX_BYTES, loadGeoTiff, loadZstdDec, setGeoTiffModules, clearGeoTiffModules } from './cdn.js';
 export { openRaster, ensureZstdDecoder, tileBytes, DTYPE_BYTES } from './source.js';
