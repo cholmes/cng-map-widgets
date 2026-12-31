@@ -123,13 +123,25 @@ const GEOMETRY_TYPE = /^geometry(?:\((.*)\))?$/;
 // `SRID:4326` is absent on purpose: a bare `srid:` code does not say which
 // authority defines it, so there is nowhere to look it up.
 // `sridGeometryColumns` names those columns for a warning instead.
-export const LON_LAT_CRS = Object.freeze(['', 'OGC:CRS84', 'CRS84', 'EPSG:4326', 'WGS84', 'WGS 84']);
+// `LONLAT`, `LON/LAT` and `LONGLAT` are not identifiers any authority issues:
+// they are what a host calls its own coordinates when it hands rows over in
+// its own words (`createMemoryDataset`'s `crs`). They belong here rather than
+// in a second alias table beside the caller, which is where they used to live
+// -- that table was case-sensitive, so the documented `'lonlat'` worked and
+// `'LONLAT'` was refused outright.
+export const LON_LAT_CRS = Object.freeze([
+  '', 'OGC:CRS84', 'CRS84', 'EPSG:4326', 'WGS84', 'WGS 84', 'LONLAT', 'LON/LAT', 'LONGLAT',
+]);
 // `srid:0` says the geometry has no CRS, which GeoParquet recommends for
 // that case. A box in the column's own numbers can still filter it.
 const NO_CRS = /^SRID:0+$/i;
 // The URN spellings of the same two authorities' lon/lat codes. A published
 // `geometry(...)` type label or a STAC `proj:code` may carry either.
-const LON_LAT_URN = /^URN:OGC:DEF:CRS:(?:OGC:(?:1\.3:)?CRS84|EPSG:+4326)$/;
+// Both authorities allow an empty version slot (`OGC::CRS84`, `EPSG::4326`):
+// the URN syntax leaves the version optional, and producers write it both
+// ways. The two were spelled asymmetrically here, so `OGC::CRS84` was refused
+// while `EPSG::4326` was accepted.
+const LON_LAT_URN = /^URN:OGC:DEF:CRS:(?:OGC:+(?:1\.3:)?CRS84|EPSG:+4326)$/;
 
 /**
  * True when a CRS identifier names lon/lat on WGS84 -- the system an `Area`

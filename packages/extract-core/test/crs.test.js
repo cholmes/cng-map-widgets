@@ -372,3 +372,75 @@ test('planRaw: an area against a projected table is refused, not reported as FIL
     return true;
   });
 });
+
+// --- Regression: spellings of lon/lat that were refused ------------------
+//
+// Each row below is a lon/lat declaration a published collection actually
+// carries. Every one of them normalized to itself and was then refused by the
+// format gate, turning a working download of lon/lat data into a hard error.
+
+test('normalizeDeclaredCrs: a quoted identifier is the producer\'s SQL syntax, not the name', () => {
+  // `GEOMETRY('EPSG:4326')` in `table:columns` -- the spelling that refused
+  // finland-nls-geographic-names/places and gridfinder/grid outright.
+  assert.equal(normalizeDeclaredCrs("'EPSG:4326'"), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs('"EPSG:4326"'), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs("'OGC:CRS84'"), 'OGC:CRS84');
+  // A projected one is still refused -- but under the name its producer gave
+  // it, with no stray apostrophes to print back at the reader.
+  assert.equal(normalizeDeclaredCrs("'EPSG:2169'"), 'EPSG:2169');
+});
+
+test('normalizeDeclaredCrs: the object branch and the string branch agree', () => {
+  // These two say the same thing. The object branch stripped the `(CRS84)`
+  // parenthetical and the string branch did not, so id-less WGS84 PROJJSON --
+  // which GDAL emits, and which this project's own reader turns back into a
+  // `geometry(WGS 84 (CRS84))` label -- resolved one way as an object and the
+  // other way as a string.
+  assert.equal(normalizeDeclaredCrs({ name: 'WGS 84 (CRS84)' }), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs('WGS 84 (CRS84)'), 'OGC:CRS84');
+  // PROJ's own name for `+proj=longlat +datum=WGS84`.
+  assert.equal(normalizeDeclaredCrs('WGS84(DD)'), 'OGC:CRS84');
+});
+
+test('normalizeDeclaredCrs: the OGC URI and empty-version URN spellings are lon/lat', () => {
+  assert.equal(normalizeDeclaredCrs('http://www.opengis.net/def/crs/OGC/1.3/CRS84'), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs('https://www.opengis.net/def/crs/EPSG/0/4326'), 'OGC:CRS84');
+  // `EPSG::4326` was accepted and `OGC::CRS84` was not: the two authorities
+  // were spelled asymmetrically in the URN pattern.
+  assert.equal(normalizeDeclaredCrs('URN:OGC:DEF:CRS:OGC::CRS84'), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs('URN:OGC:DEF:CRS:EPSG::4326'), 'OGC:CRS84');
+  assert.equal(normalizeDeclaredCrs('EPSG::4326'), 'OGC:CRS84');
+  // The rewrites are probes against an allowlist, so a projected code in the
+  // same shapes stays refused.
+  assert.equal(normalizeDeclaredCrs('URN:OGC:DEF:CRS:EPSG::28992'), 'URN:OGC:DEF:CRS:EPSG::28992');
+  assert.equal(normalizeDeclaredCrs('http://www.opengis.net/def/crs/EPSG/0/28992'), 'http://www.opengis.net/def/crs/EPSG/0/28992');
+});
+
+test('normalizeDeclaredCrs: a projected name keeps its parenthetical', () => {
+  // The parenthetical is probed away only to ASK the lon/lat question. What
+  // comes back for a system that is not lon/lat is the producer's own name,
+  // so the refusal can name it in full.
+  assert.equal(normalizeDeclaredCrs('NAD83 / UTM zone 10N (ftUS)'), 'NAD83 / UTM zone 10N (ftUS)');
+  // A bare code names no authority, so it stays unresolved rather than being
+  // guessed into EPSG.
+  assert.equal(normalizeDeclaredCrs('4326'), '4326');
+});
+
+test('descriptorFromCollection: a projected geography column is not taken for lon/lat', () => {
+  // `crsFromColumnType` matched `geometry(...)` only, so a geography column
+  // fell through to the GeoParquet lon/lat default -- a false accept, which
+  // writes easting/northing under a WGS84 label.
+  const projected = descriptorFromCollection(
+    collection(undefined, [{ name: 'geometry', type: 'geography(EPSG:2169, spherical)' }]),
+    { baseUrl: 'https://example.invalid/collection.json' },
+  );
+  assert.equal(projected.table.crs, 'EPSG:2169');
+  assert.equal(isLonLatCrs(projected.table.crs), false);
+
+  // And a lon/lat geography column, quoted and edge-qualified, still is.
+  const lonlat = descriptorFromCollection(
+    collection(undefined, [{ name: 'geometry', type: "GEOGRAPHY('EPSG:4326', spherical)" }]),
+    { baseUrl: 'https://example.invalid/collection.json' },
+  );
+  assert.equal(lonlat.table.crs, 'OGC:CRS84');
+});

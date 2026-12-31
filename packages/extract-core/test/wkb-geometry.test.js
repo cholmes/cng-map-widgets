@@ -161,3 +161,55 @@ test('bboxOfAnyGeometry: Polygon/MultiPolygon still delegate to @cngeo/spec\'s b
   const geom = { type: 'Polygon', coordinates: [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]] };
   assert.deepEqual(bboxOfAnyGeometry(geom), [0, 0, 10, 10]);
 });
+
+// --- Regression: an empty part must not widen the box -------------------
+//
+// `bboxOfAnyGeometry` boxed each MultiLineString part on its own and then
+// boxed the corners of those boxes. An empty part's box is the inverted
+// sentinel, whose two corners are `[Infinity, Infinity]` and
+// `[-Infinity, -Infinity]` -- fed back in as real corners, they collapsed the
+// union to the whole world, so the row matched EVERY area and a download
+// clipped to one continent wrote geometry from another.
+test('bboxOfAnyGeometry: an empty MultiLineString part does not widen the box', () => {
+  const portland = [[-122.6, 45.5], [-122.5, 45.6]];
+  const clean = bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland] });
+  const withEmpty = bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland, []] });
+  assert.deepEqual(withEmpty, clean);
+  assert.deepEqual(withEmpty, [-122.6, 45.5, -122.5, 45.6]);
+  // An empty part between two real ones, and a leading empty part.
+  const second = [[1, 2], [3, 4]];
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [portland, [], second] }),
+    [-122.6, 2, 3, 45.6],
+  );
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[], second] }),
+    [1, 2, 3, 4],
+  );
+});
+
+test('bboxOfAnyGeometry: a geometry with no coordinates covers no ground', () => {
+  // The inverted box, which `rowMatchesArea` finds no overlap with -- the same
+  // answer an empty LineString already gave. An all-empty MultiLineString
+  // returned the whole world instead, the exact inverse.
+  const inverted = [Infinity, Infinity, -Infinity, -Infinity];
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'LineString', coordinates: [] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiLineString', coordinates: [[]] }), inverted);
+  assert.deepEqual(bboxOfAnyGeometry({ type: 'MultiPoint', coordinates: [] }), inverted);
+});
+
+test('a decoded GeometryCollection is recognized, not coerced to bytes', () => {
+  // It carries `geometries`, not `coordinates`, so the decoded-object check
+  // missed it and the WKB path read past the end of a zero-length buffer.
+  const gc = {
+    type: 'GeometryCollection',
+    geometries: [{ type: 'Point', coordinates: [1, 1] }, { type: 'LineString', coordinates: [[0, 0], [5, 3]] }],
+  };
+  assert.deepEqual(decodeWkbGeometry(gc), gc);
+  assert.deepEqual(bboxOfAnyGeometry(gc), [0, 0, 5, 3]);
+  assert.deepEqual(
+    bboxOfAnyGeometry({ type: 'GeometryCollection', geometries: [] }),
+    [Infinity, Infinity, -Infinity, -Infinity],
+  );
+});

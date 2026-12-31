@@ -302,9 +302,15 @@ function deriveTable(collection, columns) {
  */
 function crsFromColumnType(columns, geometryColumn) {
   const type = columns?.find((c) => c?.name === geometryColumn)?.type;
-  const inner = typeof type === 'string' ? type.trim().match(/^geometry\((.*)\)$/i) : null;
+  // `geography` as well as `geometry`: `@cngeo/spec`'s own
+  // `sridGeometryColumns` matches both, and a `geography(EPSG:2169, spherical)`
+  // column that fell through here took the GeoParquet lon/lat default -- a
+  // false accept, which writes easting/northing under a WGS84 label.
+  const inner = typeof type === 'string' ? type.trim().match(/^geo(?:metry|graphy)\((.*)\)$/i) : null;
   if (!inner) return undefined;
-  const declared = inner[1].trim();
+  // A geography label may qualify the identifier with an edge rule, e.g.
+  // `geography(EPSG:4326, spherical)`. The CRS is the first field.
+  const declared = inner[1].split(',')[0].trim();
   return declared === '' ? undefined : normalizeDeclaredCrs(declared);
 }
 

@@ -5,6 +5,7 @@ import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCsvFormat } from '../src/csv.js';
+import { geometryToWkt, isDecodedGeometry } from '../src/geometry.js';
 
 function hasCli(bin, args = ['--version']) {
   try {
@@ -123,4 +124,24 @@ test('csv format: every lon/lat spelling the capability list implies still opens
     });
     await writer.abort();
   }
+});
+
+test('csv: a GeometryCollection and an empty geometry write parseable WKT', () => {
+  // `isDecodedGeometry` matched only on `coordinates`, so a GeometryCollection
+  // took the WKB path and died on `Offset is outside the bounds of the
+  // DataView`; and an empty geometry formatted its missing coordinates as
+  // `POINT (undefined undefined)`, which no WKT reader parses.
+  assert.equal(
+    geometryToWkt({ type: 'GeometryCollection', geometries: [
+      { type: 'Point', coordinates: [1, 1] },
+      { type: 'LineString', coordinates: [[0, 0], [1, 1]] },
+    ] }),
+    'GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 1 1))',
+  );
+  assert.equal(geometryToWkt({ type: 'Point', coordinates: [] }), 'POINT EMPTY');
+  assert.equal(geometryToWkt({ type: 'Polygon', coordinates: [] }), 'POLYGON EMPTY');
+  assert.equal(geometryToWkt({ type: 'GeometryCollection', geometries: [] }), 'GEOMETRYCOLLECTION EMPTY');
+  // A decoded collection is recognized as decoded, not coerced to bytes.
+  assert.equal(isDecodedGeometry({ type: 'GeometryCollection', geometries: [] }), true);
+  assert.equal(isDecodedGeometry(new Uint8Array([1, 2])), false);
 });

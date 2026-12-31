@@ -89,8 +89,14 @@ export function createEsriJsonFormat() {
     capabilities: { nestedColumns: false, mixedGeometryTypes: false, crs: ['OGC:CRS84', 'EPSG:4326'] },
     estimateBytes: estimateEsriJsonBytes,
     async open(ctx) {
-      if (ctx.crs !== 'EPSG:4326' && ctx.crs !== 'OGC:CRS84' && ctx.crs) {
-        const { CngError } = await import('@cngeo/spec');
+      // The lon/lat family is one CRS under several names, and `@cngeo/spec`
+      // is the one place that knows them all. Testing two literals here
+      // refused `WGS84`, `CRS84` and the URN spellings that `download()`'s
+      // own gate admits -- and refused them from inside `open()`, after the
+      // sink and so after the reader's save dialog, which is precisely what
+      // that gate exists to prevent.
+      const { CngError, isLonLatCrs } = await import('@cngeo/spec');
+      if (!isLonLatCrs(ctx.crs)) {
         throw new CngError(`@cngeo/format-extras's esrijson writer only writes EPSG:4326; got crs "${ctx.crs}".`, 'FORMAT_CAPABILITY', { context: { crs: ctx.crs } });
       }
       const attrColumns = ctx.schema.filter((c) => c.name !== ctx.geometryColumn);

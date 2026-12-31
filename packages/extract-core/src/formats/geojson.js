@@ -16,6 +16,11 @@ function roundCoords(coords, precision) {
 
 function roundGeometry(geometry, precision) {
   if (!geometry) return geometry;
+  // A GeometryCollection has no `coordinates` of its own -- its members carry
+  // them. Rounding it as if it did read `undefined[0]` and threw INTERNAL.
+  if (geometry.type === 'GeometryCollection') {
+    return { ...geometry, geometries: (geometry.geometries ?? []).map((g) => roundGeometry(g, precision)) };
+  }
   return { ...geometry, coordinates: roundCoords(geometry.coordinates, precision) };
 }
 

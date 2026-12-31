@@ -165,6 +165,7 @@ QGIS plugin and produce the same rows.
 | `hive` | `{ scheme: 'hive', glob, keys[], strategy?, fileCount?, enumeration, parts? }` |
 | `stac-geoparquet` | the same, plus `stac: { datetimeColumn, idColumn, collectionColumn }` defaults. |
 | `portolan-collection` | `{ url, asset? }` — name a collection JSON and let `resolveDataset()` derive the rest. |
+| `memory` | `{ kind: 'memory', rows, geometries, … }` — rows a host already decoded, built by [`createMemoryDataset()`](#sourcekind-memory--rows-a-host-already-has). Write-only: no network, and the read API refuses it. |
 
 `table` is `{ geometryColumn, geometryEncoding, crs, bbox, timeColumn?,
 rowCount?, columns? }`.
@@ -1298,9 +1299,11 @@ Worth knowing:
   granularity of progress events and of a cancel.
 - `output.format: 'parquet-raw'` is refused with `FORMAT_CAPABILITY`: raw
   passthrough copies published files, and there are none.
-- **`crs` is normalized, and anything else is taken at its word.** Every
-  lon/lat alias a host is likely to pass (`'lonlat'`, `'wgs84'`, `'EPSG:4326'`,
-  nothing at all) becomes `'OGC:CRS84'` and is written by any format. A `crs`
+- **`crs` goes through `normalizeDeclaredCrs`, and anything else is taken at
+  its word.** Every lon/lat spelling that function accepts — `'lonlat'`,
+  `'lon/lat'`, `'longlat'`, `'wgs84'`, `'CRS84'`, `'EPSG:4326'`, the OGC URI
+  and URN forms, a quoted `"'EPSG:4326'"`, in any case, or nothing at all —
+  becomes `'OGC:CRS84'` and is written by any format. A `crs`
   this package does not recognize is kept as declared — and is then refused
   like any other projected source: `DATASET_CRS_UNSUPPORTED` from
   `download()`'s format gate, or from the planner if an `area` is supplied.

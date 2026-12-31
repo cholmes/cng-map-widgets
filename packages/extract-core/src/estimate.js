@@ -15,6 +15,7 @@ import { getFormat, formats } from './registry.js';
 import { boundedExact, boundedRange, sumBounded, capBounded, isEstimateWide } from './bounded.js';
 import { sha256Hex } from './digest.js';
 import { assertSpatialFilterCrs } from './crs.js';
+import { isMemoryDataset } from './engine-memory.js';
 import { bboxesIntersect } from '@cngeo/spec';
 
 /** Top-level column name(s) a BboxCovering reads statistics from. @param {import('./types.js').BboxCovering|undefined} covering */
@@ -283,6 +284,18 @@ export function projectionFor(table, filter, area) {
  *   (already-cached ones included -- it is an attempt count, not a "newly fetched" count).
  */
 export async function warmParts(dataset, window = {}, options = {}) {
+  // Documented as not taking a memory dataset (README: "`queryRows()`,
+  // `describeDataset()` and `warmParts()` do not take memory datasets"). It
+  // reached `resolveDataset` anyway and died on a bare `TypeError` about
+  // `undefined.replace`, in a package whose whole error story is a typed
+  // `CngError`.
+  if (isMemoryDataset(dataset)) {
+    throw new CngError(
+      `warmParts: an in-memory dataset has no published files to read. Its rows are already in hand; filter them directly, or use download() to write them out.`,
+      'DATASET_UNSUPPORTED',
+      { context: { sourceKind: dataset.source.kind } },
+    );
+  }
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const signal = options.signal;
   const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };

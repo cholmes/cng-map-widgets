@@ -41,6 +41,62 @@ function identifierFor(authority, code) {
 }
 
 /**
+ * Strip one matched pair of surrounding quotes. A published `table:columns`
+ * type label commonly carries the identifier quoted -- `GEOMETRY('EPSG:4326')`
+ * -- and the apostrophes are the producer's SQL syntax, not part of the name.
+ * Left on, they defeat every lookup below and then print verbatim in the
+ * refusal a reader sees.
+ * @param {string} text
+ */
+function unquote(text) {
+  const matched = text.match(/^(['"])(.*)\1$/s);
+  return matched ? matched[2].trim() : text;
+}
+
+/**
+ * The spellings to try against the lon/lat vocabulary, widest last.
+ *
+ * `isLonLatCrs` is an allowlist, so rewriting a label here can only ever turn
+ * a refusal into a match -- never the reverse. That is why the aggressive
+ * forms are safe to probe with, and why the VALUE this module returns for a
+ * CRS that is not lon/lat is only ever unquoted, never rewritten: a projected
+ * system must keep the name its producer gave it, parenthetical and all, so
+ * the refusal can name it back.
+ * @param {string} text
+ * @returns {string[]}
+ */
+function lonLatSpellings(text) {
+  const spellings = [text];
+  // `WGS 84 (CRS84)` and PROJ's own `WGS84(DD)`: the parenthetical qualifies
+  // the name, it does not change the system.
+  const bare = text.replace(/\s*\([^()]*\)\s*$/, '').trim();
+  if (bare && bare !== text) spellings.push(bare);
+  for (const form of [...spellings]) {
+    // The OGC HTTP URI form, standard in OGC API and STAC:
+    // `http://www.opengis.net/def/crs/OGC/1.3/CRS84` -> `OGC:CRS84`.
+    const uri = form.match(/^https?:\/\/www\.opengis\.net\/def\/crs\/([^/]+)\/[^/]*\/([^/]+)\/?$/i);
+    if (uri) spellings.push(identifierFor(uri[1].toUpperCase(), uri[2]));
+    // `EPSG::4326` -- an authority with an empty version slot.
+    const doubled = form.match(/^([A-Za-z]+)::+(.+)$/);
+    if (doubled) spellings.push(identifierFor(doubled[1].toUpperCase(), doubled[2]));
+  }
+  return spellings;
+}
+
+/**
+ * Whether any spelling of this label names lon/lat.
+ *
+ * The one place that answers this question for a declared string, so the
+ * object branch and the string branch of `normalizeDeclaredCrs` cannot drift
+ * apart again -- they did: `{ name: 'WGS 84 (CRS84)' }` resolved to lon/lat
+ * while the identical `'WGS 84 (CRS84)'` string was refused.
+ * @param {string} text
+ */
+function namesLonLat(text) {
+  return lonLatSpellings(text).some((s) => isLonLatCrs(s));
+}
+
+/**
  * The declared CRS of a geometry column, normalized to one comparable
  * string. The input is whatever the source put there: a GeoParquet
  * `columns[geom].crs` (PROJJSON object, or `null`), a plain string
@@ -59,10 +115,21 @@ function identifierFor(authority, code) {
  * | PROJJSON with no `id` and another name | `'UNKNOWN'` |
  * | explicit `null` | `'UNKNOWN'` -- GeoParquet: "no CRS assigned to this column (CRS is undefined or unknown)" |
  *
- * The one invariant the callers rely on: the result is a lon/lat value
- * (`isLonLatCrs`) if and only if the source really declared lon/lat.
+ * The invariant, stated exactly: the result is a lon/lat value
+ * (`isLonLatCrs`) if and only if what was PASSED IN declared lon/lat.
  * `'UNKNOWN'` is deliberately not one -- an unknown planar system is not
  * WGS84, and a writer that labels it WGS84 is lying on the source's behalf.
+ *
+ * It is NOT a claim about the source as a whole, and the difference matters.
+ * `deriveTable` passes only two things: the GeoParquet metadata's own `crs`
+ * key, and the geometry column's type label. A source that declares itself
+ * projected ONLY through STAC `proj:code`/`proj:epsg`, or only in the parquet
+ * footer's `geo` key, arrives here as `undefined` -- which GeoParquet defines
+ * as lon/lat, so it normalizes to `'OGC:CRS84'` and every gate below stays
+ * silent. Those files convert today and write easting/northing under a WGS84
+ * label. Reading `proj:code` in `deriveTable` would turn them into refusals;
+ * until it does, the gates here catch what the GeoParquet metadata admits and
+ * nothing more.
  * @param {unknown} declared
  * @returns {string}
  */
@@ -81,13 +148,13 @@ export function normalizeDeclaredCrs(declared) {
     // No usable identifier. The name is the only other thing a reader could
     // go on, and only the WGS84 ones are safe to act on: anything else
     // stays UNKNOWN rather than being guessed into a lie.
-    if (typeof obj.name === 'string' && isLonLatCrs(obj.name.replace(/\s*\(CRS84\)\s*$/i, ''))) return 'OGC:CRS84';
+    if (typeof obj.name === 'string' && namesLonLat(obj.name.trim())) return 'OGC:CRS84';
     return UNKNOWN_CRS;
   }
 
-  const text = String(declared).trim();
+  const text = unquote(String(declared).trim());
   if (text === '') return 'OGC:CRS84';
-  return isLonLatCrs(text) ? 'OGC:CRS84' : text;
+  return namesLonLat(text) ? 'OGC:CRS84' : text;
 }
 
 /**

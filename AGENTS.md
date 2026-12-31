@@ -627,6 +627,51 @@ source: {
 }
 ```
 
+### 3f. Rows a host already decoded (`kind: 'memory'`)
+
+Every recipe above READS. This one does not: a host that already has decoded
+rows -- a table the reader is looking at, a working copy, anything it built
+itself -- hands them straight to the format writers, with no network at all.
+
+```js
+import { createMemoryDataset, download } from '@cngeo/extract-core';
+
+const dataset = createMemoryDataset({
+  // Plain objects with the geometry STRIPPED OUT, and a parallel array of
+  // lon/lat GeoJSON (or WKB bytes). Same length, index for index.
+  rows: [{ id: 1, name: 'a' }],
+  geometries: [{ type: 'Point', coordinates: [-122.6, 45.5] }],
+  // Optional. Defaults to 'geometry'.
+  geometryColumn: 'geometry',
+  // Optional. Any lon/lat spelling `normalizeDeclaredCrs` accepts becomes
+  // 'OGC:CRS84'; anything else is kept as declared and then refused by the
+  // format gate, exactly as a projected remote source is.
+  crs: 'lonlat',
+});
+
+// From here it is the ordinary handle: progress events, sinks, filters, the
+// lazy format registry, cancel.
+await download(dataset, area, filter, { format: 'gpkg' }, { sink }).result;
+```
+
+Four things to know:
+
+- **The descriptor holds LIVE references.** It does not copy `rows` or
+  `geometries`. Do not serialize it, and do not shrink the arrays while a
+  download is running. Appending during a run is ignored -- the row count is
+  snapshotted when the plan is made.
+- **`estimate()` reports a 0..N row range** whenever a filter is supplied,
+  because counting the matches is the work itself. A host that gates on
+  `rows.max` is gating on every row, not the matching ones.
+- **`output.format: 'parquet-raw'` is refused** with `FORMAT_CAPABILITY`: raw
+  passthrough copies published files, and there are none.
+- **`queryRows()`, `describeDataset()` and `warmParts()` refuse it** with
+  `DATASET_UNSUPPORTED`. They are the remote-read API; these rows are in hand.
+
+`createMemoryEngine()` is exported but deliberately NOT registered, so
+`engines()` reports the same list it always did. `download()` picks it from
+`source.kind`.
+
 ### 3e. Raw GeoParquet passthrough (`output.format: 'parquet-raw'`) — the published files themselves
 
 Every recipe above decodes rows through hyparquet and re-encodes them into a

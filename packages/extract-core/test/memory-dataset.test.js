@@ -122,7 +122,21 @@ test('geometry passthrough fidelity: coordinates survive the writer unrounded at
   );
   const fc = JSON.parse(decodeText(await handle.result));
   assert.deepEqual(fc.features[0].geometry, geometry, 'the host object reaches the writer unchanged');
-  assert.deepEqual(GEOMETRIES[0], { type: 'Point', coordinates: [-122.6, 45.5] }, 'and the host array itself is never mutated');
+  // The descriptor holds LIVE references, so the one thing worth asserting is
+  // that the writer did not reach back into them. This compared a module-level
+  // fixture the download never saw, so it could not fail whatever the engine
+  // did; compare the array that was actually handed over.
+  const rows = [{ id: 'p' }];
+  const geometries = [{ type: 'Point', coordinates: [-122.6789123, 45.5123456] }];
+  const before = JSON.stringify({ rows, geometries });
+  await download(
+    createMemoryDataset({ rows, geometries }),
+    null,
+    FILTER,
+    { format: 'geojson' },
+    { sink: memorySink() },
+  ).result;
+  assert.equal(JSON.stringify({ rows, geometries }), before, 'the host arrays are never mutated');
 });
 
 test('geoparquet from a memory dataset: reads back with the rows and geometry it was given', async () => {
@@ -300,4 +314,78 @@ test('a memory dataset cannot be raw passthrough: there are no published files t
   const handle = download(dataset(), null, FILTER, { format: 'parquet-raw' }, { sink: memorySink() });
   await assert.rejects(handle.result, (err) => err.code === 'FORMAT_CAPABILITY');
   assert.equal(handle.state, 'failed');
+});
+
+/* ------------------------------------------------------------------ *
+ * Regressions
+ * ------------------------------------------------------------------ */
+
+test('an empty MultiLineString part does not drag its row into every area', async () => {
+  // The bbox union fed an empty part's inverted sentinel back in as two real
+  // corners, which made the row's box the whole world. A download clipped to
+  // Australia then wrote a road in Portland. `nwb_wegen`, the dataset this
+  // engine was built for, is MultiLineString.
+  const australia = {
+    id: 'box',
+    geometry: null,
+    filterGeometry: null,
+    bbox: [112, -44, 154, -10],
+    bboxes: [[112, -44, 154, -10]],
+    vertexCount: 0,
+    provenance: {},
+  };
+  const portland = [[-122.6, 45.5], [-122.5, 45.6]];
+  const rows = [{ id: 'portland-with-empty-part' }, { id: 'portland-clean' }, { id: 'sydney' }];
+  const geometries = [
+    { type: 'MultiLineString', coordinates: [portland, []] },
+    { type: 'MultiLineString', coordinates: [portland] },
+    { type: 'MultiLineString', coordinates: [[[151.2, -33.87], [151.3, -33.8]]] },
+  ];
+  const handle = download(createMemoryDataset({ rows, geometries }), australia, FILTER, { format: 'geojson' }, { sink: memorySink() });
+  const fc = JSON.parse(decodeText(await handle.result));
+  assert.deepEqual(fc.features.map((f) => f.properties.id), ['sydney']);
+});
+
+test('a lon/lat crs alias is accepted in any case, and by every writer', async () => {
+  // These all name lon/lat. A case-sensitive alias table beside the caller
+  // accepted only the lowercase spellings; the rest reached `table.crs`
+  // unchanged, passed `download()`'s gate, and were refused inside a writer --
+  // after the sink, and so after the reader's save dialog.
+  for (const crs of ['lonlat', 'LONLAT', 'LonLat', 'lon/lat', 'LONGLAT', 'wgs84', 'WGS84',
+                     'crs84', 'CRS84', 'EPSG:4326', 'epsg:4326', 'OGC:CRS84', 'ogc:crs84',
+                     'urn:ogc:def:crs:OGC:1.3:CRS84', "'EPSG:4326'"]) {
+    const ds = createMemoryDataset({ rows: [{ id: 'a' }], geometries: [{ type: 'Point', coordinates: [1, 2] }], crs });
+    assert.equal(ds.table.crs, 'OGC:CRS84', `crs ${JSON.stringify(crs)} should normalize to OGC:CRS84`);
+    const handle = download(ds, null, FILTER, { format: 'geojson' }, { sink: memorySink() });
+    const fc = JSON.parse(decodeText(await handle.result));
+    assert.equal(fc.features.length, 1, `crs ${JSON.stringify(crs)} should write its row`);
+  }
+  // A projected declaration is still refused, and before the sink opens.
+  const projected = createMemoryDataset({ rows: [{ id: 'a' }], geometries: [{ type: 'Point', coordinates: [1, 2] }], crs: 'EPSG:28992' });
+  assert.equal(projected.table.crs, 'EPSG:28992');
+  const sink = memorySink();
+  await assert.rejects(
+    download(projected, null, FILTER, { format: 'geojson' }, { sink }).result,
+    (err) => err.code === 'DATASET_CRS_UNSUPPORTED',
+  );
+});
+
+test('the read-path entry points refuse a memory dataset with a typed error', async () => {
+  // Documented as not taking one. They reached `resolveDataset` anyway and
+  // died on a bare `TypeError` about `undefined.replace`.
+  const { queryRows, describeDataset } = await import('../src/query.js');
+  const { warmParts } = await import('../src/estimate.js');
+  const ds = createMemoryDataset({ rows: [{ id: 'a' }], geometries: [{ type: 'Point', coordinates: [1, 2] }] });
+  for (const [name, call] of [
+    ['queryRows', () => queryRows(ds, null, FILTER)],
+    ['describeDataset', () => describeDataset(ds)],
+    ['warmParts', () => warmParts(ds)],
+  ]) {
+    await assert.rejects(call(), (err) => {
+      assert.equal(err.code, 'DATASET_UNSUPPORTED', `${name} should throw a typed CngError`);
+      assert.equal(err.context.sourceKind, MEMORY_SOURCE_KIND);
+      assert.match(err.message, new RegExp(`^${name}:`));
+      return true;
+    }, `${name} should reject`);
+  }
 });

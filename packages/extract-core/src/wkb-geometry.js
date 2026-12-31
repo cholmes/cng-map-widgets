@@ -60,7 +60,17 @@ const LOCAL_TYPES = new Set([WKB_TYPE_POINT, WKB_TYPE_LINESTRING, WKB_TYPE_MULTI
  * @param {unknown} v
  */
 function isDecodedGeometry(v) {
-  return typeof v === 'object' && v !== null && typeof /** @type {any} */ (v).type === 'string' && 'coordinates' in v;
+  if (typeof v !== 'object' || v === null) return false;
+  const geometry = /** @type {any} */ (v);
+  if (typeof geometry.type !== 'string') return false;
+  // A GeometryCollection carries `geometries`, not `coordinates`. Testing only
+  // for `coordinates` left it unrecognized, so it took the WKB path and was
+  // coerced through `new Uint8Array(object)` -- the very zero-length-buffer
+  // trap this function was written to close, reached by the one GeoJSON type
+  // it did not match. `src/parquet.js` in portolan-browser decodes WKB type 7
+  // into exactly this shape, so a table that renders fine crashed every
+  // download with an opaque RangeError.
+  return 'coordinates' in geometry || Array.isArray(geometry.geometries);
 }
 
 /** @param {Uint8Array|ArrayBuffer} buf */
@@ -150,21 +160,43 @@ export function decodeWkbGeometry(buf) {
   return { type: 'MultiPoint', coordinates };
 }
 
-function bboxOfPositions(positions) {
-  let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+/**
+ * The inverted box an EMPTY position list produces: west above east, south
+ * above north, so `rowMatchesArea` finds no overlap with any area. A geometry
+ * with no coordinates covers no ground, and must not be taken to cover all of
+ * it.
+ */
+const EMPTY_BBOX = /** @type {const} */ ([Infinity, Infinity, -Infinity, -Infinity]);
+
+/**
+ * Grow `into` to cover every position. Accumulating in place is what keeps an
+ * empty part harmless: boxing each part on its own and then boxing the corners
+ * fed the inverted `EMPTY_BBOX` of an empty part back in as two real corners
+ * (`[Infinity, Infinity]` and `[-Infinity, -Infinity]`), which collapsed the
+ * union to the whole world -- so one empty part in a MultiLineString made its
+ * row match EVERY area, and a spatially filtered download wrote rows from the
+ * other side of the planet.
+ * @param {[number, number, number, number]} into
+ * @param {readonly GeoJSON.Position[]} positions
+ */
+function growBbox(into, positions) {
   for (const [x, y] of positions) {
-    if (x < west) west = x;
-    if (x > east) east = x;
-    if (y < south) south = y;
-    if (y > north) north = y;
+    if (x < into[0]) into[0] = x;
+    if (y < into[1]) into[1] = y;
+    if (x > into[2]) into[2] = x;
+    if (y > into[3]) into[3] = y;
   }
-  return /** @type {[number, number, number, number]} */ ([west, south, east, north]);
+  return into;
+}
+
+function bboxOfPositions(positions) {
+  return growBbox(/** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]), positions);
 }
 
 /**
  * bbox of any geometry this project needs to handle: the point and line
  * types locally, everything else via @cngeo/spec's `bboxOfGeometry`.
- * @param {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.LineString|GeoJSON.MultiLineString|GeoJSON.Polygon|GeoJSON.MultiPolygon} geometry
+ * @param {GeoJSON.Point|GeoJSON.MultiPoint|GeoJSON.LineString|GeoJSON.MultiLineString|GeoJSON.Polygon|GeoJSON.MultiPolygon|GeoJSON.GeometryCollection} geometry
  * @returns {[number, number, number, number]}
  */
 export function bboxOfAnyGeometry(geometry) {
@@ -176,8 +208,19 @@ export function bboxOfAnyGeometry(geometry) {
     return bboxOfPositions(geometry.coordinates);
   }
   if (geometry.type === 'MultiLineString') {
-    const boxes = geometry.coordinates.map(bboxOfPositions);
-    return bboxOfPositions(boxes.flatMap(([w, s2, e, n]) => [[w, s2], [e, n]]));
+    const box = /** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]);
+    for (const part of geometry.coordinates) growBbox(box, part);
+    return box;
+  }
+  if (geometry.type === 'GeometryCollection') {
+    // `@cngeo/spec`'s `bboxOfGeometry` reads `coordinates` as rings, so a
+    // collection reached it as `poly is not iterable`. Union the members.
+    const box = /** @type {[number, number, number, number]} */ ([...EMPTY_BBOX]);
+    for (const member of geometry.geometries ?? []) {
+      const [w, s2, e, n] = bboxOfAnyGeometry(member);
+      growBbox(box, [[w, s2], [e, n]]);
+    }
+    return box;
   }
   return bboxOfGeometry(geometry);
 }

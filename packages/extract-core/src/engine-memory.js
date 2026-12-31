@@ -37,7 +37,7 @@ import { evaluateWhere } from './predicate.js';
 import { timeRowPredicate } from './prune.js';
 import { rowMatchesArea } from './spatial.js';
 import { requirementsOf } from './ceiling.js';
-import { assertSpatialFilterCrs } from './crs.js';
+import { assertSpatialFilterCrs, normalizeDeclaredCrs } from './crs.js';
 import { bboxOfAnyGeometry, decodeWkbGeometry } from './wkb-geometry.js';
 
 /** `DatasetDescriptor.source.kind` for a dataset whose rows are already in memory. */
@@ -66,15 +66,6 @@ export const MEMORY_BATCH_ROWS = 2048;
  * would cost a full pass before a byte is written.
  */
 const GEOMETRY_SAMPLE = 200;
-
-/**
- * `crs` aliases a caller may pass for plain lon/lat. The working copy's own
- * `geometries` are documented as "lon/lat GeoJSON", and a host repeating
- * that in its own words should not end up declaring a CRS no format
- * recognises (`FormatPlugin.capabilities.crs` lists `'OGC:CRS84'` and
- * `'EPSG:4326'`, nothing else).
- */
-const LONLAT_ALIASES = new Set(['lonlat', 'lon/lat', 'longlat', 'wgs84', 'crs84', 'OGC:CRS84', 'EPSG:4326', 'epsg:4326']);
 
 /**
  * Build a `DatasetDescriptor` over rows a host has already decoded.
@@ -130,7 +121,14 @@ export function createMemoryDataset(input) {
     });
   }
   const geometryColumn = input.geometryColumn ?? 'geometry';
-  const crs = input.crs == null || LONLAT_ALIASES.has(String(input.crs)) ? 'OGC:CRS84' : String(input.crs);
+  // One normalizer for the whole package. A second, case-sensitive alias table
+  // used to live here, so the documented `'lonlat'` was accepted while
+  // `'LONLAT'`, `'WGS84'` and the URN spellings passed `download()`'s gate as
+  // themselves and were then refused inside a writer -- after the sink, and so
+  // after the reader's save dialog. An absent `crs` is the documented lon/lat
+  // default rather than `normalizeDeclaredCrs`'s "unknown", so it is mapped
+  // here and not there.
+  const crs = input.crs == null ? 'OGC:CRS84' : normalizeDeclaredCrs(input.crs);
 
   // The geometry column is a column of this table even when the host's own
   // `columns` list left it out -- a working copy's does, because its rows
