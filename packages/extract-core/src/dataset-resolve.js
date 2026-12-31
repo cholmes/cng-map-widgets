@@ -7,6 +7,7 @@
 // descriptor... with no portolan-collection source left in it").
 
 import { CngError } from '@cngeo/spec';
+import { normalizeDeclaredCrs } from './crs.js';
 
 const RASTER_ZARR_TYPES = /tiff|cog|cloud-optimized|zarr|hdf5|netcdf|pmtiles|mbtiles/i;
 
@@ -257,7 +258,24 @@ function deriveTable(collection, columns) {
   // STAC items that cover a span carry it in these two columns, often with a
   // null `datetime`. Declaring them is what lets a time filter match by span.
   const timeInterval = names.has('start_datetime') && names.has('end_datetime') ? { start: 'start_datetime', end: 'end_datetime' } : undefined;
-  const crs = geoparquetMeta?.columns?.[geometryColumn]?.crs ? 'OGC:CRS84' : undefined;
+  // The DECLARED CRS, normalized -- not a truthiness test. This line used
+  // to read `...?.crs ? 'OGC:CRS84' : undefined`, which answered
+  // `'OGC:CRS84'` for every declared value there is, an EPSG:28992 PROJJSON
+  // included. That laundering is what made a projected source look like a
+  // lon/lat one to the format writers' own CRS checks (which therefore
+  // never fired) and to the spatial filter (which pruned such a file to
+  // zero rows and called it a success). `normalizeDeclaredCrs` keeps the
+  // GeoParquet default for an ABSENT key -- absence means CRS84 per the
+  // spec, so nothing changes for the lon/lat catalogs.
+  const crs = 'crs' in (geoparquetMeta?.columns?.[geometryColumn] ?? {})
+    ? normalizeDeclaredCrs(geoparquetMeta.columns[geometryColumn].crs)
+    : // The other place a published collection names the CRS: the geometry
+      // column's own type label, `geometry(EPSG:28992)` (what
+      // `@cngeo/spec`'s `columnKind` reads, and what a native Parquet
+      // GEOMETRY logical type carries). Read only when the GeoParquet
+      // metadata says nothing, so a collection that declares both keeps its
+      // `geo` metadata as the authority.
+      crsFromColumnType(columns, geometryColumn);
 
   const hasAnything = columns || collection['table:row_count'] !== undefined || bbox.kind !== 'none';
   if (!hasAnything) return undefined;
@@ -272,6 +290,22 @@ function deriveTable(collection, columns) {
     rowCount: collection['table:row_count'],
     columns,
   };
+}
+
+/**
+ * The CRS named inside a geometry column's type label, e.g.
+ * `geometry(EPSG:28992)`. `undefined` when the column declares no type, is
+ * not a geometry, or names no CRS -- all of which leave the GeoParquet
+ * default in place.
+ * @param {readonly { name: string, type?: string }[]|undefined} columns
+ * @param {string} geometryColumn
+ */
+function crsFromColumnType(columns, geometryColumn) {
+  const type = columns?.find((c) => c?.name === geometryColumn)?.type;
+  const inner = typeof type === 'string' ? type.trim().match(/^geometry\((.*)\)$/i) : null;
+  if (!inner) return undefined;
+  const declared = inner[1].trim();
+  return declared === '' ? undefined : normalizeDeclaredCrs(declared);
 }
 
 function deriveCovering(geoparquetMeta, columns, geometryColumn) {

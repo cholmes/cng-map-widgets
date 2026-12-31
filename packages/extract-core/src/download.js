@@ -12,6 +12,7 @@ import { resolveFormat, getFormat, formatLoadState, formats } from './registry.j
 import { createGeoJsonFormat } from './formats/geojson.js';
 import { createGeoParquetFormat } from './formats/geoparquet.js';
 import { autoSink } from './sinks.js';
+import { assertFormatSupportsCrs } from './crs.js';
 import { effectiveCeiling } from './ceiling.js';
 import { RAW_FORMAT_ID, rawFormatDescriptor, planRaw, rawEstimate, runRaw, rawSuggestedFilename } from './raw.js';
 
@@ -315,6 +316,18 @@ export function download(dataset, area, filter, output, options = {}) {
 
       const enginePlan = await engine.plan(dataset, area, filter, { fetch: options.fetch, signal: controller.signal, coalesce: options.coalesce });
       const plan = enginePlan.plan;
+      // THE CRS GATE. Before the sink is opened (no save dialog ahead of a
+      // refusal), before `format.open()`, before a byte is read: does the
+      // chosen format accept the CRS this table is actually declared in?
+      // Every writer here can write lon/lat only, and most carry their own
+      // check -- but a writer's check fires per-writer and only once the
+      // run is under way, and several were dead for years because
+      // `dataset-resolve.js` laundered every declared CRS into
+      // `'OGC:CRS84'`. This is the one place that compares
+      // `plan.table.crs` with `capabilities.crs`, which until now nothing
+      // read. A plan with no `table` at all means nothing was declared,
+      // which GeoParquet says is lon/lat -- so it passes.
+      assertFormatSupportsCrs(format, /** @type {{ table?: { crs?: string } }} */ (plan).table?.crs);
       // Test-only seam: a fake engine's `plan` can skip the (network-bound)
       // real planRequest/finalizeEstimate pipeline by supplying a
       // ready-made Estimate directly. Exercises the state machine

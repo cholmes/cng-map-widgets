@@ -167,8 +167,31 @@ QGIS plugin and produce the same rows.
 | `portolan-collection` | `{ url, asset? }` — name a collection JSON and let `resolveDataset()` derive the rest. |
 
 `table` is `{ geometryColumn, geometryEncoding, crs, bbox, timeColumn?,
-rowCount?, columns? }`. **`table.bbox` is the single most valuable field in the
-whole descriptor** — it is what makes row-group pruning possible without
+rowCount?, columns? }`.
+
+**`table.crs` is the CRS the source DECLARES, not a wish.** `resolveDataset()`
+normalizes whatever a collection says -- a GeoParquet `columns[geom].crs`
+(PROJJSON or a string), or the geometry column's own `geometry(EPSG:28992)`
+type label -- through `normalizeDeclaredCrs()`:
+
+| declared | `table.crs` |
+|---|---|
+| nothing at all | `'OGC:CRS84'` -- GeoParquet asserts lon/lat for a column with no `crs` key |
+| any lon/lat spelling (`CRS84`, `EPSG:4326`, `WGS84`, the OGC/EPSG URNs) | `'OGC:CRS84'` |
+| `'EPSG:28992'`, or PROJJSON with that `id` | `'EPSG:28992'` |
+| PROJJSON with no resolvable `id` | `'UNKNOWN'` |
+| an explicit `null` ("CRS undefined or unknown") | `'UNKNOWN'` |
+
+Nothing in this package reprojects. So a declared CRS that is not lon/lat is
+**refused, never laundered**: `download()` compares `table.crs` with the
+format's `capabilities.crs` before `open()` and throws
+`DATASET_CRS_UNSUPPORTED`, and a spatial filter against such a table is
+refused by the planner with the same code (an `Area` is always EPSG:4326, so
+the comparison would prune every row and call it a success). Convert the
+source first -- `ogr2ogr -t_srs EPSG:4326` -- or extract it whole, with no
+area, into a format that carries its own CRS.
+
+**`table.bbox` is the single most valuable field in the whole descriptor** — it is what makes row-group pruning possible without
 decoding geometry:
 
 | `bbox` | meaning |
@@ -1275,6 +1298,13 @@ Worth knowing:
   granularity of progress events and of a cancel.
 - `output.format: 'parquet-raw'` is refused with `FORMAT_CAPABILITY`: raw
   passthrough copies published files, and there are none.
+- **`crs` is normalized, and anything else is taken at its word.** Every
+  lon/lat alias a host is likely to pass (`'lonlat'`, `'wgs84'`, `'EPSG:4326'`,
+  nothing at all) becomes `'OGC:CRS84'` and is written by any format. A `crs`
+  this package does not recognize is kept as declared — and is then refused
+  like any other projected source: `DATASET_CRS_UNSUPPORTED` from
+  `download()`'s format gate, or from the planner if an `area` is supplied.
+  Rows a map hands over are already lon/lat, so this never fires for them.
 - `queryRows()`/`describeDataset()`/`warmParts()` do **not** take a memory
   dataset — they are the remote-read API, and the rows are already in hand.
 
@@ -1493,7 +1523,7 @@ be reworded.**
 | `DATASET_UNRESOLVED` | yes | Collection JSON unreachable or malformed. Also: unreadable parquet metadata or row data — **except** when the read was aborted, which reports `CANCELLED` instead. Two sub-cases carry a `context.reason` and are **not** retryable in the usual sense: `'file-changed'` (retryable, but only after a re-plan — see `createPlanCache`) and `'schema'` (`retryable: false`, `context.column`) for a read of a column the file does not have, which no second attempt can fix and which the engine therefore does not retry. |
 | `DATASET_UNSUPPORTED` | no | Design call #8's graceful refusal. "Downloads aren't supported for raster/zarr data." Names what was found. |
 | `DATASET_NO_GEOMETRY_COLUMN` | no | "This table has no geometry column." |
-| `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. |
+| `DATASET_CRS_UNSUPPORTED` | no | Name the CRS found and the `ogr2ogr` command that fixes it. 4326/CRS84 only. Raised in two places: `download()` compares `plan.table.crs` with the chosen format's `capabilities.crs` before a byte is written, and either planner refuses a spatial filter against a table that is not lon/lat (an `Area` is always EPSG:4326 and nothing here reprojects, so the comparison would match no rows and report a cheerful zero). `context`: `{ crs, format, accepted }` or `{ crs, areaCrs }`. |
 | `FILTER_UNKNOWN_COLUMN` | no | Name the column and the nearest match. |
 | `FILTER_UNSUPPORTED_PREDICATE` | no | The engine cannot express the predicate. |
 | `FILTER_REQUIRES_ENGINE` | no | "This filter needs the DuckDB engine plugin." Names the requirement (`sql`, `exact-clip`, `dissolve`). |
@@ -1518,7 +1548,7 @@ Plus everything `@cngeo/spec` can throw on an `Area` (`AREA_INVALID_CRS`,
 `AREA_UNSUPPORTED_GEOMETRY`, `AREA_EMPTY`, `AREA_VERTEX_CEILING`).
 
 Codes in the table that this build does not yet raise:
-`DATASET_NO_GEOMETRY_COLUMN`, `DATASET_CRS_UNSUPPORTED`,
+`DATASET_NO_GEOMETRY_COLUMN`,
 `FILTER_UNKNOWN_COLUMN`, `FILTER_UNSUPPORTED_PREDICATE` (raised only for an
 unknown operator), `CORS`, `HTTP_STATUS`, `AREA_ANTIMERIDIAN_CLIP` (reachable
 only once `clip` exists). They are reserved so a consumer can match on them

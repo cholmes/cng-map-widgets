@@ -37,6 +37,7 @@ import { evaluateWhere } from './predicate.js';
 import { timeRowPredicate } from './prune.js';
 import { rowMatchesArea } from './spatial.js';
 import { requirementsOf } from './ceiling.js';
+import { assertSpatialFilterCrs } from './crs.js';
 import { bboxOfAnyGeometry, decodeWkbGeometry } from './wkb-geometry.js';
 
 /** `DatasetDescriptor.source.kind` for a dataset whose rows are already in memory. */
@@ -223,6 +224,13 @@ export function planMemory(dataset, area, filter, capabilities = ['bbox', 'inter
   /** @type {readonly (object|null)[]|null} */
   const geometries = source.geometries ?? null;
   const table = dataset.table ?? { geometryColumn: 'geometry', geometryEncoding: 'WKB', crs: 'OGC:CRS84', bbox: { kind: 'none' } };
+  // `createMemoryDataset` normalizes every lon/lat alias a host may pass to
+  // `'OGC:CRS84'`, so this is inert for the rows a map hands over -- it
+  // fires only for a host that declared a projected CRS of its own, where
+  // `rowMatchesArea` would otherwise compare eastings with longitudes and
+  // match nothing. The same refusal `planRequest` makes, as the rest of
+  // this function's refusals already are.
+  assertSpatialFilterCrs(table.crs, area);
   const geometryColumn = table.geometryColumn ?? 'geometry';
 
   const allColumns = table.columns?.map((c) => c.name) ?? Object.keys(rows[0] ?? {});

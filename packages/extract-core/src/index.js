@@ -53,6 +53,11 @@
 export const VERSION = '0.5.0';
 
 export { resolveDataset, descriptorFromCollection, collectionDownloadSupport, attributionFromCollection } from './dataset-resolve.js';
+// What `table.crs` means, and who accepts it (crs.js). Exported because a
+// host that picks the format itself -- portolan-browser's download panel
+// does -- wants the same answer this package's gate gives, one step before
+// `download()` throws it.
+export { normalizeDeclaredCrs, formatAcceptsCrs, assertFormatSupportsCrs, assertSpatialFilterCrs, UNKNOWN_CRS, AREA_CRS } from './crs.js';
 export { CDN, loadHyparquet, loadHyparquetWriter, setHyparquetModules, clearHyparquetModules } from './cdn.js';
 export { download, downloadRequest } from './download.js';
 export { registerFormat, registerLazyFormat, formats, resolveFormat, getFormat, formatLoadState, onFormatState, registerEngine, engines } from './registry.js';

@@ -472,6 +472,11 @@ const request = {
     table: {
       geometryColumn: 'geometry',
       geometryEncoding: 'WKB',
+      // The DECLARED CRS, normalized. Absent means 'OGC:CRS84' (GeoParquet
+      // says so); a projected source keeps its own identifier and is then
+      // REFUSED -- nothing here reprojects, so `download()` throws
+      // DATASET_CRS_UNSUPPORTED rather than write eastings under a WGS84
+      // label, and a spatial filter against it is refused too.
       crs: 'OGC:CRS84',
       // THE most valuable field here: it is what lets row groups be pruned
       // without decoding geometry. { kind: 'none' } means full scan.
@@ -2376,7 +2381,7 @@ retry it. Full tables:
 [spec](packages/spec/README.md#errors).
 
 Codes reserved in the taxonomy but **not raised by this build**:
-`DATASET_NO_GEOMETRY_COLUMN`, `DATASET_CRS_UNSUPPORTED`,
+`DATASET_NO_GEOMETRY_COLUMN`,
 `FILTER_UNKNOWN_COLUMN`, `CORS`, `HTTP_STATUS`, `AREA_ANTIMERIDIAN_CLIP`. Match
 on them anyway; they will not change meaning.
 

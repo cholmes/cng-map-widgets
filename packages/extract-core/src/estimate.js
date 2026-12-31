@@ -14,6 +14,7 @@ import { effectiveCeiling, requirementsOf } from './ceiling.js';
 import { getFormat, formats } from './registry.js';
 import { boundedExact, boundedRange, sumBounded, capBounded, isEstimateWide } from './bounded.js';
 import { sha256Hex } from './digest.js';
+import { assertSpatialFilterCrs } from './crs.js';
 import { bboxesIntersect } from '@cngeo/spec';
 
 /** Top-level column name(s) a BboxCovering reads statistics from. @param {import('./types.js').BboxCovering|undefined} covering */
@@ -435,6 +436,13 @@ export async function planRequest(dataset, area, filter, options = {}) {
   // `ImagerySearch`, which built its profile from one).
   const resolveOptions = { fetch: fetchImpl, signal, collectionDocument: options.collectionDocument };
   const resolved = await resolveDataset(dataset, resolveOptions);
+
+  // An `Area` is always EPSG:4326 lon/lat, and nothing here reprojects: a
+  // box compared against a projected file's own eastings never intersects,
+  // so the filter would prune every row and the download would report a
+  // cheerful zero. Refused here, in the planner, so `estimate()` and
+  // `download()` answer the same way.
+  assertSpatialFilterCrs(resolved.table?.crs, area);
 
   const requires = requirementsOf(filter, area);
   const engineCapabilities = options.engine?.capabilities ?? ['bbox', 'intersects'];
