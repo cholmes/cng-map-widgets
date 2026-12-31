@@ -32,6 +32,49 @@ async function runCollect(enginePlan, ctx = {}) {
   return { result, ids, deliveries, progress };
 }
 
+// Per-request latency for the two ordering tests below.
+//
+// These tests assert exactly two things about order: group 7's batch
+// arrives FIRST and group 0's arrives LAST. Nothing depends on the middle
+// groups' order, so nothing should be allowed to FAIL on it.
+//
+// The previous curve (`200 - ordinal * 20`) spaced every group 20 ms from
+// its neighbour, which made the whole ranking load-bearing on a 20 ms
+// margin. That is under the event-loop jitter of a busy CI runner -- GC,
+// CPU contention, or the pool dispatching reads a few ms apart is enough
+// to swap two adjacent completions -- and it failed in CI on 2026-12-30
+// while passing locally. Flaky in exactly the way that teaches people to
+// re-run a red build without reading it.
+//
+// So: give the two groups the assertions DO depend on a wide moat, and
+// let the middle bunch up. Group 7 finishes 100 ms before anything else
+// can, group 0 finishes 160 ms after everything else has.
+//
+// Ordinals 0 and 1 are the footer reads; one range request per row group
+// follows (the column chunks of a group this small are adjacent, so
+// hyparquet merges them). `assertOneRequestPerRowGroup` pins that -- if it
+// ever stops being true, these tests should fail with a clear message
+// rather than quietly addressing the wrong row groups.
+const FOOTER_REQUESTS = 2;
+const rowGroupOf = (ordinal) => ordinal - FOOTER_REQUESTS;
+
+/** Group 7 fastest by a wide margin, group 0 slowest by a wider one. */
+function fastLastGroupSlowFirst(ordinal) {
+  const g = rowGroupOf(ordinal);
+  if (g < 0) return 0; // footer
+  if (g === 7) return 20; // first to complete, by >= 100 ms
+  if (g === 0) return 400; // last to complete, by >= 160 ms
+  return 120 + g * 20; // 140..240 -- order among these is never asserted
+}
+
+function assertOneRequestPerRowGroup(result, groups) {
+  assert.equal(
+    result.requests,
+    groups,
+    `these tests assume one range request per row group (ordinal ${FOOTER_REQUESTS} + n reads group n); got ${result.requests} requests for ${groups} row groups`,
+  );
+}
+
 test("deliveryOrder: 'completion' delivers a later row group before an earlier, slower one", async () => {
   // Request ordinal 0..1 are the footer reads; the row-group reads follow.
   // Each successive group is made FASTER than the one before it, so
@@ -40,7 +83,7 @@ test("deliveryOrder: 'completion' delivers a later row group before an earlier, 
   // requests against one host, and reusing a handle across two runs would
   // let the second run's ordinals drift past the point the delay curve
   // actually varies.
-  const timing = { groups: 8, rowsPerGroup: 5, delayMs: (ordinal) => Math.max(0, 200 - ordinal * 20) };
+  const timing = { groups: 8, rowsPerGroup: 5, delayMs: fastLastGroupSlowFirst };
 
   const fileOrder = await runCollect(enginePlanFor({ handle: (await openFakeHostedParquet(timing)).handle }), { maxConcurrentRequests: 8 });
   assert.equal(fileOrder.deliveries[0][0], 'g0-r0', "default ('file') delivery order is unchanged: group 0 first, however fast group 7 finishes");
@@ -50,6 +93,7 @@ test("deliveryOrder: 'completion' delivers a later row group before an earlier, 
   assert.equal(completion.deliveries[0][0], 'g7-r0', "'completion' delivers group 7's batch as soon as ITS read finishes, first");
   assert.deepEqual(completion.deliveries.at(-1), ['g0-r0', 'g0-r1', 'g0-r2', 'g0-r3', 'g0-r4'], 'group 0 (the slowest) arrives last');
   // Still every row, still correct -- just reordered.
+  assertOneRequestPerRowGroup(fileOrder.result, 8);
   assert.deepEqual(completion.ids.slice().sort(), fileOrder.ids.slice().sort());
   assert.equal(completion.result.rows, fileOrder.result.rows);
   assert.equal(completion.result.requests, fileOrder.result.requests);
@@ -73,7 +117,7 @@ test("deliveryOrder: 'completion' honours filter.limit, by COMPLETION order -- a
   // that fits exactly one group's rows is satisfied by whichever group
   // completes first in each mode.
   const makePlan = async () =>
-    (await openFakeHostedParquet({ groups: 8, rowsPerGroup: 5, delayMs: (ordinal) => Math.max(0, 200 - ordinal * 20) })).handle;
+    (await openFakeHostedParquet({ groups: 8, rowsPerGroup: 5, delayMs: fastLastGroupSlowFirst })).handle;
 
   const fileHandle = await makePlan();
   const fileOrder = await runCollect(enginePlanFor({ handle: fileHandle, filter: { spec: 'cng-filter/1.0', spatial: { mode: 'bbox' }, limit: 5 } }), {
