@@ -507,6 +507,44 @@ export function isSchemaError(err) {
 }
 
 /**
+ * How far two `Last-Modified` stamps for the SAME file may sit apart before
+ * the difference means a rewrite rather than a quirk of the host.
+ *
+ * GitHub Pages unpacks a deploy onto several origin replicas and stamps each
+ * with its own wall-clock mtime, so one file is served under two timestamps a
+ * second apart, cached at different CDN edges. Measured on
+ * `registry.portolan-sdi.org/v0.1/collections.parquet`: 20 range reads of one
+ * 64,970,222-byte file returned `12:30:30` fourteen times and `12:30:31` six
+ * times, with `Content-Length` identical throughout. A strict comparison
+ * failed roughly a third of the reads of a file nobody had touched -- and a
+ * read of a 62 MB index makes many, so it failed in practice every time.
+ *
+ * Two seconds is wide enough for that and far too narrow to hide a rewrite:
+ * `plan.lastModified` is the stamp seen when the FOOTER was read, which is
+ * minutes or hours before the ranges this guards, so a republished file lands
+ * nowhere near it. The size test below is unaffected and still absolute --
+ * a file whose length changed is a changed file at any timestamp.
+ */
+const MAX_MTIME_SKEW_MS = 2000;
+
+/**
+ * Whether two `Last-Modified` values name different versions of a file, as
+ * opposed to one version two replicas disagree about by a second.
+ *
+ * Unparseable on either side falls back to exact string comparison: an
+ * unreadable date is no evidence of sameness.
+ * @param {string} planned
+ * @param {string} seen
+ */
+function mtimeSaysRewritten(planned, seen) {
+  if (planned === seen) return false;
+  const a = Date.parse(planned);
+  const b = Date.parse(seen);
+  if (Number.isNaN(a) || Number.isNaN(b)) return true;
+  return Math.abs(a - b) > MAX_MTIME_SKEW_MS;
+}
+
+/**
  * A `fetch` for reads made against a KEPT footer. A footer is a map of byte
  * offsets, and it is only right for the file it was read from: published
  * files are rewritten (Sentinel-2's "live" parts, as scenes arrive), and a
@@ -517,10 +555,13 @@ export function isSchemaError(err) {
  *   - the file's current total size (`Content-Range: bytes a-b/TOTAL`), when
  *     that is not the size the footer was read at, or the range no longer
  *     exists (416);
- *   - its `Last-Modified`, when that differs from the one seen while the
- *     footer was read. A browser script can always read `Last-Modified`; it
- *     can read `Content-Range` only where the host exposes it
- *     (`Access-Control-Expose-Headers`), which GitHub Pages, for one, does not.
+ *   - its `Last-Modified`, when that differs by more than `MAX_MTIME_SKEW_MS`
+ *     from the one seen while the footer was read. A browser script can always
+ *     read `Last-Modified`; it can read `Content-Range` only where the host
+ *     exposes it (`Access-Control-Expose-Headers`), which GitHub Pages, for
+ *     one, does not -- so on such a host this is the only one of the two tests
+ *     that runs, which is why it tolerates the skew those hosts introduce
+ *     rather than failing a third of their reads.
  *
  * Then the footer is evicted and the read fails as retryable,
  * `context.reason: 'file-changed'`, before a byte is decoded. A host that
@@ -551,7 +592,7 @@ function sizeCheckedFetch(fetchImpl, url, plan, cache) {
     const actualBytes = total === undefined ? null : Number(total);
     const modified = res.headers?.get?.('last-modified') ?? null;
     const resized = res.status === 416 || (actualBytes !== null && actualBytes !== plannedBytes);
-    const rewritten = Boolean(plan.lastModified && modified && modified !== plan.lastModified);
+    const rewritten = Boolean(plan.lastModified && modified && mtimeSaysRewritten(plan.lastModified, modified));
     if (resized || rewritten) {
       cache?.evict(url);
       if (indexUrl) cache?.distrustIndex(url);

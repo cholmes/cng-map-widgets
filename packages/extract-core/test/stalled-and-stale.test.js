@@ -176,3 +176,41 @@ test('with coalescing on, a rewritten file is still caught by the size/Last-Modi
   assert.equal(result.rows.length, 18, 're-planned once, by itself');
   assert.ok(result.rows.every((r) => r.id.startsWith('new-')));
 });
+
+// A host may serve ONE file under two Last-Modified values. GitHub Pages
+// unpacks a deploy onto several origin replicas, each stamped with its own
+// wall-clock mtime, so reads land on timestamps a second apart with the byte
+// count identical. Measured on the live Portolan registry: 20 range reads of
+// one 64,970,222-byte file gave `12:30:30` fourteen times and `12:30:31` six
+// times. A strict comparison called that a rewrite and failed the read.
+test('a one-second Last-Modified skew across replicas is not a rewrite', async () => {
+  const host = trickyHost(buildScenes());
+  host.state.hide = ['content-range']; // as on GitHub Pages, where CORS hides it
+  host.state.lastModified = 'Tue, 25 Nov 2026 10:00:30 GMT';
+  const cache = createPlanCache();
+  const first = await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache });
+  assert.equal(first.rows.length, 12);
+
+  // Same bytes, the other replica's stamp.
+  host.real.reset();
+  host.state.lastModified = 'Tue, 25 Nov 2026 10:00:31 GMT';
+  const again = await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache });
+  assert.equal(again.rows.length, 12, 'the read goes through on the kept footer');
+  assert.ok(again.rows.every((r) => !r.id.startsWith('new-')));
+  assert.equal(host.real.log.length, host.real.dataReads().length, 'the footer was not re-read');
+});
+
+test('a Last-Modified past the skew window is still a rewrite', async () => {
+  // The tolerance is bounded on purpose. `plan.lastModified` is the stamp seen
+  // when the footer was read, so a republished file lands nowhere near it.
+  const host = trickyHost(buildScenes());
+  host.state.hide = ['content-range'];
+  host.state.lastModified = 'Tue, 25 Nov 2026 10:00:30 GMT';
+  const cache = createPlanCache();
+  await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache });
+  host.replace(buildScenes({ groups: 6, tag: 'new-' }));
+  host.state.lastModified = 'Tue, 25 Nov 2026 10:00:33 GMT'; // three seconds on
+  const result = await queryRows(scenesDataset(), null, ALL, { fetch: host.fetch, cache });
+  assert.equal(result.rows.length, 18, 're-planned, so the new file is read whole');
+  assert.ok(result.rows.every((r) => r.id.startsWith('new-')));
+});
