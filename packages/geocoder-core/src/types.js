@@ -178,13 +178,6 @@
  * index, win or lose -- its `ready` flag is what tells "two-wave search is
  * active" apart from "declared, but its own load failed", without reading
  * internals.
- *
- * `planningSource` (task 9) says how the RANGE path's row-group plan was
- * built: `'sidecar'` from a declared `cng-pqidx/1.0` planning index (one
- * small JSON document, no HEAD and no footer read), `'footer'` from the
- * parquet's own footer -- which is also what a declared-but-refused sidecar
- * reports, the `PLANNING_INDEX_FAILED` warning being what tells those two
- * apart. `undefined` on the full-load path, which plans nothing.
  * @typedef {{
  *   url: string,
  *   rows: number,
@@ -197,7 +190,6 @@
  *   catalogVersion?: string,
  *   attribution: import('@cngeo/spec').AreaAttribution[],
  *   prominent?: { rows?: number, bytes?: number, ready: boolean },
- *   planningSource?: 'sidecar'|'footer',
  * }} IndexInfo
  */
 

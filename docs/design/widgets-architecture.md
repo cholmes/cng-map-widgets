@@ -4456,69 +4456,43 @@ builder; this section is the interface it must satisfy. Two artifacts: a
 > `search()` behaves exactly as it did before this existed, with exactly
 > one answer per query).
 
-> **Amendment (2027-01-01, gazetteer sidecars: a planning index and a
-> vocabulary, from the e15 experiment's measured candidates).** Two more
-> manifest fields, both optional, both additive, both a complete no-op on
-> a manifest that declares neither —
+> **Amendment (2027-01-01, from the e15 experiment's measured candidates).**
+> Two candidates this experiment built and measured —
 > [`experiments/e15-gazetteer-sidecars/RESULTS.md`](../../experiments/e15-gazetteer-sidecars/RESULTS.md)
-> is the measurement this amendment reports; the full client contract is
-> AGENTS.md's manifest-contract table and
-> [`@cngeo/geocoder-core`'s README](../../packages/geocoder-core/README.md).
+> is the measurement — proposed new optional manifest fields: a published
+> **planning index** (`cng-pqidx/1.0`, candidate A) that the range path
+> would plan its row-group layout from instead of reading the parquet's own
+> footer, and a published **vocabulary** (`cng-gazvocab/1.0`, candidate C1)
+> that would give a range-mode catalog with no `prominent_index` a typo
+> fallback. Both were measured, and **neither ships**: the client code for
+> them was written, reviewed and then removed by owner decision, the
+> complexity outweighing the measured win (A: no depth change and 2.1–4.3×
+> rather than the 10× its gate asked for, for an 8.4–33.7% cold-bytes cut;
+> C1: a win on Bexar only, a loss on St. Louis, disqualified on Overture).
+> The evidence stays in RESULTS.md; the manifest contract is unchanged.
 >
-> **(6) `index.planning_index` / `prominent_index.planning_index`** —
-> `{ url, spec }`, `spec` always `'cng-pqidx/1.0'`: a small published index
-> of that parquet's own footer ([`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)),
-> bound the same way a collection-mirror index is in extract-core — an
-> asset with `roles: ['index']`, `cng:indexes` naming the described asset's
-> own key, `cng:index_spec` confirming the format — or, on a legacy
-> `cnmw-index/1.0` manifest, the same shape placed directly on `index`/
-> `prominent_index`. `openRangeIndex` plans the row-group layout from this
-> document instead of a HEAD plus a footer GET, retiring both. **Rule 1:
-> identical answers, or no plan at all** — a sidecar that does not cover
-> every contract column the file actually has, or carries no `name_norm`
-> statistics, is refused outright rather than read partially. **Rule 2:
-> never fatal** — any refusal, and any fetch/parse failure, falls back to
-> the parquet's own footer and records `PLANNING_INDEX_FAILED` on the
-> handle; a plan later discovered to describe a republished file (a range
-> response's `Content-Range` total, or its `Last-Modified`, disagreeing
-> with what the sidecar declared) is caught mid-read, before anything
-> decodes at the wrong offset, and triggers one footer re-plan
-> (`PLANNING_INDEX_STALE`) rather than a wrong answer. Measured against
-> real sidecars built for the three catalogs whose range path can use one
-> (geoBoundaries is full-load; there is no footer to replace): **2.1–4.3×
-> smaller than the footer it replaces**, short of the 10× this amendment's
-> own task set out to clear, because covering every contract column across
-> hundreds of row groups is a flatter encoding of mostly the same
-> per-row-group facts, not an order of magnitude fewer of them — and
-> **cold request depth does not move at all**, because the sidecar GET
-> occupies the exact position in the dependency chain that retiring the
-> manifest-declared-size HEAD (§6's "Further amendments" above) already
-> shortened. What it does move: **8.4–33.7% fewer cold bytes per
-> range-path query**, relatively biggest on the smallest catalogs (where
-> the footer was a bigger share of the query's total bytes), with zero
-> change to which rows any query returns (identity-gate PASS across 412
-> measured queries) and a fallback, on a 404'd sidecar, that costs exactly
-> one extra request, nothing more. A published planning sidecar is a
-> **bytes** optimization on this measurement, not a **latency** one.
+> What *did* come out of the same experiment and does ship is recorded
+> below and in AGENTS.md: candidate D's client-only fixes, the
+> `prominent_index` baseline's own race fix (next paragraph), and a
+> `computed_statistics` block in
+> [`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)
+> §6.9, which serves `@cngeo/extract-core`'s pqidx consumers independently
+> of any gazetteer.
 >
-> A sidecar may additionally carry `computed_statistics` (pqidx 1.1,
-> spec-draft §6.9) — per-row-group bounds the generator derived by reading
-> the column's own data, for a statistic the footer does not carry at all.
-> `geocoder-core` reads these, when present, as one of three optional
-> sources feeding `footerLevelBounds` — the others being a column's native
-> footer-carried statistics, and a sidecar's `geometry.bbox` — which an
-> **experimental, undocumented-as-a-recommendation** reordering inside
-> `searchRangeIndex`/`selectCandidateGroups` uses to pick which groups
-> survive when a query's candidates exceed the 24-group cap. Measured
-> (the same RESULTS.md, "Candidate B"): **0 of 7 recall@5** on a dedicated
-> truncation corpus, because a per-row-group aggregate bound saturates
-> exactly on the short, high-fan-out prefixes where truncation bites —
-> nearly every ~6,000-row group already contains *some* country-level,
-> high-population row once a query is a single letter or digit, so the
-> ordering collapses to the name order it started from. The selection code
-> and the `order` option it is reached through ship (the API exists and is
-> exercised by tests); using it to fix truncated ranking does not. Treat it
-> as an internal seam, not a feature to turn on.
+> **Candidate B, the one piece of selection machinery that stayed.**
+> `searchRangeIndex` takes an `order` option, computed by
+> `selectCandidateGroups` from `footerLevelBounds` — per-row-group bounds
+> read off already-fetched footer metadata — deciding which candidate
+> groups survive when a query exceeds the 24-group cap. Measured (same
+> RESULTS.md, "Candidate B"): **0 of 7 recall@5** on a dedicated truncation
+> corpus, because a per-row-group aggregate bound saturates exactly on the
+> short, high-fan-out prefixes where truncation bites — nearly every
+> ~6,000-row group already contains *some* country-level, high-population
+> row once a query is a single letter or digit, so the ordering collapses
+> to the name order it started from. The selection code and the `order`
+> option it is reached through ship (the API exists and is exercised by
+> tests); using it to fix truncated ranking does not. Treat it as an
+> internal seam, not a feature to turn on.
 >
 > **(7) `vocabulary`** — `{ url }` to a `cng-gazvocab/1.0` sidecar: the
 > distinct first tokens of the index's own `name_norm` column, each

@@ -6,7 +6,7 @@
 // range-request path (footer-only, then range-read matching row groups).
 // `auto` picks between them per design doc §3.2 / §6.3 item 8.
 
-import { CngError, parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError, bboxesIntersect } from '@cngeo/spec';
+import { CngError, bboxesIntersect } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { CONTRACT_COLUMNS } from './types.js';
@@ -79,79 +79,13 @@ export async function loadManifest(url, fetchImpl) {
     });
   }
   const doc = await res.json();
-  if (isAcceptedIndexSpec(doc.spec)) {
-    return resolveLegacyPlanningIndexUrls(doc, url);
-  }
+  if (isAcceptedIndexSpec(doc.spec)) return doc;
   if (isStacGazetteerCollection(doc)) {
     return normalizeStacGazetteerCollection(doc, url);
   }
   throw new CngError('Index manifest has an unrecognized spec version.', 'INDEX_SCHEMA_MISMATCH', {
     context: { spec: doc.spec, type: doc.type },
   });
-}
-
-/** `value` is a `planning_index` this loader can actually resolve a URL
- *  for: an object carrying both a string `url` and a string `spec`. Task
- *  8's own shape (`{ url, spec } | undefined`) -- anything else (absent,
- *  `null`, a bare string, one field missing) is left alone rather than
- *  resolved or rejected: URL resolution is this function's only job, and
- *  a malformed declaration is the Geocoder's call to refuse later, not a
- *  reason for the manifest loader to throw. */
-function isShapedPlanningIndex(value) {
-  return typeof value === 'object' && value !== null && typeof value.url === 'string' && typeof value.spec === 'string';
-}
-
-/**
- * Task 10b fix: a legacy manifest (`cnmw-index/1.0` | `cng-index/1.0`)
- * passes through `loadManifest` completely untouched -- even `index.url`
- * itself stays relative at load time, resolved only later, at USE time,
- * by `geocoder.js`'s own `resolveManifestUrl(this._manifestUrl,
- * manifest.index.url)`. A declared `index.planning_index.url` /
- * `prominent_index.planning_index.url` has no such use-time resolution
- * step anywhere downstream, though: `geocoder.js` hands
- * `manifest.index.planning_index` straight to `openRangeIndex` as
- * `options.sidecar`, and `planFromSidecar` (further down this file)
- * fetches `options.sidecar.url` directly -- so a RELATIVE sidecar URL in
- * a legacy manifest silently never engaged (fetched against the wrong
- * base, which falls back to reading the real footer with no error ever
- * surfaced). The STAC path has no such gap:
- * `normalizeStacGazetteerCollection`'s `attachPlanningIndex` already
- * resolves it at manifest-load time via `resolveHref` (task 8). This
- * makes the legacy path match it -- resolved HERE, once, at load time --
- * rather than adding yet another use-time resolution call downstream for
- * just this one field.
- *
- * `prominent_index.planning_index.url` is resolved for the same reason
- * even though nothing reads it today: the prominent index is always
- * full-loaded (`geocoder.js`'s `loadFullIndex` call, never
- * `openRangeIndex`), so no sidecar plan is ever attempted against it yet
- * -- but task 8's STAC path already discovers and resolves one there for
- * symmetry/forward-compatibility (a future range-mode prominent load would
- * need it), and a legacy manifest should not be one resolution step behind
- * the shape STAC already produces.
- *
- * Only those two URLs are touched; everything else in a legacy manifest
- * -- `index.url` included -- passes through exactly as it always has.
- * @param {Record<string, unknown>} doc
- * @param {string} manifestUrl
- * @returns {Record<string, unknown>} `doc` itself, unchanged, when neither
- *   section has a resolvable `planning_index.url`; otherwise a shallow
- *   copy with just that field (and its containing section) replaced.
- */
-function resolveLegacyPlanningIndexUrls(doc, manifestUrl) {
-  let result = doc;
-  for (const key of ['index', 'prominent_index']) {
-    const section = doc[key];
-    const planningIndex = section?.planning_index;
-    if (!isShapedPlanningIndex(planningIndex)) continue;
-    const resolvedUrl = resolveManifestUrl(manifestUrl, planningIndex.url);
-    if (resolvedUrl === planningIndex.url) continue; // already absolute -- left unchanged
-    result = {
-      ...result,
-      [key]: { ...section, planning_index: { ...planningIndex, url: resolvedUrl } },
-    };
-  }
-  return result;
 }
 
 /**
@@ -209,98 +143,6 @@ function hasRole(asset, role) {
   return Array.isArray(asset?.roles) && asset.roles.includes(role);
 }
 
-/**
- * The `cng:index_spec` values task 8 accepts for a gazetteer's own declared
- * PLANNING sidecar -- a published `cng-pqidx/1.x` index of the
- * gazetteer-index (or prominent-index) parquet's own footer, read by
- * `@cngeo/spec`'s `cng-pqidx` reader (moved there from extract-core,
- * task 7). This is discovery only: nothing here fetches it.
- *
- * **Any MINOR version of major 1**, deliberately, because that is what the
- * reader this discovery feeds already accepts: `parseParquetIndex` matches
- * `cng-pqidx/1.<n>` on the fetched document (spec-draft §6.8 rule 1, "only
- * a MAJOR bump means refuse"), and this branch adds a block the spec-draft
- * itself labels "pqidx 1.1, additive". Matching the exact string `1.0`
- * here meant a publisher who followed §6.9 and wrote
- * `"cng:index_spec": "cng-pqidx/1.1"` in their Collection got the feature
- * silently disabled by DISCOVERY, on a document the READER would have
- * accepted -- and, because the legacy-manifest path validates no spec
- * string at all, got it only in STAC (review finding I2).
- */
-const PLANNING_INDEX_SPEC_PATTERN = /^cng-pqidx\/1\.\d+$/;
-
-/**
- * Find a declared planning sidecar bound to one gazetteer asset, by KEY --
- * mirrors extract-core's `indexAssetFor` (`partitions.js`): an asset with
- * `roles` including `'index'` and `cng:indexes` equal to the bound asset's
- * own key in `collection.assets`, never inferred from a naming convention.
- *
- * Unlike `indexAssetFor`, a `cng:index_spec` this build does not recognise
- * -- including one simply absent -- is not treated as "assume compatible".
- * There is no reader-fallback argument for being lenient here the way
- * there is in extract-core (a part is still read from its own footer when
- * its index is skipped): this is pure manifest discovery, recorded for a
- * Geocoder that will fetch it lazily later (task 9), so a binding this
- * loader cannot vouch for is recorded as IGNORED, with why, rather than
- * recorded as usable on a guess.
- *
- * A spec mismatch does NOT stop the search -- it `continue`s past the
- * candidate, exactly like `indexAssetFor`'s own `if (spec !== undefined &&
- * spec !== INDEX_ASSET_SPEC) continue;` -- so two `roles: ['index']`
- * assets bound to the same key (a stale one left behind by a republish,
- * say) still find the valid one regardless of which comes first in
- * `collection.assets`. Only when NO bound candidate has a valid spec is
- * anything reported as ignored, and then it names the FIRST invalid
- * candidate encountered (declaration order) -- an arbitrary but
- * deterministic choice among what are, in that case, already-rejected
- * candidates; nothing downstream reads more than one of them.
- *
- * @param {[string, Record<string, unknown>][]} assetEntries `Object.entries(collection.assets)`
- * @param {string} dataKey the key (in `collection.assets`) of the asset a sidecar would describe
- * @param {(href: string) => string} resolveHref
- * @returns {{ planningIndex?: { url: string, spec: string }, ignored?: { url: string, reason: string } }}
- */
-function resolvePlanningIndex(assetEntries, dataKey, resolveHref) {
-  let firstInvalid;
-  for (const [, asset] of assetEntries) {
-    if (!asset || typeof asset !== 'object') continue;
-    if (!hasRole(asset, 'index')) continue;
-    if (asset['cng:indexes'] !== dataKey) continue;
-    if (typeof asset.href !== 'string' || !asset.href) continue;
-    const url = resolveHref(asset.href);
-    const spec = asset['cng:index_spec'];
-    if (typeof spec === 'string' && PLANNING_INDEX_SPEC_PATTERN.test(spec)) {
-      return { planningIndex: { url, spec } };
-    }
-    if (!firstInvalid) {
-      firstInvalid = {
-        ignored: {
-          url,
-          reason: spec === undefined ? 'bound by cng:indexes, but declares no cng:index_spec' : `unsupported cng:index_spec "${spec}"`,
-        },
-      };
-    }
-  }
-  return firstInvalid ?? {};
-}
-
-/**
- * Apply `resolvePlanningIndex`'s result onto a manifest's `index` or
- * `prominent_index` entry (mutates `target` in place): `planning_index`
- * when accepted, `planning_index_ignored` when a binding was found but
- * rejected, or neither key at all when there was no binding (design doc's
- * "no binding -> undefined" -- silent, not a reason to report).
- * @param {Record<string, unknown>} target
- * @param {[string, Record<string, unknown>][]} assetEntries
- * @param {string|undefined} dataKey
- * @param {(href: string) => string} resolveHref
- */
-function attachPlanningIndex(target, assetEntries, dataKey, resolveHref) {
-  if (dataKey === undefined) return;
-  const { planningIndex, ignored } = resolvePlanningIndex(assetEntries, dataKey, resolveHref);
-  if (planningIndex) target.planning_index = planningIndex;
-  else if (ignored) target.planning_index_ignored = ignored;
-}
 
 /**
  * Normalise a STAC Collection declaring the `gazetteer`/`gazetteer-boundaries`
@@ -350,12 +192,6 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
       footer_metadata_bytes: indexAsset['gazetteer:footer_metadata_bytes'],
     },
   };
-  // Task 8, "declare a planning sidecar in the manifest": a `cng-pqidx/1.0`
-  // sidecar of the gazetteer-index parquet's OWN footer, bound by
-  // `cng:indexes` to this asset's key (`indexEntry[0]`) -- discovered here,
-  // fetched lazily by the Geocoder later (task 9), same division of labor
-  // as `gazetteer:aliases` -> `{ href }` above.
-  attachPlanningIndex(manifest.index, assetEntries, indexEntry?.[0], resolveHref);
 
   if (collection.version !== undefined) {
     manifest.index_version = collection.version;
@@ -435,10 +271,6 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
       feature_id_column: prominentAsset['gazetteer:feature_id_column'] ?? 'feature_id',
       footer_metadata_bytes: prominentAsset['gazetteer:footer_metadata_bytes'],
     };
-    // Same binding, against the PROMINENT asset's own key, so a planning
-    // sidecar of the prominent subset (which has its own, smaller footer)
-    // lands on `prominent_index`, never on `index`.
-    attachPlanningIndex(manifest.prominent_index, assetEntries, prominentEntry?.[0], resolveHref);
   }
 
   // Boundaries: one source asset per level x variant, flattened in the
@@ -728,7 +560,7 @@ export function prefixRange(arr, prefix) {
  * @param {string} parquetUrl
  * @param {typeof fetch} fetchImpl
  * @param {number} initialFetchSize
- * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number, rangeEncodingColumns?: readonly string[], sidecar?: { url: string, spec: string }, onStale?: (detail: Record<string, unknown>) => void }} [options] see
+ * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number, rangeEncodingColumns?: readonly string[] }} [options] see
  *   `projectRow` in the full-load path above for `featureIdColumn`/`defaultSource` (carried on the
  *   returned handle so `searchRangeIndex` can project its rows onto the same canonical schema).
  *   `byteLength`, when given, is the manifest's own declared `index.size` -- passed straight
@@ -745,346 +577,11 @@ export function prefixRange(arr, prefix) {
  *   `rangeProjectionColumns`) -- the resolved `gazetteer:range_encoding.columns`' actual
  *   `addr_low`/`addr_high`/`addr_parity` column names, when a catalog renamed them away from the
  *   contract's own. `undefined` (the default) means no renamed address columns to add.
- *   `sidecar` (task 9), when given, is the manifest's declared planning index
- *   (`manifest.index.planning_index`, recorded by task 8): `{ url, spec }`, always
- *   `cng-pqidx/1.0`. The plan is then built from that document instead of the parquet's
- *   footer -- no HEAD, no footer GET -- and `options.byteLength` is superseded by the
- *   sidecar's own `file.byte_length`. ANY failure (fetch, parse, coverage, statistics)
- *   falls back to the footer path and appends a `PLANNING_INDEX_FAILED` entry to
- *   `handle.warnings`; `handle.planningSource` says which path won.
- *   `onStale` is called, at most once per handle, when a group read's range response
- *   shows the file is no longer the one the sidecar describes (see `staleCheckedFetch`);
- *   that read then fails with `INDEX_FETCH_FAILED` / `context.reason: 'index-stale'`
- *   rather than decoding at the wrong offsets. Only the sidecar path can fire it.
  */
-// ---------------------------------------------------------------------------
-// Task 9: planning the range index from a published `cng-pqidx/1.0` sidecar.
-//
-// The range path has always learnt its row-group layout from the parquet's
-// OWN footer: one range GET of `initialFetchSize` bytes (64 KB tuned, 512 KB
-// if the manifest declares nothing), plus -- before task 3 -- a HEAD just for
-// the length. A published PLANNING SIDECAR carries exactly the facts that
-// read is for: `row_groups.num_rows` (the cumulative row offsets) and
-// `columns[name_norm].min/max` (the per-group statistics `findCandidateGroups`
-// binary-searches). Reading it instead costs ONE request for a document of a
-// few hundred KB at most, and retires both the HEAD and the footer GET:
-// `file.byte_length` answers the first and `metadataFromIndex` the second.
-//
-// Two rules this path lives by, both of which the fallback below exists for:
-//
-//  1. **Identical answers, or no sidecar.** A plan built from a sidecar must
-//     select the same row groups and decode the same rows as a plan built
-//     from the footer -- so anything less than a full, statistics-carrying
-//     cover of the columns this package projects is refused outright and the
-//     footer is read instead. A faster plan that answers differently is not
-//     an optimisation, it is a bug with a stopwatch.
-//  2. **Never fatal.** Every refusal, and every failure to fetch or parse,
-//     falls back to the footer path and reports itself as a
-//     `PLANNING_INDEX_FAILED` warning on the handle -- the same shape, and
-//     the same non-fatal treatment, as `PROMINENT_INDEX_FAILED`. A sidecar
-//     is an accelerator; a catalog that publishes a broken one is still a
-//     catalog this geocoder reads.
-// ---------------------------------------------------------------------------
-
-/**
- * A sidecar this loader will not plan from, with `reason` -- the value that
- * reaches the `PLANNING_INDEX_FAILED` warning. Not a `CngError`: nothing
- * here is a public failure, since every one of these is caught one frame
- * up and turned into a footer read (mirrors `@cngeo/spec`'s own
- * `ParquetIndexError`, whose `'spec'`/`'invalid'` reasons pass straight
- * through this class).
- */
-class PlanningIndexUnusable extends Error {
-  /** @param {string} reason @param {string} message @param {unknown} [cause] */
-  constructor(reason, message, cause) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'PlanningIndexUnusable';
-    this.reason = reason;
-  }
-}
-
-/**
- * How far apart two `Last-Modified` stamps may be and still name one file.
- * Lifted, value and reasoning both, from `@cngeo/extract-core`'s
- * `parquet-io.js` (`MAX_MTIME_SKEW_MS`): replicas of one object can disagree
- * by a second, and a read of a large index makes many requests, so an exact
- * comparison fails in practice every time. A republished file lands minutes
- * or hours away, nowhere near this window; the byte-length test below is
- * unaffected and stays absolute.
- */
-const MAX_MTIME_SKEW_MS = 2000;
-
-/** Whether two `Last-Modified` values name different versions of a file. @param {string} planned @param {string} seen */
-function mtimeSaysRewritten(planned, seen) {
-  if (planned === seen) return false;
-  const a = Date.parse(planned);
-  const b = Date.parse(seen);
-  if (Number.isNaN(a) || Number.isNaN(b)) return true;
-  return Math.abs(a - b) > MAX_MTIME_SKEW_MS;
-}
-
-/**
- * A `fetch` for reads planned from a sidecar. A sidecar is a map of byte
- * offsets into one version of one file; a read at those offsets into a
- * REPUBLISHED file decodes garbage, or -- far worse -- decodes plausibly
- * wrong rows, and this path has no footer read of its own to notice.
- *
- * Two things a range response can show (the same two, for the same reasons,
- * as extract-core's `sizeCheckedFetch`):
- *   - the file's current total size, from `Content-Range: bytes a-b/TOTAL`,
- *     or a `416` saying the range is gone -- absolute, no tolerance;
- *   - its `Last-Modified`, when the sidecar declared one, beyond
- *     `MAX_MTIME_SKEW_MS`. A browser can always read this header; it can
- *     read `Content-Range` only where the host exposes it, which GitHub
- *     Pages, for one, does not -- so on such a host this is the only one of
- *     the two tests that runs.
- *
- * On a mismatch it calls `onStale` -- **once per handle**, however many
- * concurrent group reads see it, since the flag lives in this closure and
- * this closure is made once per handle -- and then THROWS, before a byte is
- * decoded. The throw is the point: the caller's retry (the `Geocoder`
- * re-plans from the footer and re-runs the query) is what turns a stale
- * plan into a right answer, and a silently-returned response would instead
- * produce a wrong one.
- *
- * @param {typeof fetch} fetchImpl
- * @param {string} url the parquet's URL
- * @param {{ byteLength: number, lastModified: string|null, sidecarUrl: string, onStale?: (detail: Record<string, unknown>) => void }} plan
- */
-function staleCheckedFetch(fetchImpl, url, plan) {
-  let fired = false;
-  return async (input, init) => {
-    const res = await fetchImpl(input, init);
-    const total = /\/(\d+)\s*$/.exec(res.headers?.get?.('content-range') ?? '')?.[1];
-    const actualBytes = total === undefined ? null : Number(total);
-    const modified = res.headers?.get?.('last-modified') ?? null;
-    const resized = res.status === 416 || (actualBytes !== null && actualBytes !== plan.byteLength);
-    const rewritten = Boolean(plan.lastModified && modified && mtimeSaysRewritten(plan.lastModified, modified));
-    if (!resized && !rewritten) return res;
-    const detail = {
-      url,
-      indexUrl: plan.sidecarUrl,
-      reason: 'index-stale',
-      staleReason: resized ? 'byte-length' : 'last-modified',
-      plannedBytes: plan.byteLength,
-      actualBytes,
-      plannedLastModified: plan.lastModified,
-      lastModified: modified,
-    };
-    if (!fired) {
-      fired = true;
-      // A handler that throws must not become this read's failure: the
-      // read has its own, more specific one to report, just below.
-      try {
-        plan.onStale?.(detail);
-      } catch {
-        /* the handler's problem, not this read's */
-      }
-    }
-    throw new CngError(
-      `${url} is not the file ${plan.sidecarUrl} describes; the plan built from that planning index has been dropped.`,
-      'INDEX_FETCH_FAILED',
-      { retryable: true, context: detail },
-    );
-  };
-}
-
-/**
- * Plan a range handle from a declared sidecar, or throw
- * `PlanningIndexUnusable`. Never reads the parquet: `asyncBufferFromUrl`
- * with a known `byteLength` issues no request at all, and the metadata comes
- * from the document.
- * @param {string} parquetUrl
- * @param {typeof fetch} fetchImpl
- * @param {{ sidecar: { url: string }, featureIdColumn: string, onStale?: (detail: Record<string, unknown>) => void, rangeEncodingColumns?: readonly string[] }} options
- */
-async function planFromSidecar(parquetUrl, fetchImpl, options) {
-  const sidecarUrl = options.sidecar.url;
-
-  let res;
-  try {
-    res = await fetchImpl(sidecarUrl, { cache: 'no-store' });
-  } catch (cause) {
-    throw new PlanningIndexUnusable('fetch-failed', `Planning index fetch failed: ${cause?.message ?? cause}`, cause);
-  }
-  if (!res.ok) throw new PlanningIndexUnusable('fetch-failed', `Planning index fetch failed: HTTP ${res.status}`);
-
-  let text;
-  try {
-    text = await res.text();
-  } catch (cause) {
-    throw new PlanningIndexUnusable('fetch-failed', `Planning index body could not be read: ${cause?.message ?? cause}`, cause);
-  }
-
-  let index;
-  try {
-    // Text, not `res.json()`, so that "the URL served an HTML error page"
-    // is this module's `'invalid'` rather than an opaque SyntaxError --
-    // `parseParquetIndex` takes a raw string for exactly that reason.
-    index = parseParquetIndex(text, { url: sidecarUrl });
-  } catch (cause) {
-    if (cause instanceof ParquetIndexError) throw new PlanningIndexUnusable(cause.reason, cause.message, cause);
-    throw new PlanningIndexUnusable('invalid', `Planning index could not be parsed: ${cause?.message ?? cause}`, cause);
-  }
-
-  // --- identity: the document must describe THIS parquet ------------------
-  //
-  // Rule 1 ("identical answers, or no sidecar") has one structural hole the
-  // checks below cannot see: a `cng:indexes` bound to the wrong asset, or a
-  // hand-written manifest pointing `planning_index.url` at another file's
-  // index. Such a document parses, covers its own file's columns and
-  // carries real `name_norm` statistics -- it just describes a different
-  // parquet, so every row group it names is at the wrong offset. The
-  // `byte_length`/`Last-Modified` staleness check (`staleCheckedFetch`)
-  // catches it on the first group read in all but a same-size coincidence;
-  // `file.href` is the cheaper and exact test, and it is required on every
-  // `cng-pqidx` document. Resolved against the SIDECAR's URL, because that
-  // is what the document's own relative hrefs are relative to.
-  let declaredHref;
-  try {
-    declaredHref = new URL(index.file.href, sidecarUrl).toString();
-  } catch {
-    throw new PlanningIndexUnusable('invalid', `Planning index declares an unresolvable file.href: ${index.file.href}`);
-  }
-  if (declaredHref !== parquetUrl) {
-    throw new PlanningIndexUnusable(
-      'invalid',
-      `Planning index describes a different file: file.href resolves to ${declaredHref}, not ${parquetUrl}.`,
-    );
-  }
-
-  // --- coverage: every contract column the FILE has must be covered ---------
-  //
-  // The brief says `indexCovers(index, CONTRACT_COLUMNS ∩ schema)`, where
-  // `schema` is the sidecar's own (pruned) schema. Taken literally that is
-  // nearly tautological -- `parseParquetIndex` already requires every
-  // top-level column of the pruned schema to be named in
-  // `coverage.columns`, so the intersection is covered by construction.
-  // The check that actually bites is against the FILE's columns, which
-  // `coverage.file_columns` names (§6.5's D4; `indexFromMetadata` always
-  // emits it): a sidecar that covers `name_norm` alone, of a file that has
-  // `bbox` and `level` too, is structurally valid and would plan reads
-  // that silently decode fewer columns than the footer path does -- which
-  // is rule 1 above, broken. `file_columns` absent (a hand-written
-  // document) falls back to the pruned schema, i.e. the brief's literal
-  // reading.
-  const fileColumns = Array.isArray(index.coverage.file_columns) ? index.coverage.file_columns : topLevelSchemaColumnNames(index.schema);
-  const available = new Set(fileColumns);
-  const required = CONTRACT_COLUMNS
-    .map((col) => (col === 'feature_id' ? options.featureIdColumn : col))
-    .filter((col) => available.has(col));
-  for (const col of options.rangeEncodingColumns ?? []) {
-    if (typeof col === 'string' && col && available.has(col) && !required.includes(col)) required.push(col);
-  }
-  const covers = indexCovers(index, required);
-  if (!covers.ok) {
-    throw new PlanningIndexUnusable('coverage', `Planning index does not cover the column(s) this index is read by: ${covers.missing.join(', ')}`);
-  }
-
-  // --- statistics: `name_norm` min/max per group, or there is no plan ------
-  //
-  // `findCandidateGroups` IS a binary search over these. Without them the
-  // footer path falls back to `['', '\uffff']` -- "this group could hold
-  // anything" -- for every group, which is a correct but useless plan: every
-  // query would read every row group. A sidecar that cannot do better than
-  // that is not worth planning from, so it is refused and the footer read.
-  const nameNorm = index.columns.find((c) => c.path === 'name_norm');
-  const hasStats = index.coverage.statistics.includes('name_norm')
-    && nameNorm
-    && Array.isArray(nameNorm.min)
-    && Array.isArray(nameNorm.max)
-    // `String()` on a `{ b64 }` raw-bytes statistic (§6.6.1) would silently
-    // yield "[object Object]" and mis-sort every group, so a non-string
-    // statistic is refused rather than coerced.
-    && nameNorm.min.every((v) => typeof v === 'string')
-    && nameNorm.max.every((v) => typeof v === 'string');
-  if (!hasStats) {
-    throw new PlanningIndexUnusable('statistics', 'Planning index carries no usable per-row-group name_norm statistics.');
-  }
-
-  const numRows = index.row_groups.num_rows;
-  if (numRows.length === 0) throw new PlanningIndexUnusable('invalid', 'Planning index declares no row groups.');
-  const groups = [];
-  let rowStart = 0;
-  for (let g = 0; g < numRows.length; g++) {
-    const n = Number(numRows[g]);
-    groups.push({ rowStart, rowEnd: rowStart + n, min: nameNorm.min[g], max: nameNorm.max[g] });
-    rowStart += n;
-  }
-
-  const { hyparquet } = await loadHyparquet();
-  const byteLength = index.file.byte_length;
-  const guardedFetch = staleCheckedFetch(fetchImpl, parquetUrl, {
-    byteLength,
-    lastModified: index.file.last_modified ?? null,
-    sidecarUrl,
-    onStale: options.onStale,
-  });
-  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: guardedFetch, byteLength, requestInit: { cache: 'no-store' } });
-
-  return {
-    file,
-    metadata: metadataFromIndex(index),
-    groups,
-    rows: rowStart,
-    byteLength,
-    // Task 12: carried straight off the parsed sidecar document, for
-    // `footerLevelBounds` (below) to read -- `computed_statistics` (a
-    // publisher's data-derived population max / level min) and `geometry`
-    // (a per-row-group bbox, native-footer OR data-derived; either is a
-    // correct covering) are both `undefined` on a sidecar that declares
-    // neither, which is exactly the null-safety `footerLevelBounds`
-    // already has to honor for a footer-only handle.
-    computedStatistics: index.computedStatistics,
-    geometry: index.geometry,
-  };
-}
-
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
   const t0 = performance.now();
   const featureIdColumn = options.featureIdColumn ?? 'feature_id';
-
-  // Task 9: plan from the declared sidecar when there is one, and fall back
-  // to the footer read below on ANY failure -- see `planFromSidecar` and the
-  // section comment above it for the two rules this obeys. The warning is
-  // carried on the handle rather than thrown: the geocoder emits it as a
-  // `warning` event, exactly as it does `PROMINENT_INDEX_FAILED`.
-  /** @type {{ code: string, reason: string, message: string, url: string, detail?: unknown }[]} */
-  const warnings = [];
-  if (options.sidecar?.url) {
-    try {
-      const planned = await planFromSidecar(parquetUrl, fetchImpl, { ...options, sidecar: options.sidecar, featureIdColumn });
-      return {
-        strategy: 'range',
-        url: parquetUrl,
-        file: planned.file,
-        metadata: planned.metadata,
-        groups: planned.groups,
-        rows: planned.rows,
-        computedStatistics: planned.computedStatistics,
-        geometry: planned.geometry,
-        loadMs: performance.now() - t0,
-        featureIdColumn,
-        defaultSource: options.defaultSource,
-        groupCache: createGroupCache(options.groupCacheSize),
-        columns: Array.isArray(planned.metadata.schema)
-          ? rangeProjectionColumns(planned.metadata.schema, { featureIdColumn, rangeEncodingColumns: options.rangeEncodingColumns })
-          : undefined,
-        planningSource: 'sidecar',
-        planningIndexUrl: options.sidecar.url,
-        warnings,
-      };
-    } catch (err) {
-      warnings.push({
-        code: 'PLANNING_INDEX_FAILED',
-        reason: err instanceof PlanningIndexUnusable ? err.reason : 'invalid',
-        message: `Planning index unusable; planning from the parquet footer instead. ${err?.message ?? err}`,
-        url: options.sidecar.url,
-        detail: err,
-      });
-    }
-  }
 
   const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, byteLength: options.byteLength, requestInit: { cache: 'no-store' } });
   // `geoparquet: false` for consistency with geometry-resolver.js (this
@@ -1136,11 +633,6 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     // `readRangeGroupUncached` omits `columns` and hyparquet decodes every
     // column, same as before this task.
     columns: Array.isArray(metadata.schema) ? rangeProjectionColumns(metadata.schema, { featureIdColumn, rangeEncodingColumns: options.rangeEncodingColumns }) : undefined,
-    // Task 9: how this plan was built, for `IndexInfo` and for measurement.
-    // `'footer'` whether no sidecar was declared at all or a declared one
-    // was refused -- `warnings` is what tells those two apart.
-    planningSource: 'footer',
-    warnings,
   };
 }
 
@@ -1408,35 +900,30 @@ export function selectCandidateGroups(groups, candidates, options = {}) {
 
 /**
  * Per-row-group bounds for `selectCandidateGroups`' ranking, read straight
- * off already-fetched metadata and, when the handle came from a sidecar
- * (task 9's `planFromSidecar`, above), its DATA-DERIVED `computed_statistics`
- * and `geometry` blocks (task 12, spec-draft/parquet-sidecar.md §6.9) --
- * free either way, since `openRangeIndex` always fetches the footer (or its
- * sidecar stand-in) anyway, never an extra request.
+ * off already-fetched metadata -- free, since `openRangeIndex` always
+ * fetches the footer anyway, never an extra request.
  *
  * Three sources, each independently optional, each null-safe:
  *
- * - `minLevel`: the sidecar's `computed_statistics.level.min`, when
- *   present, is PREFERRED over the footer's own `level` statistics --
- *   it is read from the real data rather than whatever a writer happened
- *   to emit, so it is trusted first. Otherwise, the footer path: measured
- *   live (2027-01-01) against the published geoBoundaries names index, the
- *   footer DOES carry per-row-group `level` statistics (both
- *   `hyparquet-writer`'s and, apparently, whatever DuckDB build produced
- *   that catalog default to writing them) -- coarse (the index sorts by
- *   `name_norm`, not `level`, so `min_value` only ever came back `0` or `2`
- *   across that file's 35 groups) but real. Whether a given catalog's
- *   footer carries it at all is NOT assumed.
- * - `maxPopulation`: the sidecar's `computed_statistics.population.max`,
- *   when present. No footer-native counterpart exists for this at all (a
- *   footer's own statistics are keyed by column, and nothing computes a
- *   "max across all covered columns" figure), so this is the sidecar or
- *   nothing.
- * - `bbox`: the sidecar's `geometry.bbox`, when present -- a correct
- *   per-row-group covering whichever way it was produced (native footer
- *   `GeospatialStatistics`, re-encoded through `indexFromMetadata`, or a
- *   data-derived one from `--computed-bbox`; `geometry.derived` only says
- *   which, and `rankByBounds` has no reason to care).
+ * - `minLevel`: the footer's own per-row-group `level` statistics.
+ *   Measured live (2027-01-01) against the published geoBoundaries names
+ *   index, the footer DOES carry them (both `hyparquet-writer`'s and,
+ *   apparently, whatever DuckDB build produced that catalog default to
+ *   writing them) -- coarse (the index sorts by `name_norm`, not `level`,
+ *   so `min_value` only ever came back `0` or `2` across that file's 35
+ *   groups) but real. Whether a given catalog's footer carries it at all
+ *   is NOT assumed.
+ * - `maxPopulation`: `handle.computedStatistics.population.max`, when a
+ *   handle carries one. No footer-native counterpart exists (a footer's
+ *   own statistics are keyed by column, and nothing computes a "max across
+ *   all covered columns" figure), so absent that block this is nothing.
+ * - `bbox`: `handle.geometry.bbox`, when a handle carries one -- a correct
+ *   per-row-group covering however it was produced.
+ *
+ * The last two are read defensively rather than produced by this package:
+ * `openRangeIndex` sets neither, so in practice they are `undefined` on
+ * every handle this file builds, and a host that supplies its own handle
+ * is the only way they are populated.
  *
  * @param {{
  *   metadata?: { row_groups?: readonly object[] },
@@ -1446,11 +933,9 @@ export function selectCandidateGroups(groups, candidates, options = {}) {
  * }} handle
  * @returns {{ minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (readonly number[]|null)[] } | null}
  *   `null` when NONE of the three sources above has anything to say at all
- *   (full-load handles, hand-built test handles, and a sidecar-planned
- *   handle whose document declared none of `level` statistics/
- *   `computed_statistics`/`geometry` all land here) -- a key is present
- *   only when its source has something to say, never an array of every
- *   entry `null`, which would be a bound source with nothing to say
+ *   (full-load handles and hand-built test handles land here) -- a key is
+ *   present only when its source has something to say, never an array of
+ *   every entry `null`, which would be a bound source with nothing to say
  *   dressed up as one.
  */
 export function footerLevelBounds(handle) {
@@ -1462,7 +947,7 @@ export function footerLevelBounds(handle) {
   let minLevel = null;
   const computedLevel = handle?.computedStatistics?.level;
   if (Array.isArray(computedLevel?.min) && computedLevel.min.length === n) {
-    minLevel = computedLevel.min; // preferred: read from the data, not the footer's own statistics
+    minLevel = computedLevel.min; // a supplied data-derived bound wins over the footer's own statistics
   } else {
     const rowGroups = handle?.metadata?.row_groups;
     if (Array.isArray(rowGroups) && rowGroups.length === n) {
