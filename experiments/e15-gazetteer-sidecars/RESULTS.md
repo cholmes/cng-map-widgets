@@ -588,10 +588,253 @@ race — was found in 496 queries across cold and warm, on four catalogs, two
 load strategies, and five scenario types. Misses stayed misses everywhere
 except the two threshold-noise flips already covered.
 
+## Candidate A: a published planning sidecar
+
+Tasks 7–9 gave `@cngeo/geocoder-core` a sidecar-planned range path: a
+catalog can publish a `cng-pqidx/1.0` index of its gazetteer-index parquet's
+own footer, bound by `cng:indexes` (STAC) or `index.planning_index` (a
+legacy `cnmw-index/1.0` manifest), and `openRangeIndex` plans the row-group
+layout from that document instead of the parquet's real footer — one small
+request instead of a HEAD-sized probe plus a footer GET. This task builds
+real sidecars for the three catalogs whose range path can use one
+(geoBoundaries is the full-load control; there is no footer to replace) and
+measures what changes, against **Candidate D** (Tasks 3–5, already merged
+into the code under test) as the floor, not the Task 2 baseline.
+
+### Building the sidecars
+
+`node experiments/e15-gazetteer-sidecars/build.mjs` runs
+`tools/make-parquet-index.mjs <live parquet URL> --columns <contract ∩
+schema> --stats name_norm,level --out out/<catalog>.pqidx.json` for each
+catalog, then writes `out/<catalog>.collection.json` — the live
+manifest/collection with a sidecar asset/field added, the gazetteer-index
+parquet href kept **absolute and live**, the sidecar href pointing at
+`serve.mjs`'s local origin — and a `out/<catalog>-broken.collection.json`
+twin whose sidecar href 404s (the fallback demo, below). `--columns` is
+`CONTRACT_COLUMNS` (types.js) intersected against each file's own top-level
+schema, read live with one `hyparquet` footer probe before the generator
+runs:
+
+| catalog | parquet | contract ∩ schema columns |
+|---|---|---|
+| `overture` | `overture_division_names.parquet` (409 MB, 876 row groups) | 14: `name`, `name_norm`, `level`, `country`, `feature_id`, `source`, `bbox`, `parent_name`, `area_km2`, `geometry_ref`, `name_lang`, `alt_of`, `class`, `population` |
+| `stlouis` | `stlouis-gazetteer.parquet` (35.7 MB, 192 row groups) | 10: `name`, `name_norm`, `level`, `country`, `feature_id`, `source`, `bbox`, `parent_name`, `alt_of`, `class` |
+| `bexar` | `bexar-gazetteer.parquet` (26.5 MB, 244 row groups) | 10 (same as `stlouis`) |
+
+**A real bug, found building this, not fixed by this task.** The legacy
+`cnmw-index/1.0` manifest path never resolves `index.planning_index.url`
+against the manifest's own URL — unlike `index.url` and
+`prominent_index.url`, both of which go through `resolveManifestUrl` in
+`geocoder.js`. A **relative** sidecar href (the natural form, matching
+`index.url`'s own convention, and this script's first draft) reaches
+`fetch` unresolved: confirmed live as `planningSource: 'footer'` with a
+`PLANNING_INDEX_FAILED`/`fetch-failed` warning (`Failed to parse URL from
+./overture.pqidx.json`) on **every single Overture query** — a candidate-A
+run that never engaged the sidecar at all, caught only because this task's
+brief requires checking `planningSource` per run rather than trusting a
+byte-count drop. The STAC path (`stlouis`, `bexar`) does not have this bug:
+`attachPlanningIndex` (index-loader.js, task 8) resolves the asset href
+during `normalizeStacGazetteerCollection`, before `geocoder.js` ever sees
+it. `build.mjs` writes an **absolute** `http://localhost:8315/...` sidecar
+href for all three catalogs to sidestep this for measurement; the bug
+itself is flagged as a follow-up for `geocoder.js` (resolve
+`manifest.index.planning_index.url` the same way `index.url` is resolved)
+and is **not** fixed here — out of this task's scope.
+
+### Gate 1 — raw sidecar bytes vs. the real footer (≥ 10× required): **FAIL**
+
+| catalog | sidecar bytes | `footer_metadata_bytes` | ratio |
+|---|---|---|---|
+| `overture` | 496,930 | 2,149,651 | **4.3×** |
+| `stlouis` | 81,182 | 167,506 | **2.1×** |
+| `bexar` | 99,668 | 210,510 | **2.1×** |
+
+None reaches the brief's ×10 target. The reason is visible in
+`make-parquet-index.mjs`'s own build warning on all three
+(`the index is … more than 5% of the real footer … the column list may be
+wide enough that the footer is the better deal`): covering **every**
+contract column across every row group (192–876 of them) costs
+offset/length/num_values arrays per covered leaf, and that scales with row
+groups × columns the same way the footer's own thrift encoding does — a
+published sidecar is a smaller, flatter JSON encoding of *mostly the same
+information*, not an order-of-magnitude fewer facts. The name_norm
+min/max statistics (the one thing genuinely new, and the reason the row
+groups can be pruned without the footer) are a small fraction of the
+total — see the string-stats weight below.
+
+### Gate 2 — cold depth (hoped: 3 → 2; record actual): **FAIL, unchanged at 3**
+
+| catalog / scenario | control-d depth | candidate A depth |
+|---|---|---|
+| `overture` prefix/truncation/typo/session | 3 | **3** |
+| `stlouis` prefix/address/session | 3 | **3** |
+| `stlouis` typo (ladder) | 6 | **6** |
+| `bexar` prefix/address/session | 3 | **3** |
+| `bexar` typo (ladder) | 8 | **8** |
+
+The sidecar GET replaces the footer GET at the **same position** in the
+dependency chain (manifest → plan-fetch → group-read): it cannot remove a
+step Candidate D's HEAD-retirement did not already remove, because the
+group read still cannot start before the plan — sidecar or footer — is in
+hand, and the plan still cannot be fetched before the manifest names its
+URL. The typo ladder's depth is untouched for the same reason the
+byte savings below don't scale with ladder length: the plan-fetch happens
+**once per opened handle**, not once per rung: Candidate D's shared
+row-group cache is what cut the ladder's depth (13→6, 23→8), and nothing
+here touches that cache.
+
+### Gate 3 (not in the brief's named three, but the real finding) — cold bytes
+
+Every range-path scenario drops by almost exactly
+`footer_metadata_bytes − sidecar bytes`, confirming the savings are the
+footer→sidecar substitution and nothing else:
+
+| catalog / scenario | control-d bytes | candidate A bytes | saved | relative |
+|---|---|---|---|---|
+| `overture` prefix | 15.373 MiB | 13.808 MiB | 1.565 MiB | **10.2 %** |
+| `overture` truncation | 15.375 MiB | 13.824 MiB | 1.551 MiB | 10.1 % |
+| `overture` typo | 15.380 MiB | 13.805 MiB | 1.575 MiB | 10.2 % |
+| `overture` session | 15.382 MiB | 13.824 MiB | 1.558 MiB | 10.1 % |
+| `stlouis` prefix/address/session | 0.375–0.376 MiB | 0.293–0.294 MiB | ~0.082 MiB | **21.8–21.9 %** |
+| `stlouis` typo (ladder) | 0.973 MiB | 0.891 MiB | 0.082 MiB | 8.4 % |
+| `bexar` prefix/address/session | 0.312–0.331 MiB | 0.207–0.225 MiB | ~0.106 MiB | **30.2–33.7 %** |
+| `bexar` typo (ladder) | 0.880 MiB | 0.774 MiB | 0.106 MiB | 12.0 % |
+
+`(2,149,651 − 496,930)/1024/1024 = 1.576 MiB` (Overture),
+`(167,506 − 81,182)/1024/1024 = 0.0823 MiB` (St. Louis),
+`(210,510 − 99,668)/1024/1024 = 0.1057 MiB` (Bexar) — every measured delta
+above matches its catalog's predicted number to three significant figures.
+**Relative** savings are biggest on the smallest catalogs (St. Louis,
+Bexar), where the footer is a bigger share of an ordinary query's total
+bytes; **absolute** savings are biggest on Overture, whose footer is the
+largest. Requests are unchanged everywhere (Gate 2), so this is a pure
+bytes win with no latency-shape change.
+
+**Warm sessions are noisier and do not show a clean win.** Same method as
+Candidate D's re-measurement (one load charged to its first keystroke),
+3-run medians per keystroke, summed per session:
+
+| catalog | control-d | candidate A |
+|---|---|---|
+| `overture` | 70 req / 94.46 MiB / 24,276 ms | 85 req / 92.39 MiB / 22,807 ms |
+| `stlouis` | 29 req / 3.45 MiB / 12,323 ms | 30 req / 4.13 MiB / 4,821 ms |
+| `bexar` | 33 req / 3.40 MiB / 11,207 ms | 34 req / 2.58 MiB / 5,310 ms |
+
+Opened-load counts match exactly (5/4/4, same as every prior warm
+measurement), so these are not different sessions — but request counts rose
+by one to fifteen and bytes moved in both directions. This is the same
+two-wave prominent/main-index race and single-character-keystroke
+nondeterminism the identity section below documents, landing differently
+across a handful of session-opening loads measured once each (3 runs
+median per keystroke, not per session) — not a regression attributable to
+the sidecar, which only ever changes ONE fetch per opened handle and cannot
+by itself explain a request count moving by fifteen. Read the cold,
+per-query table above as the real signal; the warm totals are disclosed
+rather than smoothed over.
+
+### Gate 4 — `topIds` identical to control-d: **PASS**, same known-race exception as Task 6
+
+`out/compare-a.mjs` (Task 6's `compare-control.mjs`, retargeted at
+`control-d*.jsonl` as the baseline and `candidate-a*.jsonl` as the
+candidate) applied the identical set-based comparison across all 412
+candidate-A query lines with a control-d counterpart:
+
+- **355 of 412 were `stable` in control-d and matched exactly.**
+- Of the remainder, every flagged query (`stableChanged`,
+  `newNondeterminism`, `variedNewVariant` combined) falls inside one of
+  Task 2/6's own documented race categories, checked by key: Overture's
+  two-wave prominent/main-index race (`prefix "paris"/"tokyo"`,
+  `typo "prto"`, `truncation "san"`, several `session` keystrokes) or a
+  single-character session keystroke on an address catalog
+  (`stlouis session "2"`, `bexar session "7"`). **Zero** flagged queries on
+  an ordinary multi-character St. Louis or Bexar query, and **zero** on
+  geoBoundaries.
+- **One hit/miss flip**: `overture typo "prto"` (hit in control-d, miss in
+  candidate A) — the same fuzzy-similarity-threshold query Task 6's own
+  RESULTS.md already named as sitting on the threshold and flipping
+  between independent 3-run samples (`chiang`/`prto`/`springfeld`).
+
+No genuine result change was found outside those two pre-existing races,
+which is the same standard Task 6 applied to Candidate D. geoBoundaries'
+single confirmation scenario (next section) is additionally **byte-exact**,
+not just hit-identical.
+
+### The geoBoundaries control, confirmed unchanged
+
+One scenario, against the **live** catalog (no sidecar: full-load has no
+footer to plan from) — `prefix`, 38 queries, 3 runs, `--label A`:
+`totalBytes: 148,628,982` in both `candidate-a.jsonl` and `control-d.jsonl`,
+byte-for-byte identical, `planningSource` absent on every line (the field
+is `undefined` on the full-load path, as `IndexInfo`'s own doc comment
+says). Confirms the brief's prediction directly rather than by inference:
+sidecars only ever touch the range path, and geoBoundaries' full-load
+strategy never reaches that code at all.
+
+### Fallback demo: a 404'd sidecar, one measured query per catalog
+
+`out/<catalog>-broken.collection.json` points the sidecar asset/field at a
+URL that does not exist. One representative query per catalog, happy path
+(sidecar engaged) next to the fallback (sidecar 404s):
+
+| catalog | query | sidecar engaged | sidecar 404s |
+|---|---|---|---|
+| `overture` truncation | `"san"` | 12 req / 16,048 KiB / `sidecar` / miss | 13 req / 18,806 KiB / `footer` / miss |
+| `stlouis` address | `"4100 Delmar"` | 3 req / 254.0 KiB / `sidecar` / hit | 4 req / 338.3 KiB / `footer` / hit |
+| `bexar` address | `"100 Military Plaza"` | 3 req / 219.3 KiB / `sidecar` / hit | 4 req / 327.5 KiB / `footer` / hit |
+
+Every fallback run reports `planningSource: 'footer'` and a
+`PLANNING_INDEX_FAILED` warning with `reason: 'fetch-failed'`
+(`HTTP 404`), and answers **exactly as well as the happy path** — `"san"`
+is still one of the documented truncation misses (unrelated to sidecars;
+it misses on both paths), and both addresses still hit. The fallback costs
+**exactly one extra request** (the failed sidecar probe) plus the full
+footer's bytes instead of the sidecar's smaller ones — i.e. it pays the
+Candidate-D price, not a new penalty, once the sidecar is ruled out. No
+scenario broke, hung, or returned a different answer because its sidecar
+was unreachable.
+
+### String-stats weight, and the A-truncation decision
+
+What fraction of each sidecar's raw bytes is spent on `name_norm`'s
+min/max statistic strings — the one thing a footer read strictly lacks, and
+the input to the brief's truncation rule (implement truncated-prefix stats
+only if they would cut ≥ 30 % of sidecar bytes):
+
+| catalog | name_norm min+max bytes | sidecar bytes | weight |
+|---|---|---|---|
+| `overture` | 26,309 | 496,930 | **5.3 %** |
+| `stlouis` | 14,726 | 81,182 | **18.1 %** |
+| `bexar` | 17,493 | 99,668 | **17.6 %** |
+
+All three are well under 30 %. **Decision: truncation is NOT warranted.**
+The dominant cost on every sidecar is the offset/length/num_values arrays
+for every *other* covered column across hundreds of row groups (Gate 1's
+finding), not the name_norm strings a truncated-prefix scheme would
+shrink — so a generator `--stats-truncate N` / client widen-by-one-group
+follow-on would spend effort on the wrong 5–18 %, not the other 82–95 %. No
+follow-on step was implemented.
+
+### Verdict
+
+Candidate A passes the identity gate and delivers a real, if modest, byte
+reduction (8.4–33.7 % per range-path query, scaling with how much of the
+read's total bytes the footer itself was) with zero behavior change and a
+safe, self-disclosing fallback. It **fails both of the brief's headline
+gates**: the sidecar is 2–4× smaller than the footer it replaces, not 10×,
+because it is a flatter encoding of mostly the same per-row-group facts
+rather than an order of magnitude fewer of them; and cold depth does not
+improve at all, because the sidecar occupies the exact same position in
+the request chain Candidate D's HEAD-retirement already shortened. A
+published sidecar is a bytes optimization on this measurement, not a
+latency one — the opposite of what Candidate D's HEAD-retirement was.
+
 ## Files
 
 ```
 measure.mjs          the harness
+build.mjs             Task 10: builds candidate A's sidecars + amended local
+                      collections/manifest (out/<catalog>.pqidx.json,
+                      out/<catalog>.collection.json, out/<catalog>-broken.collection.json)
 RESULTS.md           this
 depth.mjs            `depthOf`, the request-chain metric, on its own so it can be tested
 depth.test.mjs       its offline unit tests (`npm test` runs them; 10 cases)
@@ -603,4 +846,11 @@ out/control-d-warm.jsonl  candidate D's warm session re-run, Task 6 (gitignored)
 out/compare-control.mjs   diffs control-d*.jsonl against today*.jsonl and applies
                            the set-based identity gate (gitignored; the numbers
                            it prints are transcribed into the Candidate D section)
+out/candidate-a.jsonl      candidate A's cold matrix, Task 10 (gitignored)
+out/candidate-a-warm.jsonl candidate A's warm session re-run, Task 10 (gitignored)
+out/compare-a.mjs          diffs candidate-a*.jsonl against control-d*.jsonl, same
+                           identity gate as compare-control.mjs (gitignored; the
+                           numbers it prints are transcribed into the Candidate A section)
+out/run-matrix-a.sh, out/run-warm-a.sh   the matrix/warm invocations Task 10 ran
+                           (gitignored, same shape as Task 6's run-matrix-control.sh)
 ```

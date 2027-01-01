@@ -174,8 +174,14 @@ const round = (n) => Math.round(n);
 const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
 
 // --- The client --------------------------------------------------------------
+// Task 10 (candidate A): record which planning path a load actually used
+// (`geocoder.info.planningSource`, task 9) and any `PLANNING_INDEX_FAILED`
+// warning it emitted -- so a run against a sidecar-declaring document can be
+// told apart from one that silently fell back to the footer, and the
+// fallback-demo scenario (a 404'd sidecar) has something to assert on beyond
+// "it still answered".
 function makeGeocoder() {
-  return new Geocoder({
+  const g = new Geocoder({
     indexUrl,
     limit: LIMIT,
     ...(ADDRESS_CATALOGS.has(catalog) ? { addresses: true } : {}),
@@ -189,6 +195,11 @@ function makeGeocoder() {
       },
     },
   });
+  g.__planningWarnings = [];
+  g.on('warning', (w) => {
+    if (w?.code === 'PLANNING_INDEX_FAILED') g.__planningWarnings.push({ reason: w.reason, message: w.message });
+  });
+  return g;
 }
 
 /**
@@ -243,6 +254,8 @@ async function measureQuery(q, searchOptions, how = {}) {
       loadMs,
       searchMs,
       strategy,
+      planningSource: geocoder.info?.planningSource ?? null,
+      planningWarnings: [...(geocoder.__planningWarnings ?? [])],
       rowsReturned: results.length,
       topIds: results.map((r) => r.featureId ?? null),
       names: results.map((r) => r.name),
@@ -443,6 +456,12 @@ for (let i = 0; i < queries.length; i++) {
     // sequence. A warm session total must add these, not drop them.
     opened: ok.every((s) => s.opened),
     strategy: first.strategy,
+    // Task 10 (candidate A): which path the load actually used, and any
+    // `PLANNING_INDEX_FAILED` warning along the way -- `first`'s, since a
+    // handle's planning path is fixed for the life of the load, not
+    // re-decided per run.
+    planningSource: first.planningSource,
+    planningWarnings: first.planningWarnings,
     runs: ok.length,
     ...(spec.session !== undefined ? { session: spec.session, step: spec.step, last: spec.last } : {}),
     ...(scenario === 'address' ? { matchStage: first.matchStages[0] ?? null } : {}),
@@ -467,6 +486,7 @@ const summary = {
   hits: scored.filter((l) => l.hit).length,
   identityVaried: scored.filter((l) => l.identity === 'varied').length,
   strategy: scored[0]?.strategy ?? null,
+  planningSource: scored[0]?.planningSource ?? null,
   medianRequests: scored.length ? median(scored.map((l) => l.requests)) : null,
   medianBytes: scored.length ? median(scored.map((l) => l.bytes)) : null,
   medianDepth: scored.length ? median(scored.map((l) => l.depth)) : null,
