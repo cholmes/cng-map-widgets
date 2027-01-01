@@ -54,10 +54,14 @@ test('a package is published after every @cngeo package it depends on', () => {
   }
 });
 
-test('release.yml counts the packages it publishes correctly', () => {
-  const workflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
-  const said = /add the (\d+) entries/.exec(workflow);
-  assert.ok(said, 'the note about trusted-publisher entries names a number');
+test('the release doc counts the packages it publishes correctly', () => {
+  // The trusted-publisher instructions used to live in a comment at the top
+  // of release.yml and now live in docs/RELEASING.md. Wherever they are, the
+  // count they quote has to be the number of packages, or the next person
+  // sets up twelve publishers and wonders why the thirteenth will not go up.
+  const doc = readFileSync(path.join(root, 'docs/RELEASING.md'), 'utf8');
+  const said = /all (\d+) packages have one/.exec(doc);
+  assert.ok(said, 'docs/RELEASING.md states how many packages have a trusted publisher');
   assert.equal(Number(said[1]), dirs.length);
 });
 

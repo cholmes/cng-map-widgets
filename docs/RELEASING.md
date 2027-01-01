@@ -98,7 +98,10 @@ publish credential. The `id-token: write` permission in the workflow is what
 allows that; without it the publish fails as unauthorized.
 
 **For an ordinary release you do nothing here.** A trusted publisher is
-configured once per package and then persists. The two-day expiry npm
+configured once per package and then persists; all 13 packages have one
+attached today. (`packages/spec/test/release-order.test.js` reads that
+number out of this file and fails if it drifts from the number of packages,
+so keep it a digit.) The two-day expiry npm
 documents applies only to a configuration that has *never* published —
 once a package has gone up that way, the relationship stays.
 
