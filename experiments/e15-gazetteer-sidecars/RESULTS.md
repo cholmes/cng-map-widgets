@@ -1251,8 +1251,47 @@ way), so the only thing sensitive to this race is the address ladder. This is
 a real, reproducible gap in `_searchRowsPlain`'s two-wave fallback (it has no
 business answering an address-ladder probe from prominent-only rows, race or
 not) and in `measure.mjs`'s cold-query harness (it never drains the async
-second wave) — filed here as a finding for follow-up, not fixed in this task,
-which is scoped to building and measuring the baseline.
+second wave).
+
+#### Fixed in Task 14b, and re-measured
+
+**The `0/7` figures above measure the bug, not the address matching.** Task
+14b fixed it in `geocoder-core` (commit "address probes wait for range index,
+never answered from prominent"): `_runSearch` now waits for
+`_mainReadyPromise` before running the ladder and re-runs the query against
+the real index, and `_searchRowsPlain` — which only the ladder calls — no
+longer falls back to `_prominentFull` at all. Re-run cold, same corpus, same
+`--runs 3`, same amended collections, nothing else changed
+(`out/prominent-baseline-<catalog>-fixed.jsonl`):
+
+| catalog | address typos | cold (before 14b) | cold (after 14b) | warm | control-d (no prominent, cold) |
+|---|---|---|---|---|---|
+| `stlouis` | 7 | 0/7 | **3/7** | 3/7 | 3/7 |
+| `bexar` | 7 | 0/7 | **3/7** | 3/7 | 3/7 |
+
+Cold now equals warm equals `control-d` on both catalogs, which is the claim
+this section always made and could not previously demonstrate cold. The
+non-address halves are untouched by the fix (15/16 and 10/18, the same
+figures cold and warm, before and after), so the whole-corpus cold typo
+totals move from 15/23 to **18/23** (stlouis) and 10/25 to **13/25** (bexar)
+— entirely from the address rows.
+
+Two things the re-measurement disclosed that the `0/7` run had hidden:
+
+- **The cold cost table below was measuring the bug too.** A cold address
+  query that gave up inside the window also never issued the range reads it
+  should have, which is where "3 requests, depth 2" came from. The corrected
+  figures are in that table.
+- **`measure.mjs`'s cold harness still does not drain the second wave**, and
+  Task 14b deliberately did not change that, because for the *generic*
+  prefix path a prominent-derived first wave is the designed behaviour. One
+  query in the `address` scenario shows it: `100 N Broadway` prefix-matches
+  the POI row `100 N. Broadway (Larson Tower Garage)`, which the prominent
+  subset carries, so the first wave is non-empty, the ladder never runs, and
+  the harness records 1 row where a client listening for `'results'` would
+  get both a moment later (`stlouis/address` 10/11 against `control-d`'s
+  11/11). That is the two-wave contract working and the harness not
+  implementing it — the remaining half of the original finding, still open.
 
 ### Eager bytes held, and what it costs a cold load
 
@@ -1262,25 +1301,35 @@ medians of 3 runs:
 
 | catalog | requests (before → after) | bytes (before → after) | depth (before → after) |
 |---|---|---|---|
-| `stlouis` | 6 → **3** | 996 KiB → **1709 KiB** (+71.6%) | 6 → **2** |
-| `bexar` | 8 → **3** | 901 KiB → **1525 KiB** (+69.3%) | 8 → **2** |
+| `stlouis` | 6 → **7** | 996 KiB → **2533 KiB** (+154%) | 6 → **6** |
+| `bexar` | 8 → **9** | 901 KiB → **2213 KiB** (+146%) | 8 → **8** |
 
-Fewer, shallower requests (most non-address queries now answer straight from
-the in-memory prominent rows, no range read at all) at the cost of more bytes
-per cold load (the whole 1.3–1.6 MB prominent file, whether or not a given
-query needed it) — the identical trade-off Overture already makes at a larger
-scale.
+One more request and the same depth, for roughly 1.5 MB more per cold load:
+the whole 1.3–1.6 MB prominent file is fetched whether or not a given query
+needs it, and on this corpus most queries need the range index anyway — the
+non-address typos that the prominent rows now answer still pay for the main
+index's footer open, and the address typos still range-read on top of it.
+The identical trade-off Overture already makes at a larger scale, with a
+worse ratio here because these prominent subsets are small relative to what
+the corpus asks for.
+
+**These are Task 14b's re-measured figures** (`--fixed` files). The first
+pass reported `6 → 3` / `+71.6%` / depth `6 → 2` for stlouis and `8 → 3` /
+`+69.3%` / depth `8 → 2` for bexar, which was the address-probe bug showing
+up as a cost saving: a cold address query that gave up inside the load window
+also skipped every range read it should have issued. Fewer requests because
+it did less, not because it needed less.
 
 ### Verdict (baseline, not a gated candidate)
 
 This task establishes a measurement floor, not a pass/fail candidate: St.
 Louis and Bexar's non-address typo resolution roughly doubles (50%→94%,
 33%→56%) once the fuzzy fallback has a prominent subset to scan, at the cost
-of ~1.4 MB more per cold load and fewer/shallower requests — and the
-address-ladder path this task's corpus also exercises is unaffected once
-measured without racing the main index's background open. Candidate C (Tasks
-15–16) is compared against these numbers, not against `control-d`'s
-0%-resolution floor.
+of ~1.5 MB more per cold load for one more request at the same depth — and
+the address-ladder path this task's corpus also exercises is unaffected,
+cold or warm, now that Task 14b has stopped its probes being answered from
+the prominent subset. Candidate C (Tasks 15–16) is compared against these
+numbers, not against `control-d`'s 0%-resolution floor.
 
 ## Files
 
@@ -1314,4 +1363,8 @@ out/<catalog>.prominent.collection.json  Task 14: the live collection + that
 out/prominent-baseline-<catalog>.jsonl        Task 14's cold typo matrix per catalog (gitignored)
 out/prominent-baseline-<catalog>-warm.jsonl   Task 14's warm re-run, stlouis/bexar only,
                            isolating the cold-load race from the address ladder (gitignored)
+out/prominent-baseline-<catalog>-fixed.jsonl  Task 14b's cold re-measurement after the
+                           address-probe fix, typo + address scenarios, stlouis/bexar
+                           only (gitignored). Same command as the `-warm` run without
+                           `--warm`, against the same .prominent.collection.json.
 ```
