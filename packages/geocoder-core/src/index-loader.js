@@ -169,12 +169,24 @@ const PLANNING_INDEX_SPEC = 'cng-pqidx/1.0';
  * loader cannot vouch for is recorded as IGNORED, with why, rather than
  * recorded as usable on a guess.
  *
+ * A spec mismatch does NOT stop the search -- it `continue`s past the
+ * candidate, exactly like `indexAssetFor`'s own `if (spec !== undefined &&
+ * spec !== INDEX_ASSET_SPEC) continue;` -- so two `roles: ['index']`
+ * assets bound to the same key (a stale one left behind by a republish,
+ * say) still find the valid one regardless of which comes first in
+ * `collection.assets`. Only when NO bound candidate has a valid spec is
+ * anything reported as ignored, and then it names the FIRST invalid
+ * candidate encountered (declaration order) -- an arbitrary but
+ * deterministic choice among what are, in that case, already-rejected
+ * candidates; nothing downstream reads more than one of them.
+ *
  * @param {[string, Record<string, unknown>][]} assetEntries `Object.entries(collection.assets)`
  * @param {string} dataKey the key (in `collection.assets`) of the asset a sidecar would describe
  * @param {(href: string) => string} resolveHref
  * @returns {{ planningIndex?: { url: string, spec: string }, ignored?: { url: string, reason: string } }}
  */
 function resolvePlanningIndex(assetEntries, dataKey, resolveHref) {
+  let firstInvalid;
   for (const [, asset] of assetEntries) {
     if (!asset || typeof asset !== 'object') continue;
     if (!hasRole(asset, 'index')) continue;
@@ -185,14 +197,16 @@ function resolvePlanningIndex(assetEntries, dataKey, resolveHref) {
     if (spec === PLANNING_INDEX_SPEC) {
       return { planningIndex: { url, spec } };
     }
-    return {
-      ignored: {
-        url,
-        reason: spec === undefined ? 'bound by cng:indexes, but declares no cng:index_spec' : `unsupported cng:index_spec "${spec}"`,
-      },
-    };
+    if (!firstInvalid) {
+      firstInvalid = {
+        ignored: {
+          url,
+          reason: spec === undefined ? 'bound by cng:indexes, but declares no cng:index_spec' : `unsupported cng:index_spec "${spec}"`,
+        },
+      };
+    }
   }
-  return {};
+  return firstInvalid ?? {};
 }
 
 /**

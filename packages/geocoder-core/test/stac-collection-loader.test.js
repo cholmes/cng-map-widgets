@@ -284,6 +284,23 @@ test('an unsupported cng:index_spec is not recorded as a planning_index, but the
   assert.match(m.index.planning_index_ignored.reason, /cng-pqidx\/2\.0/);
 });
 
+test('a spec-mismatched candidate does not shadow a later valid one bound to the same key', () => {
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      // Declaration order matters for this test: the invalid one comes
+      // FIRST, so a loop that returns on first match (rather than
+      // `continue`-ing past it, like extract-core's `indexAssetFor`) would
+      // wrongly report this as ignored and never see the valid second.
+      staleIdx: { href: './names.v1.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': 'cng-pqidx/2.0' },
+      namesIdx: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': 'cng-pqidx/1.0' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.deepEqual(m.index.planning_index, { url: 'https://example.test/catalog/names/names.pqidx.json', spec: 'cng-pqidx/1.0' });
+  assert.equal('planning_index_ignored' in m.index, false, 'a valid candidate elsewhere means nothing is ignored');
+});
+
 test('an index-role asset with no cng:index_spec at all is not assumed compatible', () => {
   const coll = minimalCollection({
     assets: {
