@@ -561,8 +561,15 @@ export function parseRangeName(nameNorm, encoding) {
  * `low % 2 === high % 2`. `'mixed'` means both sides, `'unknown'` means
  * the publisher does not know, and both skip the parity test.
  *
- * A row whose own `low`/`high` disagree on parity is read as mixed
- * regardless of the declaration: the row is evidence about itself.
+ * A row's own `addr_parity` -- `'even'`, `'odd'` or `'mixed'` -- overrules
+ * the Collection-level declaration for that row, in BOTH directions: an
+ * `'even'` row rejects an odd number even under `parity: 'mixed'`, and a
+ * `'mixed'` row accepts either under `parity: 'preserved'`.
+ *
+ * A row whose own `low`/`high` disagree on parity is read as mixed when
+ * nothing else stated a parity: the row is evidence about itself. An
+ * explicit `'even'`/`'odd'` is the publisher's own statement and wins over
+ * that inference.
  * @param {{ low: number, high: number, parity?: string|null }} range
  * @param {number} number
  * @param {string} declaredParity
@@ -573,10 +580,45 @@ export function rangeCovers(range, number, declaredParity = 'preserved') {
   const lo = Math.min(low, high);
   const hi = Math.max(low, high);
   if (number < lo || number > hi) return false;
-  const parity = range.parity ?? declaredParity;
+  const parity = effectiveRangeParity(range, declaredParity);
+  if (parity === 'even') return number % 2 === 0;
+  if (parity === 'odd') return number % 2 !== 0;
   if (parity !== 'preserved') return true;
   if (low % 2 !== high % 2) return true; // the row says it is mixed
   return number % 2 === lo % 2;
+}
+
+/**
+ * Which parity rule is actually in force for one range row: the row's own
+ * `addr_parity` where it states one, otherwise the Collection-level
+ * declaration. Both values are read trimmed and case-folded, so a
+ * publisher's `'EVEN'` or `' odd '` is not a silent no-op. A blank (or
+ * whitespace-only) row value means the row states nothing, and the
+ * Collection declaration applies; an unrecognized NON-empty value means
+ * no parity test.
+ *
+ * A Collection-level `'even'`/`'odd'` -- values the gazetteer extension
+ * defines only at row level -- is honored here rather than silently
+ * ignored: a publisher whose every range is one-sided can say so once.
+ * A row's own `addr_parity` still overrules it.
+ *
+ * Returns one of `'even'`, `'odd'`, `'preserved'` or `'mixed'`, where
+ * `'mixed'` stands for "no parity test" -- which is what `'unknown'`, and
+ * any non-empty value neither level defines, amount to. Narrowing the
+ * vocabulary here is what lets both callers (coverage, and the
+ * interpolation `step`) read the same answer instead of each re-deriving
+ * it.
+ * @param {{ parity?: string|null }} range
+ * @param {string} [declaredParity] the Collection-level `parity`
+ * @returns {'even'|'odd'|'preserved'|'mixed'}
+ */
+export function effectiveRangeParity(range, declaredParity = 'preserved') {
+  const row = typeof range?.parity === 'string' ? range.parity.trim().toLowerCase() : '';
+  if (row === 'even' || row === 'odd') return row;
+  if (row) return 'mixed'; // 'mixed', 'unknown', or anything undefined
+  const declared = typeof declaredParity === 'string' ? declaredParity.trim().toLowerCase() : '';
+  if (declared === 'even' || declared === 'odd') return declared;
+  return declared === 'preserved' ? 'preserved' : 'mixed';
 }
 
 /**
@@ -745,6 +787,40 @@ export function extractPostal(pattern, ...texts) {
     const m = re.exec(text);
     if (m) return m[1] ?? m[0];
   }
+  return null;
+}
+
+/**
+ * A row's own postal code, from the optional `postal_code` column.
+ *
+ * The gazetteer extension (v1.1.0) recommends this column as the
+ * alternative to `gazetteer:postal_pattern`: "The row's postal code as a
+ * column, when the publisher has it. A client that finds this column has
+ * no need of `gazetteer:postal_pattern`, which exists for the far more
+ * common case of a postal code embedded in a formatted `name`." So where
+ * a catalog carries both, **this wins** -- the column is the publisher's
+ * own data, the pattern a regex run over a formatted display string -- and
+ * the pattern stays as the fallback for a row whose column is empty.
+ *
+ * Reading the cell rather than reformatting it is the point: a postal code
+ * is not a number anywhere it has letters or leading zeros, so a string
+ * comes back verbatim (trimmed). A publisher who types the column as
+ * parquet `INT32`/`INT64` hands us a `number`/`BigInt` instead, which is
+ * coerced here, because one `BigInt` anywhere in a `SearchResult` makes
+ * `JSON.stringify` throw (see `toFiniteNumber`'s note in geocoder.js, and
+ * the repo's pitfall 5). Such a column cannot carry `'01234'` at all --
+ * that is the publisher's choice to make, not something to repair here.
+ * Only a positive integer is coerced: `0`, a negative or a fraction is no
+ * postal code anywhere, and coercing one (`'0'`) would also suppress the
+ * `gazetteer:postal_pattern` fallback for that row. Anything else (a
+ * struct, a list, a boolean) is no postal code either.
+ * @param {unknown} value the row's `postal_code` cell
+ * @returns {string | null}
+ */
+export function columnPostal(value) {
+  if (typeof value === 'string') return value.trim() || null;
+  if (typeof value === 'bigint') return value > 0n ? String(value) : null;
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? String(value) : null;
   return null;
 }
 

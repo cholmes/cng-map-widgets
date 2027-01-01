@@ -82,11 +82,13 @@ export {
   parseRangeName,
   parseRangeRow,
   rangeCovers,
+  effectiveRangeParity,
   candidateRangeLows,
   rangeFraction,
   interpolateInBbox,
   interpolatedName,
   extractPostal,
+  columnPostal,
   looksLikeAddress,
 } from './address.js';
 export {
