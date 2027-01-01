@@ -1151,17 +1151,113 @@ export function findCandidateGroups(groups, prefix) {
 export const POPULATION_THRESHOLD = 100_000;
 
 /**
+ * Reorder `order` (an array of group indexes, in SOME current order) by
+ * one tier's score, touching only the positions that have a KNOWN score
+ * for this tier -- every position whose score is `null` is left exactly
+ * where it is, read or written by nothing below.
+ *
+ * This replaces a code-review finding (task 11, fix round 1): the first
+ * shipped version of `selectCandidateGroups` used a single pairwise
+ * comparator that "skipped" a tier whenever either side was unknown and
+ * fell through to the next tier -- which is NOT a transitive (valid)
+ * ordering relation once known and unknown values interleave. Three
+ * candidates A (known, bad), B (unknown), C (known, good), in that name
+ * order, produced a 3-cycle under that comparator (`A before B`, `B
+ * before C`, but `C before A` once both sides are known) -- `Array.sort`'s
+ * result for an inconsistent comparator is unspecified by the language
+ * (engine- and array-size-dependent), and the shipped bug demonstrably
+ * dropped the single BEST-bounded candidate while keeping the WORST one.
+ *
+ * The fix here does no pairwise comparison across known/unknown at all:
+ * it collects the POSITIONS that have a known score, in their current
+ * relative order; sorts the VALUES at exactly those positions ascending
+ * by score (a plain real-number sort, always a valid total order, with
+ * ties broken by current relative order -- i.e. stable); and writes them
+ * back into the SAME positions, in that sorted sequence. A position with
+ * an unknown score for this tier is never touched, so it can never be
+ * "pushed" anywhere by a tier that has nothing to say about it -- it
+ * keeps exactly the position the previous (less significant) tier, or
+ * the base name order, already gave it.
+ *
+ * Applying tiers in order from LEAST to MOST significant, each as one
+ * call to this function on the previous tier's output, gives the
+ * standard stable multi-key sort (radix-sort) guarantee: the final order
+ * is determined primarily by the LAST (most significant) tier applied,
+ * with every earlier tier -- and, at the base, name order -- deciding
+ * ties the later tiers had nothing to say about. The whole composition is
+ * then a pure function of `(groups, candidates, bounds, viewport)`, never
+ * of whatever order the caller's `candidates` array happened to arrive
+ * in (also a reviewer finding: the buggy comparator produced three
+ * different answers for three permutations of the same candidate set).
+ * @param {number[]} order
+ * @param {(groupIdx: number) => number|null} scoreOf lower is better; `null` = unknown (tier skipped for this element)
+ * @returns {number[]} a new array; `order` is not mutated
+ */
+function applyTier(order, scoreOf) {
+  const knownPositions = [];
+  const knownEntries = [];
+  order.forEach((groupIdx, pos) => {
+    const score = scoreOf(groupIdx);
+    if (score !== null) {
+      knownPositions.push(pos);
+      knownEntries.push({ groupIdx, score, i: knownEntries.length }); // `i`: current relative order, for a stable tie-break
+    }
+  });
+  if (knownEntries.length < 2) return order.slice(); // nothing this tier could possibly reorder
+  const sorted = knownEntries.slice().sort((a, b) => a.score - b.score || a.i - b.i);
+  const result = order.slice();
+  knownPositions.forEach((pos, i) => {
+    result[pos] = sorted[i].groupIdx;
+  });
+  return result;
+}
+
+/**
+ * `selectCandidateGroups`'s fill-order, over a set of candidates (already
+ * in their canonical name-order base): `minLevel` ascending, then the
+ * population-threshold flag (a group that might hold a place at or above
+ * `POPULATION_THRESHOLD` ranks first), then viewport bbox overlap (only
+ * when a `viewport` was passed), then name order -- applied as three
+ * `applyTier` passes, least significant (viewport) first, most
+ * significant (minLevel) last, per that function's own doc comment on
+ * why this ordering of passes is what makes the whole thing transitive.
+ * @param {number[]} order group indexes, already in name order
+ * @param {{ minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (import('@cngeo/spec').BBox|null)[] }} bounds
+ * @param {import('@cngeo/spec').BBox} [viewport]
+ * @returns {number[]}
+ */
+function rankByBounds(order, bounds, viewport) {
+  let result = applyTier(order, (idx) => {
+    if (!viewport) return null; // no viewport given: this tier has nothing to say about anyone
+    const box = bounds.bbox?.[idx] ?? null;
+    if (!box) return null;
+    return bboxesIntersect(viewport, box) ? 0 : 1;
+  });
+  result = applyTier(result, (idx) => {
+    const pop = bounds.maxPopulation?.[idx] ?? null;
+    if (pop === null) return null;
+    return pop >= POPULATION_THRESHOLD ? 0 : 1;
+  });
+  result = applyTier(result, (idx) => bounds.minLevel?.[idx] ?? null);
+  return result;
+}
+
+/**
  * Order (and, under truncation, membership) for `searchRangeIndex`'s
  * candidate-group fetch, by bound score rather than blind name order
  * (design doc's resolution 3; task 11, "bounded selection in the
  * client"). Pure and handle-free, so it is unit-testable with synthetic
- * groups -- the only state it touches is `groups`/`candidates` themselves.
+ * groups -- the only state it touches is `groups`/`candidates` themselves,
+ * and always starts from `candidates` re-sorted to name order, so the
+ * result never depends on what order the caller's `candidates` array
+ * happened to arrive in.
  *
  * @param {readonly { min: string, max: string }[]} groups every group on
  *   the handle, indexed by group ordinal -- `bounds`' arrays use the same
  *   indexing.
  * @param {readonly number[]} candidates the group indexes
- *   `findCandidateGroups` returned for this query (already ascending).
+ *   `findCandidateGroups` returned for this query (already ascending, but
+ *   not relied on -- see above).
  * @param {{
  *   cap?: number,
  *   queryNorm?: string,
@@ -1172,112 +1268,67 @@ export const POPULATION_THRESHOLD = 100_000;
  *   `searchRangeIndex` should fetch them in, and (under truncation) the
  *   membership it should fetch at all.
  *
- * Three rules, exactly (design doc's resolution 3):
+ * Per the design doc's resolution 3 text verbatim ("when candidates ≤ cap,
+ * B changes read order only and the final set must be identical") rather
+ * than the brief's own headline paraphrase of it (coordinator ruling,
+ * task 11 fix round 1):
  *
- *  (a) `candidates.length <= cap` -- nothing is ever left unread, so the
- *      final SET cannot change. Returned in name order (ascending group
- *      index, which is what `candidates` already is): bounds reorder a
- *      truncated read's first wave, never an untruncated one's set or
- *      order.
+ *  (a) `candidates.length <= cap`, `bounds == null` -- name order,
+ *      verbatim (the identity-constraint path: untouched by this task).
+ *  (a') `candidates.length <= cap`, `bounds` given -- the exact same SET
+ *      as `candidates`, but reordered by bound score (exact-match groups
+ *      first, then the rest ranked -- see (b) below): nothing is dropped,
+ *      but a better-bounded group can land earlier in the read sequence,
+ *      which is what lets it reach `_searchRangeRowsFirstWave`'s first
+ *      wave sooner even on a query that never truncates.
  *  (b) truncated, `bounds` given -- every group whose `[min, max]` could
  *      contain `queryNorm` ITSELF (not just the prefix range
  *      `findCandidateGroups` matched on) is always kept, however many
  *      there are: an exact-match group might be the one answer this query
  *      has, and no bound score is worth dropping it for. The remaining
  *      `cap` slots (clamped at zero once exact matches alone meet or
- *      exceed it) are filled from the rest, ordered by `compareByBounds`
- *      below.
+ *      exceed it) are filled from the rest, ranked by `rankByBounds`.
  *  (c) truncated, `bounds == null` -- today's behavior, verbatim: the
- *      first `cap` candidates, in the name order they already arrive in.
+ *      first `cap` candidates, in name order.
  *
  * An unknown bound (`null`, or the whole `bounds` argument absent for a
- * tier -- `bounds.maxPopulation` itself missing counts as every entry
- * unknown) is never treated as the WORST value at its own tier: a group
- * `selectCandidateGroups` cannot rank on minLevel, say, is not thereby
- * sorted behind every group it CAN rank on that tier -- the comparison is
- * skipped and the next tiebreak decides, all the way down to name order.
- * That is what keeps an unknown-bound group from being starved: it is
- * never penalized for what this function does not know, only left to the
- * next, and ultimately the oldest, tiebreak.
+ * tier) is never treated as the WORST value at its own tier: see
+ * `applyTier`'s doc comment for how that is made transitive rather than
+ * merely asserted.
  */
 export function selectCandidateGroups(groups, candidates, options = {}) {
   const { cap, queryNorm, bounds = null, viewport } = options;
   if (!Array.isArray(candidates) || candidates.length === 0) return [];
 
-  // Rule (a): every candidate will be read, so the set -- and, per the
-  // brief, the order -- is exactly `candidates`, in name order. In normal
-  // use `candidates` (from `findCandidateGroups`) already arrives ascending,
-  // so this `.sort()` is a no-op; it is here so the CONTRACT -- "name
-  // order", not "whatever order the caller happened to hand in" -- holds
-  // even for a caller (a test, say) that passes an unsorted list.
   const byIndexAscending = (a, b) => a - b;
-  if (typeof cap !== 'number' || candidates.length <= cap) {
-    return candidates.slice().sort(byIndexAscending);
-  }
+  // The canonical base: name order, regardless of what order `candidates`
+  // itself arrived in.
+  const base = candidates.slice().sort(byIndexAscending);
+  const truncated = typeof cap === 'number' && candidates.length > cap;
 
-  // Rule (c): no bound source -- the cap alone decides, first `cap`
-  // candidates, in name order. Byte-identical to the truncation this
-  // function replaced.
   if (bounds == null) {
-    return candidates.slice().sort(byIndexAscending).slice(0, cap);
+    // Rules (a) / (c): no bound source -- name order, sliced to `cap`
+    // only when truncated. Byte-identical to the truncation this
+    // function replaced.
+    return truncated ? base.slice(0, cap) : base;
   }
 
-  // Rule (b): split into "could be the exact answer" and "everything
-  // else", per `queryNorm`'s own binary-search containment -- NOT the
-  // (wider) prefix range `candidates` was already filtered to.
+  // Split into "could be the exact answer" and "everything else", per
+  // `queryNorm`'s own binary-search containment -- NOT the (wider)
+  // prefix range `candidates` was already filtered to.
   const exact = [];
   const rest = [];
   const hasQueryNorm = typeof queryNorm === 'string';
-  for (const idx of candidates) {
+  for (const idx of base) {
     const g = groups[idx];
     if (hasQueryNorm && g && g.min <= queryNorm && queryNorm <= g.max) exact.push(idx);
     else rest.push(idx);
   }
-  exact.sort(byIndexAscending);
-  // `rest`'s bound-score ordering (below) breaks its own ties by name
-  // order already, so no separate sort is needed here first.
-  rest.sort((a, b) => compareByBounds(a, b, bounds, viewport));
+  const rankedRest = rankByBounds(rest, bounds, viewport);
 
-  const remainingSlots = Math.max(0, cap - exact.length);
-  return [...exact, ...rest.slice(0, remainingSlots)];
-}
-
-/**
- * `selectCandidateGroups`'s fill-order comparator: `minLevel` ascending,
- * then the population-threshold flag descending (a group that might hold
- * a place at or above `POPULATION_THRESHOLD` first), then viewport overlap
- * descending when a viewport was passed, then name order (ascending group
- * index) -- the same order the design doc's resolution 3 states, applied
- * one tier at a time, each tier skipped (not lost -- the next tier still
- * runs) whenever either side's bound at that tier is unknown.
- * @param {number} a @param {number} b
- * @param {{ minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (import('@cngeo/spec').BBox|null)[] }} bounds
- * @param {import('@cngeo/spec').BBox} [viewport]
- */
-function compareByBounds(a, b, bounds, viewport) {
-  const aLevel = bounds.minLevel?.[a] ?? null;
-  const bLevel = bounds.minLevel?.[b] ?? null;
-  if (aLevel !== null && bLevel !== null && aLevel !== bLevel) return aLevel - bLevel;
-
-  const aPop = bounds.maxPopulation?.[a] ?? null;
-  const bPop = bounds.maxPopulation?.[b] ?? null;
-  if (aPop !== null && bPop !== null) {
-    const aFlag = aPop >= POPULATION_THRESHOLD;
-    const bFlag = bPop >= POPULATION_THRESHOLD;
-    if (aFlag !== bFlag) return aFlag ? -1 : 1;
-  }
-
-  if (viewport) {
-    const aBox = bounds.bbox?.[a] ?? null;
-    const bBox = bounds.bbox?.[b] ?? null;
-    if (aBox && bBox) {
-      const aOverlap = bboxesIntersect(viewport, aBox);
-      const bOverlap = bboxesIntersect(viewport, bBox);
-      if (aOverlap !== bOverlap) return aOverlap ? -1 : 1;
-    }
-  }
-
-  return a - b; // name order -- the oldest, always-decisive tiebreak.
+  if (!truncated) return [...exact, ...rankedRest]; // rule (a'): same set as `candidates`, reordered
+  const remainingSlots = Math.max(0, cap - exact.length); // rule (b)
+  return [...exact, ...rankedRest.slice(0, remainingSlots)];
 }
 
 /**

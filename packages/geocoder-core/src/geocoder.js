@@ -1620,18 +1620,24 @@ export class Geocoder {
    * wave (`_scheduleRangeCompletionWave`) that fills in the rest.
    *
    * Task 11, "bounded selection in the client": which candidate groups get
-   * read under truncation is no longer blind name order. `selectCandidateGroups`
-   * (index-loader.js) decides both the read order and, when the candidate
-   * count exceeds `RANGE_MAX_CANDIDATE_GROUPS`, the membership -- exact-match
-   * groups first, however many there are, then the rest ranked by
-   * `footerLevelBounds`' `minLevel` (the one bound source wired so far;
-   * `maxPopulation`/`bbox` stay `undefined` on `bounds` until a sidecar
-   * declares `computed_statistics`, task 12) and, when `options.viewport` is
-   * given, bbox overlap. With no usable footer bound (`footerLevelBounds`
-   * returns `null` for every handle in this package's own tests, and for
-   * any catalog whose footer happens not to carry `level` statistics), this
-   * reduces to the cap-only slice `searchRangeIndex` always did --
-   * `selectCandidateGroups`'s rule (c).
+   * read, and in what order, is no longer blind name order.
+   * `selectCandidateGroups` (index-loader.js) decides both the read order
+   * and, when the candidate count exceeds `RANGE_MAX_CANDIDATE_GROUPS`,
+   * the membership -- exact-match groups first, however many there are,
+   * then the rest ranked by `footerLevelBounds`' `minLevel` (the one bound
+   * source wired so far; `maxPopulation`/`bbox` stay `undefined` on
+   * `bounds` until a sidecar declares `computed_statistics`, task 12) and,
+   * when `options.viewport` is given, bbox overlap. Per the design doc's
+   * resolution 3 ("when candidates <= cap, B changes read order only"),
+   * a bound source reorders the read sequence EVEN BELOW the cap -- so a
+   * better-bounded group can land in this very first wave sooner, with
+   * the same final row set either way; only with no usable bound at all
+   * does this reduce to blind name order (`selectCandidateGroups`'s rules
+   * (a)/(c)). With no usable footer bound (`footerLevelBounds` returns
+   * `null` for every handle in this package's own tests, and for any
+   * catalog whose footer happens not to carry `level` statistics), both
+   * below and above the cap reduce to exactly what `searchRangeIndex`
+   * always did.
    * @param {string} queryNorm
    * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    * @returns {Promise<object[]>}

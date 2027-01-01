@@ -1179,14 +1179,40 @@ function makeGroups(n) {
   });
 }
 
-test('selectCandidateGroups: candidates.length <= cap returns the identical set, in name order, even with bounds given', () => {
+test('selectCandidateGroups: candidates.length <= cap, bounds == null -- the identical set, in name order (the identity-constraint path)', () => {
   const groups = makeGroups(5);
-  // Deliberately unsorted, and with a bound score that would reorder
-  // everything if rule (a) did not short-circuit before ever looking at it.
-  const candidates = [4, 1, 3];
+  const candidates = [4, 1, 3]; // deliberately unsorted
+  const result = selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'g003', bounds: null });
+  assert.deepEqual(result, [1, 3, 4], 'untruncated, no bound source: name order, verbatim');
+});
+
+// --- Fix round 1, Important #1 ---------------------------------------------
+//
+// Coordinator ruling: the design doc's resolution 3 text itself ("when
+// candidates <= cap, B changes read ORDER only and the final set must be
+// identical") is binding over the brief's own paraphrase of it. So an
+// untruncated query with a BOUND SOURCE must still reorder the read
+// sequence by bound score -- same SET as `candidates`, just not
+// necessarily name order -- which is what lets a better-bounded group
+// land in `_searchRangeRowsFirstWave`'s first wave sooner even when
+// nothing is ever dropped.
+
+test('selectCandidateGroups: candidates.length <= cap, bounds given -- the identical SET, reordered by bound score', () => {
+  const groups = makeGroups(5);
+  const candidates = [4, 1, 3]; // deliberately unsorted -- see the order-independence test below too
+  const bounds = { minLevel: [9, 9, 9, 0, 9] }; // group 3 is the one low-level group among the candidates
+  const result = selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'zzz', bounds });
+
+  assert.deepEqual(result.slice().sort((a, b) => a - b), [1, 3, 4], 'the SET is untouched: nothing was dropped or added');
+  assert.deepEqual(result, [3, 1, 4], 'but the ORDER is bound-score, not name order: group 3 (minLevel 0) reads first');
+});
+
+test('selectCandidateGroups: the untruncated+bounds case is independent of the input candidates array order', () => {
+  const groups = makeGroups(5);
   const bounds = { minLevel: [9, 9, 9, 0, 9] };
-  const result = selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'g003', bounds, viewport: [-10, -10, 10, 10] });
-  assert.deepEqual(result, [1, 3, 4], 'untruncated: the same set candidates names, in name order -- never bound-reordered');
+  const orderings = [[1, 3, 4], [4, 1, 3], [3, 4, 1], [4, 3, 1]];
+  const results = orderings.map((candidates) => selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'zzz', bounds }));
+  for (const r of results) assert.deepEqual(r, results[0], 'every permutation of the same candidate set must produce the identical result');
 });
 
 test('selectCandidateGroups: truncated, bounds == null -- first `cap` candidates in name order, byte-identical to before this task', () => {
@@ -1218,6 +1244,27 @@ test('selectCandidateGroups: truncated, bounds given -- every exact-match group 
   assert.equal(result.length, 10, 'capped at 10 overall');
   assert.ok(result.includes(14) && result.includes(15), 'both exact-match groups survive truncation');
   assert.deepEqual(result.slice(0, 2), [14, 15], 'exact matches are read first, in name order');
+});
+
+// --- Fix round 1, Important #2 ---------------------------------------------
+//
+// Review's own sharpest edge case, explicitly called out as untested: a
+// cap SMALLER than the exact-match count alone. Rule (b) must return every
+// exact match regardless -- the result can legitimately be LONGER than
+// `cap`, and the caller (`searchRangeIndex`, via `options.order`) must
+// still report `truncated` correctly against it (covered separately,
+// below, by the `searchRangeIndex` tests).
+
+test('selectCandidateGroups: the exact-match set ALONE exceeding cap returns every exact match, nothing more', () => {
+  const groups = makeGroups(5);
+  groups[1] = { min: 'g001', max: 'g001b' };
+  groups[2] = { min: 'g001b', max: 'g002' }; // both straddle 'g001b', same device as the test above
+  const candidates = [0, 1, 2, 3, 4];
+  const bounds = { minLevel: [0, 9, 9, 0, 0] }; // even the non-exact candidates would score better than the exact ones here
+
+  const result = selectCandidateGroups(groups, candidates, { cap: 1, queryNorm: 'g001b', bounds });
+
+  assert.deepEqual(result, [1, 2], 'both exact matches, and ONLY them -- length 2 over a cap of 1');
 });
 
 test('selectCandidateGroups: fill order prefers lower minLevel', () => {
@@ -1273,6 +1320,34 @@ test('selectCandidateGroups: an unknown bound is never starved -- it is skipped,
   const minLevel = [null, 5, 0];
   const result = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { minLevel } });
   assert.deepEqual(result, [0, 2], 'the unknown-bound group (0) is kept, and even ranks ahead of the known-good one (2)');
+});
+
+// --- Fix round 1, Critical #1 -----------------------------------------------
+//
+// The review's own reproduction: A (known, bad=2), B (unknown), C (known,
+// good=0), in that name order. The shipped (buggy) pairwise comparator
+// returned [A, B] for cap=2 -- dropping C, the single BEST-bounded
+// candidate, while keeping A, the single WORST. It also returned three
+// different answers for three permutations of the same candidate set,
+// because an inconsistent comparator's result under `Array.sort` is
+// engine- and order-dependent. Both are pinned here against the fix.
+
+test('selectCandidateGroups: CRITICAL FIX -- a known-bad/unknown/known-good pattern no longer drops the best-bounded group', () => {
+  const groups = makeGroups(3); // A=0, B=1, C=2, in name order
+  const candidates = [0, 1, 2];
+  const minLevel = [2, null, 0]; // A bad, B unknown, C good
+  const result = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { minLevel } });
+
+  assert.ok(result.includes(2), 'C -- the single best-bounded candidate -- must never be dropped in favor of the worst one');
+  assert.equal(result.length, 2);
+});
+
+test('selectCandidateGroups: CRITICAL FIX -- the same candidate set produces the same result under every permutation of the input array', () => {
+  const groups = makeGroups(3);
+  const minLevel = [2, null, 0];
+  const orderings = [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 1, 0], [2, 0, 1], [0, 2, 1]];
+  const results = orderings.map((candidates) => selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { minLevel } }));
+  for (const r of results) assert.deepEqual(r, results[0], 'a valid ordering relation cannot depend on the caller\'s input array order');
 });
 
 test('selectCandidateGroups: candidates === [] returns []', () => {
