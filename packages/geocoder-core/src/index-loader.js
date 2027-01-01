@@ -6,7 +6,7 @@
 // range-request path (footer-only, then range-read matching row groups).
 // `auto` picks between them per design doc §3.2 / §6.3 item 8.
 
-import { CngError, parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError } from '@cngeo/spec';
+import { CngError, parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError, bboxesIntersect } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { CONTRACT_COLUMNS } from './types.js';
@@ -1143,6 +1143,187 @@ export function findCandidateGroups(groups, prefix) {
 }
 
 /**
+ * Any group whose `maxPopulation` bound is at least this ranks above one
+ * without, in `selectCandidateGroups`'s second tiebreak (design doc's
+ * resolution 3) -- a coarse "this group might hold a big place" flag, not
+ * a ranking score.
+ */
+export const POPULATION_THRESHOLD = 100_000;
+
+/**
+ * Order (and, under truncation, membership) for `searchRangeIndex`'s
+ * candidate-group fetch, by bound score rather than blind name order
+ * (design doc's resolution 3; task 11, "bounded selection in the
+ * client"). Pure and handle-free, so it is unit-testable with synthetic
+ * groups -- the only state it touches is `groups`/`candidates` themselves.
+ *
+ * @param {readonly { min: string, max: string }[]} groups every group on
+ *   the handle, indexed by group ordinal -- `bounds`' arrays use the same
+ *   indexing.
+ * @param {readonly number[]} candidates the group indexes
+ *   `findCandidateGroups` returned for this query (already ascending).
+ * @param {{
+ *   cap?: number,
+ *   queryNorm?: string,
+ *   bounds?: { minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (import('@cngeo/spec').BBox|null)[] } | null,
+ *   viewport?: import('@cngeo/spec').BBox,
+ * }} [options]
+ * @returns {number[]} group indexes, in READ order -- the order
+ *   `searchRangeIndex` should fetch them in, and (under truncation) the
+ *   membership it should fetch at all.
+ *
+ * Three rules, exactly (design doc's resolution 3):
+ *
+ *  (a) `candidates.length <= cap` -- nothing is ever left unread, so the
+ *      final SET cannot change. Returned in name order (ascending group
+ *      index, which is what `candidates` already is): bounds reorder a
+ *      truncated read's first wave, never an untruncated one's set or
+ *      order.
+ *  (b) truncated, `bounds` given -- every group whose `[min, max]` could
+ *      contain `queryNorm` ITSELF (not just the prefix range
+ *      `findCandidateGroups` matched on) is always kept, however many
+ *      there are: an exact-match group might be the one answer this query
+ *      has, and no bound score is worth dropping it for. The remaining
+ *      `cap` slots (clamped at zero once exact matches alone meet or
+ *      exceed it) are filled from the rest, ordered by `compareByBounds`
+ *      below.
+ *  (c) truncated, `bounds == null` -- today's behavior, verbatim: the
+ *      first `cap` candidates, in the name order they already arrive in.
+ *
+ * An unknown bound (`null`, or the whole `bounds` argument absent for a
+ * tier -- `bounds.maxPopulation` itself missing counts as every entry
+ * unknown) is never treated as the WORST value at its own tier: a group
+ * `selectCandidateGroups` cannot rank on minLevel, say, is not thereby
+ * sorted behind every group it CAN rank on that tier -- the comparison is
+ * skipped and the next tiebreak decides, all the way down to name order.
+ * That is what keeps an unknown-bound group from being starved: it is
+ * never penalized for what this function does not know, only left to the
+ * next, and ultimately the oldest, tiebreak.
+ */
+export function selectCandidateGroups(groups, candidates, options = {}) {
+  const { cap, queryNorm, bounds = null, viewport } = options;
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+
+  // Rule (a): every candidate will be read, so the set -- and, per the
+  // brief, the order -- is exactly `candidates`, in name order. In normal
+  // use `candidates` (from `findCandidateGroups`) already arrives ascending,
+  // so this `.sort()` is a no-op; it is here so the CONTRACT -- "name
+  // order", not "whatever order the caller happened to hand in" -- holds
+  // even for a caller (a test, say) that passes an unsorted list.
+  const byIndexAscending = (a, b) => a - b;
+  if (typeof cap !== 'number' || candidates.length <= cap) {
+    return candidates.slice().sort(byIndexAscending);
+  }
+
+  // Rule (c): no bound source -- the cap alone decides, first `cap`
+  // candidates, in name order. Byte-identical to the truncation this
+  // function replaced.
+  if (bounds == null) {
+    return candidates.slice().sort(byIndexAscending).slice(0, cap);
+  }
+
+  // Rule (b): split into "could be the exact answer" and "everything
+  // else", per `queryNorm`'s own binary-search containment -- NOT the
+  // (wider) prefix range `candidates` was already filtered to.
+  const exact = [];
+  const rest = [];
+  const hasQueryNorm = typeof queryNorm === 'string';
+  for (const idx of candidates) {
+    const g = groups[idx];
+    if (hasQueryNorm && g && g.min <= queryNorm && queryNorm <= g.max) exact.push(idx);
+    else rest.push(idx);
+  }
+  exact.sort(byIndexAscending);
+  // `rest`'s bound-score ordering (below) breaks its own ties by name
+  // order already, so no separate sort is needed here first.
+  rest.sort((a, b) => compareByBounds(a, b, bounds, viewport));
+
+  const remainingSlots = Math.max(0, cap - exact.length);
+  return [...exact, ...rest.slice(0, remainingSlots)];
+}
+
+/**
+ * `selectCandidateGroups`'s fill-order comparator: `minLevel` ascending,
+ * then the population-threshold flag descending (a group that might hold
+ * a place at or above `POPULATION_THRESHOLD` first), then viewport overlap
+ * descending when a viewport was passed, then name order (ascending group
+ * index) -- the same order the design doc's resolution 3 states, applied
+ * one tier at a time, each tier skipped (not lost -- the next tier still
+ * runs) whenever either side's bound at that tier is unknown.
+ * @param {number} a @param {number} b
+ * @param {{ minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (import('@cngeo/spec').BBox|null)[] }} bounds
+ * @param {import('@cngeo/spec').BBox} [viewport]
+ */
+function compareByBounds(a, b, bounds, viewport) {
+  const aLevel = bounds.minLevel?.[a] ?? null;
+  const bLevel = bounds.minLevel?.[b] ?? null;
+  if (aLevel !== null && bLevel !== null && aLevel !== bLevel) return aLevel - bLevel;
+
+  const aPop = bounds.maxPopulation?.[a] ?? null;
+  const bPop = bounds.maxPopulation?.[b] ?? null;
+  if (aPop !== null && bPop !== null) {
+    const aFlag = aPop >= POPULATION_THRESHOLD;
+    const bFlag = bPop >= POPULATION_THRESHOLD;
+    if (aFlag !== bFlag) return aFlag ? -1 : 1;
+  }
+
+  if (viewport) {
+    const aBox = bounds.bbox?.[a] ?? null;
+    const bBox = bounds.bbox?.[b] ?? null;
+    if (aBox && bBox) {
+      const aOverlap = bboxesIntersect(viewport, aBox);
+      const bOverlap = bboxesIntersect(viewport, bBox);
+      if (aOverlap !== bOverlap) return aOverlap ? -1 : 1;
+    }
+  }
+
+  return a - b; // name order -- the oldest, always-decisive tiebreak.
+}
+
+/**
+ * Per-row-group `level` bounds read straight off already-fetched footer
+ * metadata (task 11's one real bound source; task 12 adds the sidecar's
+ * `computed_statistics`) -- free, since `openRangeIndex` always fetches
+ * this footer (or its sidecar stand-in, `metadataFromIndex`) anyway, never
+ * an extra request.
+ *
+ * Measured live (2027-01-01) against the published geoBoundaries names
+ * index: the footer DOES carry per-row-group `level` statistics (both
+ * `hyparquet-writer`'s and, apparently, whatever DuckDB build produced
+ * that catalog default to writing them) -- coarse (the index sorts by
+ * `name_norm`, not `level`, so `min_value` only ever came back `0` or `2`
+ * across that file's 35 groups) but real: it does separate "this group
+ * has an ADM0/1 row" from "every row here is ADM2". Whether a given
+ * catalog's footer carries it at all is NOT assumed -- this returns
+ * `null` rather than a bound source it cannot vouch for.
+ *
+ * @param {{ metadata?: { row_groups?: readonly object[] }, groups?: readonly object[] }} handle
+ * @returns {{ minLevel: (number|null)[] } | null} `null` when no group on
+ *   the handle has a decodable `level` minimum at all (full-load handles,
+ *   hand-built test handles, and any sidecar-planned handle whose document
+ *   declared no `level` statistics all land here) -- never an array of
+ *   every entry `null`, which would be a bound source with nothing to say
+ *   dressed up as one.
+ */
+export function footerLevelBounds(handle) {
+  const rowGroups = handle?.metadata?.row_groups;
+  const groups = handle?.groups;
+  if (!Array.isArray(rowGroups) || !Array.isArray(groups) || rowGroups.length !== groups.length) return null;
+
+  let any = false;
+  const minLevel = rowGroups.map((rg) => {
+    const col = Array.isArray(rg?.columns) ? rg.columns.find((c) => c.meta_data?.path_in_schema?.join('.') === 'level') : undefined;
+    const raw = col?.meta_data?.statistics?.min_value;
+    if (raw === undefined || raw === null) return null;
+    const n = typeof raw === 'bigint' ? Number(raw) : raw;
+    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+    any = true;
+    return n;
+  });
+  return any ? { minLevel } : null;
+}
+
+/**
  * Read one row group whole, projected onto the canonical schema.
  *
  * `searchRangeIndex` above answers "which rows start with this prefix",
@@ -1309,17 +1490,42 @@ export const DEFAULT_GROUP_CACHE_SIZE = Math.max(DEFAULT_RANGE_MAX_CANDIDATE_GRO
  * partial answer and stream in the rest -- see `geocoder.js`'s
  * `_searchRangeRowsFirstWave`/`_scheduleRangeCompletionWave`.
  *
+ * `options.order` (task 11, "bounded selection in the client"), when
+ * given, REPLACES both the cap-and-truncate step above and the read
+ * order, wholesale: it is taken as the caller's own already-decided group
+ * indexes, in the order they should be fetched -- normally
+ * `selectCandidateGroups`'s own return value, computed against this same
+ * query's `findCandidateGroups` result. `maxGroups` is then not consulted
+ * at all (the caller's `order` already reflects whatever cap it applied,
+ * and `selectCandidateGroups`'s rule (b) can legitimately hand back MORE
+ * than a cap when every one of them is an exact-match group, so clamping
+ * here again would be wrong). `truncated` is recomputed against it
+ * (`order.length < allCandidates.length`) rather than reused from
+ * whatever cap decision produced `order` -- this function's own honesty
+ * about whether every candidate group was read, independent of how the
+ * order was chosen. `options.onBatch`'s batches fire as each group's OWN
+ * read completes, same as always: `order` changes which groups are read
+ * and in what sequence they are STARTED, not the fact that concurrent
+ * reads can finish out of that sequence.
+ *
  * @param {ReturnType<typeof openRangeIndex> extends Promise<infer T> ? T : never} handle
  * @param {string} prefix
- * @param {{ concurrency?: number, maxGroups?: number, onBatch?: (rowsSoFar: object[], info: { completed: number, total: number, truncated: boolean }) => void }} [options]
+ * @param {{ concurrency?: number, maxGroups?: number, order?: number[], onBatch?: (rowsSoFar: object[], info: { completed: number, total: number, truncated: boolean }) => void }} [options]
  */
 export async function searchRangeIndex(handle, prefix, options = {}) {
   const concurrency = options.concurrency ?? DEFAULT_RANGE_GROUP_CONCURRENCY;
   const maxGroups = options.maxGroups ?? DEFAULT_RANGE_MAX_CANDIDATE_GROUPS;
 
   const allCandidates = findCandidateGroups(handle.groups, prefix);
-  const truncated = allCandidates.length > maxGroups;
-  const candidateIdx = truncated ? allCandidates.slice(0, maxGroups) : allCandidates;
+  let truncated;
+  let candidateIdx;
+  if (Array.isArray(options.order)) {
+    candidateIdx = options.order;
+    truncated = candidateIdx.length < allCandidates.length;
+  } else {
+    truncated = allCandidates.length > maxGroups;
+    candidateIdx = truncated ? allCandidates.slice(0, maxGroups) : allCandidates;
+  }
 
   let allRows = [];
   let completed = 0;

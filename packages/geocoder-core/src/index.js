@@ -53,6 +53,9 @@ export {
 export {
   prefixRange,
   findCandidateGroups,
+  selectCandidateGroups,
+  footerLevelBounds,
+  POPULATION_THRESHOLD,
   searchRangeIndex,
   readRangeGroup,
   createGroupCache,

@@ -9,6 +9,9 @@ import {
   searchRangeIndex,
   readRangeGroup,
   createGroupCache,
+  selectCandidateGroups,
+  footerLevelBounds,
+  POPULATION_THRESHOLD,
   DEFAULT_GROUP_CACHE_SIZE,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
 } from '../src/index-loader.js';
@@ -1155,3 +1158,214 @@ test('Geocoder#search(): a superseded range-mode search whose read FAILS still r
   assert.deepEqual(await superseded, [], 'a superseded search resolves to [] even when its own read rejected');
   assert.ok((await winner).length > 0);
 });
+
+// --- Task 11, "bounded selection in the client" ----------------------------
+//
+// `searchRangeIndex`'s truncation used to be blind: the first `maxGroups`
+// candidate groups, in name order, full stop. `selectCandidateGroups`
+// (design doc's resolution 3) is the pure function that now decides both the
+// read ORDER and, once truncated, the MEMBERSHIP -- every exact-match group
+// first however many there are, then the rest ranked by bound score. It
+// touches nothing but `groups`/`candidates` themselves, so these tests build
+// synthetic groups rather than a real parquet handle.
+
+/** `n` single-point groups `g000`..`g0(n-1)`, ascending, each a group whose
+ *  `[min, max]` is exactly one `name_norm` value -- the simplest fixture
+ *  that still lets an "exact match" test mean something. */
+function makeGroups(n) {
+  return Array.from({ length: n }, (_, i) => {
+    const key = `g${String(i).padStart(3, '0')}`;
+    return { min: key, max: key };
+  });
+}
+
+test('selectCandidateGroups: candidates.length <= cap returns the identical set, in name order, even with bounds given', () => {
+  const groups = makeGroups(5);
+  // Deliberately unsorted, and with a bound score that would reorder
+  // everything if rule (a) did not short-circuit before ever looking at it.
+  const candidates = [4, 1, 3];
+  const bounds = { minLevel: [9, 9, 9, 0, 9] };
+  const result = selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'g003', bounds, viewport: [-10, -10, 10, 10] });
+  assert.deepEqual(result, [1, 3, 4], 'untruncated: the same set candidates names, in name order -- never bound-reordered');
+});
+
+test('selectCandidateGroups: truncated, bounds == null -- first `cap` candidates in name order, byte-identical to before this task', () => {
+  const groups = makeGroups(30);
+  const candidates = Array.from({ length: 30 }, (_, i) => i);
+  for (const cap of [1, 5, 24, 29]) {
+    assert.deepEqual(
+      selectCandidateGroups(groups, candidates, { cap, queryNorm: 'g015', bounds: null }),
+      candidates.slice(0, cap),
+      `cap=${cap}`,
+    );
+  }
+});
+
+test('selectCandidateGroups: truncated, bounds given -- every exact-match group is kept, however many, even past the cap', () => {
+  const groups = makeGroups(30);
+  // Groups 14 and 15 both straddle the literal query value -- a duplicate
+  // name_norm spanning a row-group boundary, which happens for real on a
+  // published catalog whenever a name repeats enough times to cross a
+  // group edge. Every other group is a disjoint single point, so only
+  // these two can contain 'g014b' exactly.
+  groups[14] = { min: 'g014', max: 'g014b' };
+  groups[15] = { min: 'g014b', max: 'g015' };
+  const candidates = Array.from({ length: 28 }, (_, i) => i); // 0..27, includes 14 and 15
+  const bounds = { minLevel: Array.from({ length: 30 }, (_, i) => (i % 2 === 0 ? 0 : 2)) };
+
+  const result = selectCandidateGroups(groups, candidates, { cap: 10, queryNorm: 'g014b', bounds });
+
+  assert.equal(result.length, 10, 'capped at 10 overall');
+  assert.ok(result.includes(14) && result.includes(15), 'both exact-match groups survive truncation');
+  assert.deepEqual(result.slice(0, 2), [14, 15], 'exact matches are read first, in name order');
+});
+
+test('selectCandidateGroups: fill order prefers lower minLevel', () => {
+  const groups = makeGroups(10);
+  const candidates = Array.from({ length: 10 }, (_, i) => i);
+  // No exact match for this query (it falls strictly between every
+  // single-point group), so every candidate is filled purely by bound score.
+  const minLevel = [2, 2, 2, 0, 2, 2, 0, 2, 2, 0]; // groups 3, 6, 9 are the low-level ones
+  const result = selectCandidateGroups(groups, candidates, { cap: 5, queryNorm: 'zzz', bounds: { minLevel } });
+
+  assert.deepEqual(result.slice(0, 3), [3, 6, 9], 'the three minLevel=0 groups come first, in name order among themselves');
+  assert.equal(result.length, 5);
+  // The remaining 2 slots are filled from the minLevel=2 groups, by name
+  // order (no population or viewport bound given to break the tie further).
+  assert.deepEqual(result.slice(3), [0, 1]);
+});
+
+test('selectCandidateGroups: fill order prefers a maxPopulation >= POPULATION_THRESHOLD over a known lower one', () => {
+  const groups = makeGroups(4);
+  const candidates = [0, 1, 2, 3];
+  const maxPopulation = [50_000, POPULATION_THRESHOLD, POPULATION_THRESHOLD * 5, 1_000];
+  const result = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { maxPopulation } });
+  // Groups 1 and 2 both clear the threshold; 0 and 3 do not. Ties within
+  // each side break by name order.
+  assert.deepEqual(result, [1, 2]);
+});
+
+test('selectCandidateGroups: fill order prefers viewport-overlapping groups, only when a viewport is given', () => {
+  const groups = makeGroups(3);
+  const candidates = [0, 1, 2];
+  const bbox = [
+    [-170, -10, -160, 10], // group 0: far away
+    [0, 0, 10, 10],        // group 1: overlaps the viewport below
+    [100, 80, 110, 85],    // group 2: far away
+  ];
+  const viewport = [-5, -5, 5, 5];
+
+  const withViewport = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { bbox }, viewport });
+  assert.deepEqual(withViewport, [1, 0], 'the overlapping group is preferred; the tie between the two non-overlapping ones breaks by name order');
+
+  const withoutViewport = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { bbox } });
+  assert.deepEqual(withoutViewport, [0, 1], 'with no viewport passed, the bbox tier is skipped entirely -- name order decides');
+});
+
+test('selectCandidateGroups: an unknown bound is never starved -- it is skipped, not treated as the worst value', () => {
+  const groups = makeGroups(3);
+  const candidates = [0, 1, 2];
+  // Group 0's minLevel is unknown; group 1's is a high (bad) 5; group 2's is
+  // a low (good) 0. A naive "unknown sorts last" rule would rank this
+  // 2, 1, 0 and drop group 0 entirely once capped at 2. The actual rule
+  // (unknown skips this tier, deferring to name order) instead ranks group
+  // 0 FIRST, ahead of even the known-good group 2.
+  const minLevel = [null, 5, 0];
+  const result = selectCandidateGroups(groups, candidates, { cap: 2, queryNorm: 'zzz', bounds: { minLevel } });
+  assert.deepEqual(result, [0, 2], 'the unknown-bound group (0) is kept, and even ranks ahead of the known-good one (2)');
+});
+
+test('selectCandidateGroups: candidates === [] returns []', () => {
+  assert.deepEqual(selectCandidateGroups(makeGroups(5), [], { cap: 2, bounds: { minLevel: [0, 0, 0, 0, 0] } }), []);
+});
+
+// --- Task 11: `searchRangeIndex`'s `options.order` ---------------------
+
+test("searchRangeIndex: with no options.order, truncation keeps the first maxGroups candidates in name order (today's behavior, unchanged)", async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const handle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+
+  const rows = await searchRangeIndex(handle, 'sa', { maxGroups: 2 });
+  assert.deepEqual(
+    rows.map((r) => r.name).sort(),
+    ['Sacramento', 'Salem', 'San Antonio', 'San Diego'],
+    'only the first 2 (of 4) candidate groups, in name order, are ever read',
+  );
+  assert.equal(rows.truncated, true);
+});
+
+test('searchRangeIndex: options.order overrides membership and truncation, independent of maxGroups', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const handle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+
+  // The caller (selectCandidateGroups, in real use) already decided to read
+  // groups 2 and 0 -- and only those two -- even though maxGroups below
+  // would otherwise allow 3.
+  const rows = await searchRangeIndex(handle, 'sa', { maxGroups: 3, order: [2, 0] });
+  assert.deepEqual(
+    rows.map((r) => r.name).sort(),
+    ['Sacramento', 'Salem', 'San Francisco', 'Santa Fe'],
+  );
+  assert.equal(rows.truncated, true, 'order.length (2) < allCandidates.length (4): still truncated, regardless of maxGroups');
+});
+
+test('searchRangeIndex: options.order naming every real candidate is NOT truncated, however small maxGroups was', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const handle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+
+  const rows = await searchRangeIndex(handle, 'sa', { maxGroups: 1, order: [3, 2, 1, 0] });
+  assert.deepEqual(
+    rows.map((r) => r.name).sort(),
+    ['Sacramento', 'Salem', 'San Antonio', 'San Diego', 'San Francisco', 'Santa Fe', 'Saratoga'],
+  );
+  assert.equal(rows.truncated, undefined, 'order names every real candidate group: not truncated, however small maxGroups was');
+});
+
+// --- Task 11: `footerLevelBounds` ---------------------------------------
+
+/** `n` rows (single-letter, already ascending `name_norm`) with a `level`
+ *  column -- `levels[i]` is row `i`'s level, grouped by `rowGroupSize`. */
+function buildLevelFixtureParquet(levels, rowGroupSize = 2) {
+  const letters = 'abcdefghijklmnopqrstuvwxyz'.split('').slice(0, levels.length);
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'name', data: letters, type: 'STRING', nullable: false },
+      { name: 'name_norm', data: letters, type: 'STRING', nullable: false },
+      { name: 'feature_id', data: letters.map((_, i) => `f${i}`), type: 'STRING', nullable: false },
+      { name: 'level', data: levels, type: 'INT32', nullable: false },
+    ],
+    rowGroupSize,
+    createdBy: '@cngeo/geocoder-core test',
+  });
+  return new Uint8Array(buffer);
+}
+
+test('footerLevelBounds: reads per-row-group level minimums straight off the footer hyparquet-writer already wrote', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildLevelFixtureParquet([0, 1, 2, 3, 1, 0]); // groups of 2: [0,1] [2,3] [1,0]
+  const handle = await openRangeIndex('https://example.test/level.parquet', rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+  assert.deepEqual(footerLevelBounds(handle), { minLevel: [0, 2, 0] });
+});
+
+test('footerLevelBounds: null when the footer has no level column at all', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet(); // no `level` column
+  const handle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+  assert.equal(footerLevelBounds(handle), null);
+});
+
+test('footerLevelBounds: null for a hand-built handle with no usable metadata, and for a missing handle', () => {
+  assert.equal(footerLevelBounds({ metadata: { row_groups: [] }, groups: [{ min: 'a', max: 'b' }] }), null, 'length mismatch: 0 row groups, 1 group');
+  assert.equal(footerLevelBounds({ groups: [{ min: 'a', max: 'b' }] }), null, 'no metadata at all');
+  assert.equal(footerLevelBounds(undefined), null);
+});
+
+// Note for the task report, not a test: every OTHER fixture in this file
+// (`buildSearchFixtureParquet`, the address fixtures, etc.) carries no
+// `level` column with statistics, so `footerLevelBounds` returns `null`
+// against every one of them -- `_searchRangeRowsFirstWave` wiring it in
+// does not change a single existing `search()` result in this suite. That
+// null-bounds path is `selectCandidateGroups`'s rule (c), covered above.

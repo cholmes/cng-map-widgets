@@ -18,6 +18,8 @@ import {
   searchRangeIndex,
   readRangeGroup,
   findCandidateGroups,
+  selectCandidateGroups,
+  footerLevelBounds,
   prefixRange,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
@@ -878,18 +880,19 @@ export class Geocoder {
    * count nor that reason a second time. A read that fails for any other
    * reason is rethrown untouched.
    * @param {string} queryNorm
+   * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    */
-  async _searchRangeRowsWithStaleRetry(queryNorm) {
+  async _searchRangeRowsWithStaleRetry(queryNorm, options = {}) {
     const before = this._replanCount;
     try {
-      const rows = await this._searchRangeRowsFirstWave(queryNorm);
+      const rows = await this._searchRangeRowsFirstWave(queryNorm, options);
       if (this._replanCount === before) return rows;
     } catch (err) {
       if (this._replanCount === before && err?.context?.reason !== 'index-stale') throw err;
     }
     const handle = await this._replanPromise;
     if (!handle) return [];
-    return this._searchRangeRowsFirstWave(queryNorm);
+    return this._searchRangeRowsFirstWave(queryNorm, options);
   }
 
   /**
@@ -1441,7 +1444,7 @@ export class Geocoder {
     if (prefix.length < minPrefixLength) return [];
     const queryNorm = this._normalize(prefix);
     const limit = options.limit ?? this._options.limit ?? 10;
-    const rows = await this._searchRows(queryNorm);
+    const rows = await this._searchRows(queryNorm, options);
     const results = this._rankAndFilter(rows, queryNorm, options, limit);
 
     // Address matching (0.5.1): the retry ladder, when this gazetteer
@@ -1584,14 +1587,15 @@ export class Geocoder {
    * only happen while `_doLoad` itself is still running (never after
    * `load()` has resolved to its caller).
    * @param {string} queryNorm
+   * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    */
-  async _searchRows(queryNorm) {
+  async _searchRows(queryNorm, options = {}) {
     if (this._mainReady) {
       if (this._full) {
         const [start, end] = prefixRange(this._full.nameNorms, queryNorm);
         return this._full.rows.slice(start, end);
       }
-      if (this._range) return this._searchRangeRowsWithStaleRetry(queryNorm);
+      if (this._range) return this._searchRangeRowsWithStaleRetry(queryNorm, options);
     }
     if (this._prominentFull) {
       const [start, end] = prefixRange(this._prominentFull.nameNorms, queryNorm);
@@ -1614,14 +1618,35 @@ export class Geocoder {
    * underlying `searchRangeIndex` call's full promise, which `search()`
    * reads immediately afterward to schedule the background completion
    * wave (`_scheduleRangeCompletionWave`) that fills in the rest.
+   *
+   * Task 11, "bounded selection in the client": which candidate groups get
+   * read under truncation is no longer blind name order. `selectCandidateGroups`
+   * (index-loader.js) decides both the read order and, when the candidate
+   * count exceeds `RANGE_MAX_CANDIDATE_GROUPS`, the membership -- exact-match
+   * groups first, however many there are, then the rest ranked by
+   * `footerLevelBounds`' `minLevel` (the one bound source wired so far;
+   * `maxPopulation`/`bbox` stay `undefined` on `bounds` until a sidecar
+   * declares `computed_statistics`, task 12) and, when `options.viewport` is
+   * given, bbox overlap. With no usable footer bound (`footerLevelBounds`
+   * returns `null` for every handle in this package's own tests, and for
+   * any catalog whose footer happens not to carry `level` statistics), this
+   * reduces to the cap-only slice `searchRangeIndex` always did --
+   * `selectCandidateGroups`'s rule (c).
    * @param {string} queryNorm
+   * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    * @returns {Promise<object[]>}
    */
-  _searchRangeRowsFirstWave(queryNorm) {
+  _searchRangeRowsFirstWave(queryNorm, options = {}) {
     const handle = this._range;
     const allCandidates = findCandidateGroups(handle.groups, queryNorm);
-    const truncated = allCandidates.length > RANGE_MAX_CANDIDATE_GROUPS;
-    const totalGroups = truncated ? RANGE_MAX_CANDIDATE_GROUPS : allCandidates.length;
+    const bounds = footerLevelBounds(handle);
+    const order = selectCandidateGroups(handle.groups, allCandidates, {
+      cap: RANGE_MAX_CANDIDATE_GROUPS,
+      queryNorm,
+      bounds,
+      viewport: options.viewport,
+    });
+    const totalGroups = order.length; // `searchRangeIndex` recomputes `truncated` itself, against this same `order`.
     const firstBatchTarget = Math.min(RANGE_GROUP_CONCURRENCY, totalGroups);
 
     if (totalGroups === 0) {
@@ -1640,6 +1665,7 @@ export class Geocoder {
     const donePromise = searchRangeIndex(handle, queryNorm, {
       concurrency: RANGE_GROUP_CONCURRENCY,
       maxGroups: RANGE_MAX_CANDIDATE_GROUPS,
+      order,
       onBatch: (rowsSoFar, info) => {
         if (settledFirst || info.completed < firstBatchTarget) return;
         settledFirst = true;
