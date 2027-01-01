@@ -1471,58 +1471,127 @@ export class Geocoder {
     // begins with that number, by construction, so that condition is
     // unreachable, and keeping it would have been three lines of
     // never-executed branch plus a merge order to get wrong.
+    // Task 14b, "address probes must not be answered from the prominent
+    // index". An empty result here, on a catalog that publishes both a
+    // prominent index and address rows, may mean nothing more than "the
+    // main index is still opening and the fast wave searched a subset that
+    // holds no addresses" -- 1-2s on a live catalog, and the whole window
+    // in which a user types an address. Cold, the ladder below is
+    // *provably* a no-op: `_searchRowsPlain` and `_addressRowSource` both
+    // refuse the prominent rows (see `_searchRowsPlain`), and with neither
+    // `_full` nor `_range` set there is nothing else for a rung to read.
+    // So the only way to answer an address query inside that window is to
+    // wait for the main index and start the query over against it.
+    //
+    // **But waiting is the expensive answer, and most queries do not need
+    // it.** Fix round 1 (review finding): gated on `results.length === 0`
+    // alone, this made EVERY cold first-wave miss pay the main footer open
+    // -- measured 24ms -> 2893ms median on St. Louis's non-address typos,
+    // about 100x, for the same hit rate. Those are exactly the queries the
+    // prominent index exists to answer: the prefix search missed, but the
+    // Jaro-Winkler fuzzy fallback scanning the prominent rows answers 15 of
+    // 16 of them in tens of milliseconds. So the fast wave is given its
+    // FULL turn first -- prefix search, then the fuzzy fallback over the
+    // prominent rows -- and only a query the prominent subset cannot
+    // answer *at all* pays the wait.
+    //
+    // With one exception, which is the gate below: **a query that opens
+    // with a house number never lets the fuzzy scan pre-empt the wait.**
+    // `parseAddressQuery` is the test -- the same parse rung 2 runs on --
+    // and a leading number is the one unambiguous thing a person types
+    // when they mean an address. Without this, "1 Memorial Dr" cold is
+    // answered by the prominent street row "S Memorial Dr" at fuzzy
+    // similarity rather than by the directional rung's "1 S Memorial Dr,
+    // St. Louis, MO 63102", which is requirement 1's hole reopening.
+    // Street suffixes are deliberately NOT part of this test, though
+    // `looksLikeAddress` (address.js) offers them: on an address
+    // gazetteer, a typo'd street NAME carries a suffix too ("oilve st",
+    // "gravios ave"), so gating on suffixes puts the whole non-address
+    // typo corpus back on the slow path -- the regression this round
+    // exists to undo.
+    //
+    // The gate admits false negatives by design -- a numberless address
+    // query ("blanc rd") is treated as a place name -- and each one costs
+    // the awaited promise the ladder's better answer. What it does NOT
+    // cost is correctness of the two-wave contract: a false negative
+    // degrades to exactly the pre-14b behaviour, a fast first wave
+    // corrected by the second `'results'` event once the main index lands,
+    // and the fuzzy answer it returns meanwhile is a real row of the
+    // catalog, not a prominent-derived address. A false negative the
+    // prominent rows cannot answer at all still waits, because the wait is
+    // below the fuzzy attempt, not instead of it.
+    //
+    // Re-running `_runSearch` after the wait, rather than just calling the
+    // ladder, is deliberate: a plain address hit ("4100 Delmar") is
+    // answered by the prefix search, not by any rung, and rung 1
+    // deliberately skips `variants[0]` because "the caller already searched
+    // it" -- which, cold, the caller searched against the wrong index. The
+    // recursion is depth-1 by construction: `_mainReady` is true on
+    // re-entry (`_mainReadyPromise` never rejects, and resolving it is what
+    // sets the flag), so this branch cannot be taken twice.
+    //
+    // Superseded-search semantics are unchanged across the wait:
+    // `search()`'s own generation check still turns a superseded call into
+    // `[]`, and nothing here introduces a rejection path
+    // (`_mainReadyPromise` settles, win or lose). `options.signal` is
+    // re-checked after the wait for the same reason every rung checks it.
+    if (this._addressesEnabled && results.length === 0 && !this._mainReady && this._mainReadyPromise) {
+      const numbered = parseAddressQuery(queryNorm) !== null;
+      const fast = numbered ? null : await this._fuzzyFallback(queryNorm, options, limit);
+      if (fast?.length) return fast;
+      await this._mainReadyPromise;
+      options.signal?.throwIfAborted();
+      if (this._mainReady) return this._runSearch(prefix, options);
+      // The main index failed to load outright. Nothing below could read a
+      // row anyway (the ladder has no row source and `_searchRowsPlain`
+      // refuses the prominent rows), so the fuzzy fallback is all that is
+      // left -- run it now if the house-number gate above skipped it.
+      // `null` from it means it must not run at all, which leaves the
+      // (empty) prefix results.
+      return (fast ?? (await this._fuzzyFallback(queryNorm, options, limit))) ?? results;
+    }
+
+    // Address matching (0.5.1): the retry ladder, when this gazetteer
+    // publishes addresses.
+    //
+    // **Only when the prefix search found nothing**, exactly like the
+    // fuzzy fallback below it and for the same reason: a non-empty result
+    // list is never reordered or augmented, so no rung of the ladder can
+    // demote an answer the plain search already got right. An earlier
+    // draft also ran it when the results carried no row for the house
+    // number asked for -- but a prefix match on an address query always
+    // begins with that number, by construction, so that condition is
+    // unreachable, and keeping it would have been three lines of
+    // never-executed branch plus a merge order to get wrong.
     if (this._addressesEnabled && results.length === 0) {
-      // Task 14b, "address probes must not be answered from the prominent
-      // index". An empty result here, on a catalog that publishes both a
-      // prominent index and address rows, may mean nothing more than "the
-      // main index is still opening and the fast wave searched a subset
-      // that holds no addresses" -- 1-2s on a live catalog, and the whole
-      // window in which a user types an address. Everything below this
-      // point (the ladder, and the plain prefix search it is a retry of)
-      // needs the real index: the ladder has no second wave to be
-      // corrected by, because it only runs when the first wave came back
-      // empty, and its answer is what `search()` returns. So wait for the
-      // main index and start the query over against it.
-      //
-      // Re-running `_runSearch` rather than just the ladder is deliberate:
-      // a plain address hit ("4100 Delmar") is answered by the prefix
-      // search, not by any rung, and rung 1 deliberately skips
-      // `variants[0]` because "the caller already searched it" -- which,
-      // cold, the caller searched against the wrong index. The recursion
-      // is depth-1 by construction: `_mainReady` is true on re-entry
-      // (`_mainReadyPromise` never rejects, and resolving it is what sets
-      // the flag), so this branch cannot be taken twice. A main index that
-      // failed to load leaves the flag false and falls through to the
-      // ladder as before -- over a `_searchRowsPlain` that now refuses the
-      // prominent rows outright, which is why that case returns nothing
-      // rather than something accidental.
-      //
-      // Superseded-search semantics are unchanged across the wait:
-      // `search()`'s own generation check still turns a superseded call
-      // into `[]`, and nothing here introduces a rejection path
-      // (`_mainReadyPromise` settles, win or lose). `options.signal` is
-      // re-checked after the wait for the same reason every other rung
-      // checks it.
-      if (!this._mainReady && this._mainReadyPromise) {
-        await this._mainReadyPromise;
-        options.signal?.throwIfAborted();
-        if (this._mainReady) return this._runSearch(prefix, options);
-      }
       const extra = await this._addressLadder(queryNorm, options, limit);
       if (extra.length > 0) return extra;
     }
     if (results.length > 0) return results;
 
-    // Fuzzy fallback (design doc §3.2 amendment, 2026-11-13; adapted from
-    // Development Seed's gazet, see fuzzy.js): only ever runs when the
-    // normal prefix search produced NOTHING -- a non-empty result list is
-    // never reordered or augmented, so this is zero-risk to the ranking
-    // above. The async scan yields to the event loop between chunks, so a
-    // large in-memory index never blocks the main thread; a search
-    // superseded mid-scan still resolves [] via `search()`'s existing
-    // generation check, same as every other slow path.
+    const fuzzy = await this._fuzzyFallback(queryNorm, options, limit);
+    return fuzzy ?? results;
+  }
+
+  /**
+   * Fuzzy fallback (design doc §3.2 amendment, 2026-11-13; adapted from
+   * Development Seed's gazet, see fuzzy.js): only ever called when the
+   * normal prefix search produced NOTHING -- a non-empty result list is
+   * never reordered or augmented, so this is zero-risk to the ranking it
+   * follows. The async scan yields to the event loop between chunks, so a
+   * large in-memory index never blocks the main thread; a search superseded
+   * mid-scan still resolves [] via `search()`'s existing generation check,
+   * same as every other slow path.
+   *
+   * `null`, not `[]`, when it must not run at all (`fuzzy: false`, too
+   * short a query, nothing resident to scan) -- so a caller can tell "the
+   * fallback found nothing" from "there was no fallback", which is what
+   * `_runSearch`'s cold-address branch decides on.
+   * @returns {Promise<import('./types.js').SearchResult[] | null>}
+   */
+  async _fuzzyFallback(queryNorm, options, limit) {
     const fuzzyRows = this._fuzzyRows(queryNorm);
-    if (!fuzzyRows) return results;
+    if (!fuzzyRows) return null;
     const candidates = await fuzzyScanAsync(fuzzyRows, queryNorm, this._fuzzy);
     return this._rankFuzzy(candidates, queryNorm, options, limit);
   }

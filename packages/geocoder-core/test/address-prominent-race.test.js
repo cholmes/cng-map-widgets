@@ -97,8 +97,9 @@ function fakeHyparquet(rowsByStart) {
  * @param {object[]} opts.addressRows rows only the MAIN (range) index holds
  * @param {object[]} opts.prominentRows rows the eager prominent index holds
  * @param {(handle: object) => Promise<object>} opts.gate what `openRangeIndex` resolves through
+ * @param {object} [opts.options] extra `GeocoderOptions`
  */
-function makeGeocoder({ addressRows, prominentRows, gate }) {
+function makeGeocoder({ addressRows, prominentRows, gate, options = {} }) {
   const { handle, rowsByStart } = makeRangeFixture(addressRows);
   setHyparquetModules(fakeHyparquet(rowsByStart));
   const prominent = fullIndexFromRows(prominentRows);
@@ -134,6 +135,7 @@ function makeGeocoder({ addressRows, prominentRows, gate }) {
     // make "the ladder answered" and "fuzzy answered from prominent"
     // indistinguishable.
     fuzzy: false,
+    ...options,
     __deps: deps,
   });
 }
@@ -191,10 +193,13 @@ test('cold address query: the ladder waits for the main range index rather than 
   );
 });
 
-test('the fast prominent wave is untouched: a generic prefix query in the same window answers before the main index opens', async () => {
+test('the fast prominent wave is untouched: a generic prefix query in the same window answers before the main index opens, and the second wave still corrects it', async () => {
   const { gate, release } = makeGate();
   const geocoder = makeGeocoder({
-    addressRows: [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')],
+    // `St Louis Ave` is in the MAIN index only -- so the final wave has a
+    // row to add that the prominent wave could not have had, which is what
+    // makes the second-wave assertion below non-vacuous.
+    addressRows: [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106'), rowFor('St Louis Ave', { level: 2, class: 'street', feature_id: 'STL-AVE' })],
     prominentRows: [rowFor('St. Louis', { level: 1, class: 'city', feature_id: 'STL' })],
     gate,
   });
@@ -212,11 +217,88 @@ test('the fast prominent wave is untouched: a generic prefix query in the same w
   assert.equal(events.length, 1);
   assert.equal(events[0].wave, 'prominent', 'the first wave must still be tagged as the fast, incomplete one');
 
-  // And the second wave still corrects it once the main index lands.
+  // And the second wave still corrects it once the main index lands --
+  // asserted on the row it adds, not on "whatever the last event was".
   release();
-  await delay(20);
-  assert.ok(events.length >= 1);
-  assert.equal(events.at(-1).wave, events.length > 1 ? 'final' : 'prominent');
+  await delay(50);
+  assert.equal(events.length, 2, 'the main index holds a matching row the prominent wave missed: a final wave must have fired');
+  assert.equal(events[1].wave, 'final');
+  assert.deepEqual(events[1].results.map((r) => r.featureId).sort(), ['STL-AVE']);
+});
+
+test('fix round 1: a non-address cold miss the prominent rows can answer by FUZZY does not wait either', async () => {
+  // The review finding this guards. Gated on "the prefix search found
+  // nothing" alone, every cold miss on an addresses-enabled catalog paid
+  // the main index's footer open -- including the typo'd place names the
+  // prominent index exists to answer (measured 24ms -> 2893ms median on
+  // St. Louis). The fast wave gets its FULL turn, fuzzy fallback included,
+  // before anything waits.
+  const { gate, release } = makeGate();
+  const geocoder = makeGeocoder({
+    addressRows: [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')],
+    prominentRows: [rowFor('Forest Park', { level: 2, class: 'park', feature_id: 'FP' })],
+    gate,
+    options: { fuzzy: true },
+  });
+  await geocoder.load();
+
+  // No release: "forst park" prefix-matches nothing, and if this waited for
+  // the main index it would hang here.
+  const results = await geocoder.search('forst park');
+  assert.equal(geocoder._mainReady, false, 'a fuzzy-answerable query must not have waited for the main index');
+  assert.equal(results.length, 1);
+  assert.equal(results[0].featureId, 'FP');
+  assert.equal(results[0].rank.matchClass, 'fuzzy', 'the prominent-scanning fuzzy fallback is what answered');
+  release();
+});
+
+test('fix round 1: a query opening with a house number waits even when the fuzzy scan COULD have answered from prominent', async () => {
+  // The house-number gate. The prominent subset carries the street row
+  // "S Memorial Dr", which the fuzzy scan answers "1 Memorial Dr" with at a
+  // decent similarity -- and which is not what the user asked for. The
+  // ladder's directional rung, against the real index, has the address.
+  // Without the gate this query is answered fast and wrongly; with it, the
+  // fuzzy scan is not even consulted.
+  const { gate, release } = makeGate();
+  const geocoder = makeGeocoder({
+    addressRows: [rowFor('1 S Memorial Dr, St. Louis, MO 63102')],
+    prominentRows: [rowFor('S Memorial Dr', { level: 2, class: 'street', feature_id: 'SMD' })],
+    gate,
+    options: { fuzzy: true },
+  });
+  await geocoder.load();
+
+  const pending = geocoder.search('1 Memorial Dr');
+  await delay(5);
+  release();
+  const [hit] = await pending;
+  assert.ok(hit, 'the cold numbered query was not answered');
+  assert.equal(hit.name, '1 S Memorial Dr, St. Louis, MO 63102');
+  assert.equal(hit.rank.matchStage, 'directional');
+  assert.notEqual(hit.featureId, 'SMD', 'the prominent street row must not be what answers a numbered address query');
+});
+
+test('fix round 1: a cold address query still waits even with the fuzzy fallback on -- nothing in the prominent rows resembles it', async () => {
+  // The other half of the same branch: the fuzzy scan is given its turn,
+  // finds nothing (a 20k-row place-name subset holds nothing resembling
+  // "2108 blair ave"), and the wait happens anyway. This is why reordering
+  // the fast wave ahead of the wait costs no address-row resolution.
+  const { gate, release } = makeGate();
+  const geocoder = makeGeocoder({
+    addressRows: [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')],
+    prominentRows: [rowFor('Forest Park', { level: 2, class: 'park', feature_id: 'FP' })],
+    gate,
+    options: { fuzzy: true },
+  });
+  await geocoder.load();
+
+  const pending = geocoder.search('2108 Blair Ave');
+  await delay(5);
+  release();
+  const [hit] = await pending;
+  assert.ok(hit, 'the cold address query was not answered');
+  assert.equal(hit.name, '2108 Blair Ave, St. Louis, MO 63106');
+  assert.equal(hit.rank.matchStage, 'interpolated');
 });
 
 test('address probes are never answered from prominent, even when the main index never arrives', async () => {

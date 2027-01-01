@@ -1184,6 +1184,12 @@ Bexar) and the live Overture manifest, same `typo` corpus, same
 | `bexar` | 18 | 6/18 (33.3%) | **10/18 (55.6%)** |
 | `overture` | 26 (whole corpus; no address rows) | 19/26 (73.1%) | 18/26 (69.2%) |
 
+These are as-measured-in-Task-14 figures, kept as they were published.
+Task 14b's fix moves St. Louis and Bexar by one query each, in opposite
+directions (16/16 and 9/18) — see "Fixed in Task 14b" below for which
+queries and why. Overture is untouched by that fix (no address rows, so
+the branch it changed is unreachable there).
+
 Non-address is "every typo corpus entry whose expected answer is not itself a
 street address" (`, MO #####` / `, TX` in the expected string) — the class of
 query the fuzzy fallback can actually answer once it has rows to scan.
@@ -1256,13 +1262,12 @@ second wave).
 #### Fixed in Task 14b, and re-measured
 
 **The `0/7` figures above measure the bug, not the address matching.** Task
-14b fixed it in `geocoder-core` (commit "address probes wait for range index,
-never answered from prominent"): `_runSearch` now waits for
-`_mainReadyPromise` before running the ladder and re-runs the query against
-the real index, and `_searchRowsPlain` — which only the ladder calls — no
-longer falls back to `_prominentFull` at all. Re-run cold, same corpus, same
-`--runs 3`, same amended collections, nothing else changed
-(`out/prominent-baseline-<catalog>-fixed.jsonl`):
+14b fixed it in `geocoder-core`: `_searchRowsPlain` — which only the address
+ladder calls — no longer falls back to `_prominentFull` at all, and
+`_runSearch` waits for `_mainReadyPromise` and re-runs the query against the
+real index when the prominent rows cannot answer it. Re-run cold, same
+corpus, same `--runs 3`, same amended collections, nothing else changed
+(`out/prominent-baseline-<catalog>-14b.jsonl`):
 
 | catalog | address typos | cold (before 14b) | cold (after 14b) | warm | control-d (no prominent, cold) |
 |---|---|---|---|---|---|
@@ -1270,28 +1275,88 @@ longer falls back to `_prominentFull` at all. Re-run cold, same corpus, same
 | `bexar` | 7 | 0/7 | **3/7** | 3/7 | 3/7 |
 
 Cold now equals warm equals `control-d` on both catalogs, which is the claim
-this section always made and could not previously demonstrate cold. The
-non-address halves are untouched by the fix (15/16 and 10/18, the same
-figures cold and warm, before and after), so the whole-corpus cold typo
-totals move from 15/23 to **18/23** (stlouis) and 10/25 to **13/25** (bexar)
-— entirely from the address rows.
+this section always made and could not previously demonstrate cold.
 
-Two things the re-measurement disclosed that the `0/7` run had hidden:
+The non-address halves move by one query each, in opposite directions, and
+the whole-corpus cold typo totals are **19/23** (stlouis, from 15/23) and
+**12/25** (bexar, from 10/25):
 
-- **The cold cost table below was measuring the bug too.** A cold address
-  query that gave up inside the window also never issued the range reads it
-  should have, which is where "3 requests, depth 2" came from. The corrected
-  figures are in that table.
-- **`measure.mjs`'s cold harness still does not drain the second wave**, and
-  Task 14b deliberately did not change that, because for the *generic*
-  prefix path a prominent-derived first wave is the designed behaviour. One
-  query in the `address` scenario shows it: `100 N Broadway` prefix-matches
-  the POI row `100 N. Broadway (Larson Tower Garage)`, which the prominent
-  subset carries, so the first wave is non-empty, the ladder never runs, and
-  the harness records 1 row where a client listening for `'results'` would
-  get both a moment later (`stlouis/address` 10/11 against `control-d`'s
-  11/11). That is the two-wave contract working and the harness not
-  implementing it — the remaining half of the original finding, still open.
+| catalog | non-address typos | cold before 14b | cold after 14b | warm | control-d |
+|---|---|---|---|---|---|
+| `stlouis` | 16 | 15/16 | **16/16** | 15/16 | 8/16 |
+| `bexar` | 18 | 10/18 | **9/18** | 10/18 | 6/18 |
+
+`stlouis` gains `lindel blvd` → Lindell Blvd; `bexar` loses `blanc rd`, whose
+expected answer is the address row `Blanco Rd, San Antonio` and which now
+resolves to the street row `Blanco Road` from the prominent rows instead.
+Both are the same mechanism, described under "what waiting costs" below.
+
+#### What waiting costs, and the regression the first attempt shipped
+
+Waiting for the main index is correct and **expensive**: it is a live-network
+footer open against a 26–36 MB file, 1–2 s, paid once per `Geocoder` but by
+whichever query is unlucky enough to be the one waiting. The first attempt at
+this fix gated the wait on "the prefix search found nothing" alone, which put
+**every** cold first-wave miss on that path — including the typo'd place
+names the prominent index exists to answer. Measured, non-address typo rows
+only (`out/prominent-baseline-<catalog>-fixed.jsonl`, kept for the record):
+
+| catalog | non-address cold median, before 14b | first attempt | final |
+|---|---|---|---|
+| `stlouis` | 24 ms (3 req) | **2893 ms (7 req)** | 54 ms (3 req) |
+| `bexar` | 51 ms (3 req) | **4123 ms (9 req)** | 88 ms (3 req) |
+
+About 100× the latency for the same hit rate — the fast prominent wave,
+destroyed by a fix aimed at something else. On `stlouis` it made the cold
+typo median (2522 ms) *slower than `control-d`, which has no prominent index
+at all* (1789 ms). The final version gives the fast wave its full turn first
+— the prefix search, then the Jaro-Winkler fallback over the prominent rows —
+and only a query the prominent subset cannot answer **at all** pays the wait.
+
+One exception, and it is where the two non-address queries above move: **a
+query that opens with a house number never lets the fuzzy scan pre-empt the
+wait** (`parseAddressQuery`, the same parse the interpolation rung runs).
+A leading number is the one unambiguous thing a person types when they mean
+an address; without the exception, `1 Memorial Dr` cold is answered by the
+prominent street row `S Memorial Dr` at fuzzy similarity rather than by the
+ladder's `1 S Memorial Dr, St. Louis, MO 63102`. Street **suffixes** are
+deliberately not part of the test, though `looksLikeAddress` offers them: on
+an address gazetteer a typo'd street *name* carries a suffix too (`oilve st`,
+`gravios ave`), so gating on suffixes puts the whole non-address corpus back
+on the slow path.
+
+So the gate admits false negatives by design — a numberless address query
+(`blanc rd`) is treated as a place name — and each one costs the **awaited
+promise** the ladder's better answer. What it does not cost is the two-wave
+contract: a false negative degrades to exactly the pre-14b behaviour, a fast
+first wave corrected by the second `'results'` event once the main index
+lands, and what it returns meanwhile is a real row of the catalog, not a
+prominent-derived address. A false negative the prominent rows cannot answer
+at all still waits, because the wait sits below the fuzzy attempt rather than
+instead of it. The trade was taken in that direction because a 100× latency
+regression is felt on every keystroke and a numberless street query's
+second-wave correction is not felt at all — but it **is** a trade, and
+`bexar`'s 10/18 → 9/18 is what it cost here.
+
+The cold address path pays the wait, as designed, and the figures say the
+wait is not what makes it slow: `stlouis` address typos run 3198 ms cold
+against 2799 ms **warm** and 1762 ms on `control-d`; `bexar` 9366 ms cold
+against 15216 ms warm and 15895 ms on `control-d`. An address query is
+expensive on these catalogs whether or not anything waited.
+
+#### Still open: the harness never drains the second wave
+
+Task 14b deliberately did not change `measure.mjs`, so the other half of the
+original finding stands: its cold path reads the first-settled `search()`
+promise and never listens for the `'results'` event, so a query the prominent
+subset answers is recorded as the prominent wave alone. `100 N Broadway` in
+the `address` scenario shows it — it prefix-matches the POI row `100 N.
+Broadway (Larson Tower Garage)`, which the subset carries, so the first wave
+is non-empty, the ladder never runs, and the harness records 1 row where a
+client listening for `'results'` gets both a moment later (`stlouis/address`
+10/11 against `control-d`'s 11/11; `bexar/address` 8/8 either way). That is
+the two-wave contract working and the harness not implementing it. Every
+"cold" figure in this document is a first-wave figure for the same reason.
 
 ### Eager bytes held, and what it costs a cold load
 
@@ -1301,35 +1366,42 @@ medians of 3 runs:
 
 | catalog | requests (before → after) | bytes (before → after) | depth (before → after) |
 |---|---|---|---|
-| `stlouis` | 6 → **7** | 996 KiB → **2533 KiB** (+154%) | 6 → **6** |
-| `bexar` | 8 → **9** | 901 KiB → **2213 KiB** (+146%) | 8 → **8** |
+| `stlouis` | 6 → **3** | 996 KiB → **1709 KiB** (+71.6%) | 6 → **2** |
+| `bexar` | 8 → **5** | 901 KiB → **1722 KiB** (+91.2%) | 8 → **4** |
 
-One more request and the same depth, for roughly 1.5 MB more per cold load:
-the whole 1.3–1.6 MB prominent file is fetched whether or not a given query
-needs it, and on this corpus most queries need the range index anyway — the
-non-address typos that the prominent rows now answer still pay for the main
-index's footer open, and the address typos still range-read on top of it.
-The identical trade-off Overture already makes at a larger scale, with a
-worse ratio here because these prominent subsets are small relative to what
-the corpus asks for.
+Fewer, shallower requests (most non-address queries now answer straight from
+the in-memory prominent rows, no range read at all) at the cost of more bytes
+per cold load (the whole 1.3–1.6 MB prominent file, whether or not a given
+query needed it) — the identical trade-off Overture already makes at a larger
+scale.
 
-**These are Task 14b's re-measured figures** (`--fixed` files). The first
-pass reported `6 → 3` / `+71.6%` / depth `6 → 2` for stlouis and `8 → 3` /
-`+69.3%` / depth `8 → 2` for bexar, which was the address-probe bug showing
-up as a cost saving: a cold address query that gave up inside the load window
-also skipped every range read it should have issued. Fewer requests because
-it did less, not because it needed less.
+**These are Task 14b's final figures.** They are close to what Task 14's first
+pass reported (`6 → 3` / `+71.6%` / depth `6 → 2` and `8 → 3` / `+69.3%` /
+depth `8 → 2`) but they are not the same measurement: `stlouis` is
+unchanged because its address typos were already a minority of the median,
+while `bexar` moves from 3 requests and depth 2 to 5 and depth 4 — the range
+reads its cold address queries skipped when they gave up inside the load
+window. The first attempt's corrected figures, in between, were `7 req / 2533
+KiB / depth 6` and `9 req / 2213 KiB / depth 8`: that is what it costs when
+every cold miss waits.
 
 ### Verdict (baseline, not a gated candidate)
 
 This task establishes a measurement floor, not a pass/fail candidate: St.
 Louis and Bexar's non-address typo resolution roughly doubles (50%→94%,
-33%→56%) once the fuzzy fallback has a prominent subset to scan, at the cost
-of ~1.5 MB more per cold load for one more request at the same depth — and
-the address-ladder path this task's corpus also exercises is unaffected,
-cold or warm, now that Task 14b has stopped its probes being answered from
-the prominent subset. Candidate C (Tasks 15–16) is compared against these
-numbers, not against `control-d`'s 0%-resolution floor.
+33%→56% as Task 14 measured it; 50%→100% and 33%→50% after Task 14b's
+one-query corrections) once the fuzzy fallback has a prominent subset to
+scan, at the cost of
+~0.7–0.8 MB more per cold load for roughly half the requests at a third to
+half the depth —
+and the address-ladder path this task's corpus also exercises is now
+measurable cold, at 3/7 on both catalogs, matching warm and `control-d`,
+since Task 14b stopped its probes being answered from the prominent subset.
+Candidate C (Tasks 15–16) is compared against these numbers, not against
+`control-d`'s 0%-resolution floor — and against the cold *latency* regime
+they were taken in (tens of ms for a non-address typo, seconds for an
+address query), which Task 14b's review round showed is easy to destroy
+without changing a single hit count.
 
 ## Files
 
@@ -1363,8 +1435,14 @@ out/<catalog>.prominent.collection.json  Task 14: the live collection + that
 out/prominent-baseline-<catalog>.jsonl        Task 14's cold typo matrix per catalog (gitignored)
 out/prominent-baseline-<catalog>-warm.jsonl   Task 14's warm re-run, stlouis/bexar only,
                            isolating the cold-load race from the address ladder (gitignored)
-out/prominent-baseline-<catalog>-fixed.jsonl  Task 14b's cold re-measurement after the
-                           address-probe fix, typo + address scenarios, stlouis/bexar
-                           only (gitignored). Same command as the `-warm` run without
-                           `--warm`, against the same .prominent.collection.json.
+out/prominent-baseline-<catalog>-14b.jsonl    Task 14b's FINAL cold re-measurement,
+                           typo + address scenarios, stlouis/bexar only (gitignored).
+                           Same command as the `-warm` run without `--warm`, against
+                           the same .prominent.collection.json. These are the numbers
+                           the Task 14b tables above report.
+out/prominent-baseline-<catalog>-fixed.jsonl  Task 14b's FIRST attempt, kept as the
+                           evidence for the latency regression it caused (every cold
+                           first-wave miss waited for the main index) (gitignored)
+out/prominent-baseline-<catalog>-fastwave.jsonl  the intermediate run with the wait
+                           reordered but no house-number gate (gitignored)
 ```
