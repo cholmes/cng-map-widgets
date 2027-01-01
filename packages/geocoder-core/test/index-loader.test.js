@@ -891,6 +891,60 @@ test('Geocoder: a stale sidecar re-plans from the footer ONCE, answers the query
   assert.equal(warnings.filter((w) => w.code === 'PLANNING_INDEX_STALE').length, 1);
 });
 
+// --- Task 10b fix: a legacy manifest's planning_index.url must be
+// resolved at load time, same as the STAC path already does -----------------
+//
+// `loadManifest`'s legacy branch (`cnmw-index/1.0` | `cng-index/1.0`) used
+// to return the fetched document completely verbatim -- so a RELATIVE
+// `index.planning_index.url` reached `openRangeIndex` as `options.sidecar`
+// unresolved, and `planFromSidecar` (this file, above) fetched it against
+// the WRONG base: silently never the file it meant, footer fallback, no
+// error ever surfaced. The STAC path never had this gap
+// (`normalizeStacGazetteerCollection`'s `attachPlanningIndex` resolves at
+// manifest-load time, task 8); index-loader.js's `resolveLegacyPlanningIndexUrls`
+// now does the same for the legacy branch.
+//
+// Unlike every other `Geocoder#load()` test in this file, `loadManifest`
+// is deliberately left OFF `deps` here -- the real one (`Geocoder`'s own
+// default) must run, against a faked `fetch`, so this actually exercises
+// the resolution fix rather than assuming a manifest that was already
+// resolved by the test fixture itself.
+
+test("Geocoder#load(): a legacy manifest's relative index.planning_index.url reaches openRangeIndex already resolved", async () => {
+  const manifestUrl = 'https://example.test/catalog/index.json';
+  const legacyManifest = {
+    spec: 'cnmw-index/1.0',
+    source: 'test-source',
+    index_version: 'v1',
+    catalog_version: 'cv1',
+    rows: 0,
+    levels: [4],
+    index: {
+      url: './index.parquet',
+      size: 4_000_000,
+      planning_index: { url: './index.pqidx.json', spec: 'cng-pqidx/1.0' },
+    },
+    boundaries: [],
+    attribution: [],
+  };
+  const fakeManifestFetch = async (url) => {
+    if (url === manifestUrl) return { ok: true, json: async () => legacyManifest };
+    throw new Error(`unexpected fetch in this test: ${url}`);
+  };
+  const seen = [];
+  const deps = {
+    // `loadManifest` is NOT overridden: the real implementation must run.
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seen.push(options);
+      return { groups: [], rows: 0 };
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: manifestUrl, fetch: fakeManifestFetch, loadStrategy: 'range', __deps: deps });
+  await geocoder.load();
+  assert.deepEqual(seen[0].sidecar, { url: 'https://example.test/catalog/index.pqidx.json', spec: 'cng-pqidx/1.0' });
+});
+
 // --- Task 9, fix round 1: the three review findings --------------------------
 
 /**

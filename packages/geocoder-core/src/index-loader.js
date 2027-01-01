@@ -80,7 +80,7 @@ export async function loadManifest(url, fetchImpl) {
   }
   const doc = await res.json();
   if (isAcceptedIndexSpec(doc.spec)) {
-    return doc;
+    return resolveLegacyPlanningIndexUrls(doc, url);
   }
   if (isStacGazetteerCollection(doc)) {
     return normalizeStacGazetteerCollection(doc, url);
@@ -88,6 +88,70 @@ export async function loadManifest(url, fetchImpl) {
   throw new CngError('Index manifest has an unrecognized spec version.', 'INDEX_SCHEMA_MISMATCH', {
     context: { spec: doc.spec, type: doc.type },
   });
+}
+
+/** `value` is a `planning_index` this loader can actually resolve a URL
+ *  for: an object carrying both a string `url` and a string `spec`. Task
+ *  8's own shape (`{ url, spec } | undefined`) -- anything else (absent,
+ *  `null`, a bare string, one field missing) is left alone rather than
+ *  resolved or rejected: URL resolution is this function's only job, and
+ *  a malformed declaration is the Geocoder's call to refuse later, not a
+ *  reason for the manifest loader to throw. */
+function isShapedPlanningIndex(value) {
+  return typeof value === 'object' && value !== null && typeof value.url === 'string' && typeof value.spec === 'string';
+}
+
+/**
+ * Task 10b fix: a legacy manifest (`cnmw-index/1.0` | `cng-index/1.0`)
+ * passes through `loadManifest` completely untouched -- even `index.url`
+ * itself stays relative at load time, resolved only later, at USE time,
+ * by `geocoder.js`'s own `resolveManifestUrl(this._manifestUrl,
+ * manifest.index.url)`. A declared `index.planning_index.url` /
+ * `prominent_index.planning_index.url` has no such use-time resolution
+ * step anywhere downstream, though: `geocoder.js` hands
+ * `manifest.index.planning_index` straight to `openRangeIndex` as
+ * `options.sidecar`, and `planFromSidecar` (further down this file)
+ * fetches `options.sidecar.url` directly -- so a RELATIVE sidecar URL in
+ * a legacy manifest silently never engaged (fetched against the wrong
+ * base, which falls back to reading the real footer with no error ever
+ * surfaced). The STAC path has no such gap:
+ * `normalizeStacGazetteerCollection`'s `attachPlanningIndex` already
+ * resolves it at manifest-load time via `resolveHref` (task 8). This
+ * makes the legacy path match it -- resolved HERE, once, at load time --
+ * rather than adding yet another use-time resolution call downstream for
+ * just this one field.
+ *
+ * `prominent_index.planning_index.url` is resolved for the same reason
+ * even though nothing reads it today: the prominent index is always
+ * full-loaded (`geocoder.js`'s `loadFullIndex` call, never
+ * `openRangeIndex`), so no sidecar plan is ever attempted against it yet
+ * -- but task 8's STAC path already discovers and resolves one there for
+ * symmetry/forward-compatibility (a future range-mode prominent load would
+ * need it), and a legacy manifest should not be one resolution step behind
+ * the shape STAC already produces.
+ *
+ * Only those two URLs are touched; everything else in a legacy manifest
+ * -- `index.url` included -- passes through exactly as it always has.
+ * @param {Record<string, unknown>} doc
+ * @param {string} manifestUrl
+ * @returns {Record<string, unknown>} `doc` itself, unchanged, when neither
+ *   section has a resolvable `planning_index.url`; otherwise a shallow
+ *   copy with just that field (and its containing section) replaced.
+ */
+function resolveLegacyPlanningIndexUrls(doc, manifestUrl) {
+  let result = doc;
+  for (const key of ['index', 'prominent_index']) {
+    const section = doc[key];
+    const planningIndex = section?.planning_index;
+    if (!isShapedPlanningIndex(planningIndex)) continue;
+    const resolvedUrl = resolveManifestUrl(manifestUrl, planningIndex.url);
+    if (resolvedUrl === planningIndex.url) continue; // already absolute -- left unchanged
+    result = {
+      ...result,
+      [key]: { ...section, planning_index: { ...planningIndex, url: resolvedUrl } },
+    };
+  }
+  return result;
 }
 
 /**

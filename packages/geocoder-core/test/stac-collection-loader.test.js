@@ -332,7 +332,18 @@ test('a planning-index asset bound to the prominent asset lands on prominent_ind
   assert.equal('planning_index' in m.index, false);
 });
 
-test('legacy manifest: a { url, spec }-shaped index.planning_index passes through verbatim', async () => {
+// Task 10b fix: a legacy manifest's `index.planning_index.url` (and
+// `prominent_index.planning_index.url`) must be resolved against the
+// manifest's own URL at load time -- there is no later, use-time
+// resolution step for it the way there is for `index.url` itself (see
+// `resolveLegacyPlanningIndexUrls`'s doc comment in index-loader.js). The
+// original version of this test asserted full verbatim passthrough
+// including a still-relative `planning_index.url`; that assertion was the
+// bug, not a spec this fix should have weakened around -- it is replaced
+// below by one that pins the resolved URL while still proving everything
+// else in the document is untouched.
+
+test('legacy manifest: a relative index.planning_index.url is resolved against the manifest URL; the rest of the document is untouched', async () => {
   const legacy = {
     spec: 'cnmw-index/1.0',
     source: 'geoboundaries-cgaz',
@@ -349,8 +360,65 @@ test('legacy manifest: a { url, spec }-shaped index.planning_index passes throug
     boundaries: [],
     attribution: [{ text: 'geoBoundaries', license: 'CC-BY-4.0', url: 'https://www.geoboundaries.org/', share_alike: false }],
   };
+  const result = await loadManifest('https://example.test/catalog/index.json', fakeFetch(legacy));
+
+  // The one field this fix resolves.
+  assert.equal(result.index.planning_index.url, 'https://example.test/catalog/cgaz_names.pqidx.json');
+  assert.equal(result.index.planning_index.spec, 'cng-pqidx/1.0');
+
+  // Everything else -- `index.url` itself included, which stays relative
+  // at load time and is resolved later, at use time, by geocoder.js's own
+  // `resolveManifestUrl(this._manifestUrl, manifest.index.url)` -- passes
+  // through exactly as before.
+  assert.equal(result.index.url, legacy.index.url);
+  assert.equal(result.index.size, legacy.index.size);
+  assert.equal(result.index.row_groups, legacy.index.row_groups);
+  assert.deepEqual(result.boundaries, legacy.boundaries);
+  assert.deepEqual(result.attribution, legacy.attribution);
+  assert.equal(result.source, legacy.source);
+  assert.equal(result.index_version, legacy.index_version);
+  assert.equal(result.catalog_version, legacy.catalog_version);
+  assert.equal(result.rows, legacy.rows);
+  assert.deepEqual(result.levels, legacy.levels);
+});
+
+test('legacy manifest: an already-absolute index.planning_index.url is left unchanged', async () => {
+  const legacy = {
+    spec: 'cnmw-index/1.0',
+    source: 's', index_version: 'v1', catalog_version: 'cv1', rows: 1, levels: [0],
+    index: { url: './n.parquet', size: 1, planning_index: { url: 'https://cdn.example.org/n.pqidx.json', spec: 'cng-pqidx/1.0' } },
+    boundaries: [], attribution: [],
+  };
   const result = await loadManifest('https://example.test/index.json', fakeFetch(legacy));
-  assert.deepEqual(result, legacy, 'legacy manifests -- planning_index included -- must pass through untouched');
+  assert.equal(result.index.planning_index.url, 'https://cdn.example.org/n.pqidx.json');
+});
+
+test('legacy manifest: a malformed index.planning_index is left alone, not crashed on', async () => {
+  for (const malformed of [null, 'oops', 42, { spec: 'cng-pqidx/1.0' }, { url: 42, spec: 'cng-pqidx/1.0' }, { url: './n.pqidx.json' }]) {
+    const legacy = {
+      spec: 'cnmw-index/1.0',
+      source: 's', index_version: 'v1', catalog_version: 'cv1', rows: 1, levels: [0],
+      index: { url: './n.parquet', size: 1, planning_index: malformed },
+      boundaries: [], attribution: [],
+    };
+    // eslint-disable-next-line no-await-in-loop
+    const result = await loadManifest('https://example.test/catalog/index.json', fakeFetch(legacy));
+    assert.deepEqual(result.index.planning_index, malformed, JSON.stringify(malformed));
+  }
+});
+
+test('legacy manifest: a relative prominent_index.planning_index.url is resolved too', async () => {
+  const legacy = {
+    spec: 'cnmw-index/1.0',
+    source: 's', index_version: 'v1', catalog_version: 'cv1', rows: 1, levels: [0],
+    index: { url: './n.parquet', size: 1 },
+    prominent_index: { url: './prom.parquet', size: 1, planning_index: { url: './prom.pqidx.json', spec: 'cng-pqidx/1.0' } },
+    boundaries: [], attribution: [],
+  };
+  const result = await loadManifest('https://example.test/catalog/index.json', fakeFetch(legacy));
+  assert.equal(result.prominent_index.planning_index.url, 'https://example.test/catalog/prom.pqidx.json');
+  // The main index's own (absent) planning_index is untouched by resolving the prominent one.
+  assert.equal('planning_index' in result.index, false);
 });
 
 test('an unrecognised license reports share-alike as undetermined, not as false', () => {
