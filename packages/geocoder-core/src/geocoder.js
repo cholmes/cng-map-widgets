@@ -1600,10 +1600,10 @@ export class Geocoder {
    * and, when the candidate count exceeds `RANGE_MAX_CANDIDATE_GROUPS`,
    * the membership -- exact-match groups first, however many there are,
    * then the rest ranked by `footerLevelBounds`' `minLevel`, then (task
-   * 12) `maxPopulation` and bbox overlap when a sidecar's
-   * `computed_statistics`/`geometry` declare them -- a 1.0-manifest
-   * catalog, or a catalog whose sidecar declares neither, still gets
-   * `maxPopulation`/`bbox` `undefined` on `bounds`, exactly as before this
+   * 12) `maxPopulation` and bbox overlap when a host-supplied handle
+   * declares `computedStatistics`/`geometry` -- an ordinary catalog
+   * declares neither and still gets `maxPopulation`/`bbox` `undefined`
+   * on `bounds`, exactly as before this
    * task -- and, when `options.viewport` is given, bbox overlap. Per the
    * design doc's resolution 3 ("when candidates <= cap, B changes read
    * order only"), a bound source reorders the read sequence EVEN BELOW
@@ -1613,8 +1613,8 @@ export class Geocoder {
    * (`selectCandidateGroups`'s rules (a)/(c)). With no usable bound at all
    * (`footerLevelBounds` returns `null` for every handle in this
    * package's own tests, and for any catalog whose footer happens not to
-   * carry `level` statistics and whose sidecar declares no
-   * `computed_statistics`/`geometry`), both below and above the cap
+   * carry `level` statistics when the handle supplies no
+   * `computedStatistics`/`geometry` of its own), both below and above the cap
    * reduce to exactly what `searchRangeIndex` always did.
    * @param {string} queryNorm
    * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
