@@ -255,6 +255,87 @@ test('attribution falls back to the provider name when there is no citation', ()
 // `license: "other"` (its docs: "no single SPDX identifier is true of" it),
 // and a catalog that is share-alike but non-SPDX would be reported as free of
 // obligation. Same silent-under-reporting hazard as AGENTS.md pitfall 3.
+// --- task 8: a declared `cng-pqidx/1.0` planning sidecar, discovered but
+// never fetched (that's task 9's Geocoder-side lazy read, mirroring how
+// `gazetteer:aliases` -> `{ href }` is recorded here and fetched later). ---
+
+test('a bound planning-index asset populates index.planning_index with an absolute URL', () => {
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      namesIndex: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': 'cng-pqidx/1.0' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.deepEqual(m.index.planning_index, { url: 'https://example.test/catalog/names/names.pqidx.json', spec: 'cng-pqidx/1.0' });
+  assert.equal('planning_index_ignored' in m.index, false);
+});
+
+test('an unsupported cng:index_spec is not recorded as a planning_index, but the attempt is noted', () => {
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      namesIndex: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': 'cng-pqidx/2.0' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.equal(m.index.planning_index, undefined);
+  assert.equal(m.index.planning_index_ignored.url, 'https://example.test/catalog/names/names.pqidx.json');
+  assert.match(m.index.planning_index_ignored.reason, /cng-pqidx\/2\.0/);
+});
+
+test('an index-role asset with no cng:index_spec at all is not assumed compatible', () => {
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      namesIndex: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.equal(m.index.planning_index, undefined);
+  assert.match(m.index.planning_index_ignored.reason, /cng:index_spec/);
+});
+
+test('no cng:indexes binding at all -> no planning_index, and no ignored note either', () => {
+  const m = normalizeStacGazetteerCollection(minimalCollection(), 'https://example.test/catalog/names/collection.json');
+  assert.equal('planning_index' in m.index, false);
+  assert.equal('planning_index_ignored' in m.index, false);
+});
+
+test('a planning-index asset bound to the prominent asset lands on prominent_index, not index', () => {
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      prominent: { href: './names_prominent.parquet', roles: ['gazetteer-index', 'prominent'], 'file:size': 100, 'table:row_count': 1 },
+      prominentIdx: { href: './names_prominent.pqidx.json', roles: ['index'], 'cng:indexes': 'prominent', 'cng:index_spec': 'cng-pqidx/1.0' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.deepEqual(m.prominent_index.planning_index, { url: 'https://example.test/catalog/names/names_prominent.pqidx.json', spec: 'cng-pqidx/1.0' });
+  assert.equal('planning_index' in m.index, false);
+});
+
+test('legacy manifest: a { url, spec }-shaped index.planning_index passes through verbatim', async () => {
+  const legacy = {
+    spec: 'cnmw-index/1.0',
+    source: 'geoboundaries-cgaz',
+    index_version: 'v1',
+    catalog_version: 'cv1',
+    rows: 52398,
+    levels: [0, 1, 2],
+    index: {
+      url: './cgaz_names.parquet',
+      size: 3901414,
+      row_groups: 35,
+      planning_index: { url: './cgaz_names.pqidx.json', spec: 'cng-pqidx/1.0' },
+    },
+    boundaries: [],
+    attribution: [{ text: 'geoBoundaries', license: 'CC-BY-4.0', url: 'https://www.geoboundaries.org/', share_alike: false }],
+  };
+  const result = await loadManifest('https://example.test/index.json', fakeFetch(legacy));
+  assert.deepEqual(result, legacy, 'legacy manifests -- planning_index included -- must pass through untouched');
+});
+
 test('an unrecognised license reports share-alike as undetermined, not as false', () => {
   const base = {
     type: 'Collection',

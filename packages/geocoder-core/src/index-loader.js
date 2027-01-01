@@ -146,6 +146,74 @@ function hasRole(asset, role) {
 }
 
 /**
+ * The one `cng:index_spec` value task 8 accepts for a gazetteer's own
+ * declared PLANNING sidecar -- a published `cng-pqidx/1.0` index of the
+ * gazetteer-index (or prominent-index) parquet's own footer, read by
+ * `@cngeo/spec`'s `cng-pqidx/1.0` reader (moved there from extract-core,
+ * task 7). This is discovery only: nothing here fetches it.
+ */
+const PLANNING_INDEX_SPEC = 'cng-pqidx/1.0';
+
+/**
+ * Find a declared planning sidecar bound to one gazetteer asset, by KEY --
+ * mirrors extract-core's `indexAssetFor` (`partitions.js`): an asset with
+ * `roles` including `'index'` and `cng:indexes` equal to the bound asset's
+ * own key in `collection.assets`, never inferred from a naming convention.
+ *
+ * Unlike `indexAssetFor`, a `cng:index_spec` this build does not recognise
+ * -- including one simply absent -- is not treated as "assume compatible".
+ * There is no reader-fallback argument for being lenient here the way
+ * there is in extract-core (a part is still read from its own footer when
+ * its index is skipped): this is pure manifest discovery, recorded for a
+ * Geocoder that will fetch it lazily later (task 9), so a binding this
+ * loader cannot vouch for is recorded as IGNORED, with why, rather than
+ * recorded as usable on a guess.
+ *
+ * @param {[string, Record<string, unknown>][]} assetEntries `Object.entries(collection.assets)`
+ * @param {string} dataKey the key (in `collection.assets`) of the asset a sidecar would describe
+ * @param {(href: string) => string} resolveHref
+ * @returns {{ planningIndex?: { url: string, spec: string }, ignored?: { url: string, reason: string } }}
+ */
+function resolvePlanningIndex(assetEntries, dataKey, resolveHref) {
+  for (const [, asset] of assetEntries) {
+    if (!asset || typeof asset !== 'object') continue;
+    if (!hasRole(asset, 'index')) continue;
+    if (asset['cng:indexes'] !== dataKey) continue;
+    if (typeof asset.href !== 'string' || !asset.href) continue;
+    const url = resolveHref(asset.href);
+    const spec = asset['cng:index_spec'];
+    if (spec === PLANNING_INDEX_SPEC) {
+      return { planningIndex: { url, spec } };
+    }
+    return {
+      ignored: {
+        url,
+        reason: spec === undefined ? 'bound by cng:indexes, but declares no cng:index_spec' : `unsupported cng:index_spec "${spec}"`,
+      },
+    };
+  }
+  return {};
+}
+
+/**
+ * Apply `resolvePlanningIndex`'s result onto a manifest's `index` or
+ * `prominent_index` entry (mutates `target` in place): `planning_index`
+ * when accepted, `planning_index_ignored` when a binding was found but
+ * rejected, or neither key at all when there was no binding (design doc's
+ * "no binding -> undefined" -- silent, not a reason to report).
+ * @param {Record<string, unknown>} target
+ * @param {[string, Record<string, unknown>][]} assetEntries
+ * @param {string|undefined} dataKey
+ * @param {(href: string) => string} resolveHref
+ */
+function attachPlanningIndex(target, assetEntries, dataKey, resolveHref) {
+  if (dataKey === undefined) return;
+  const { planningIndex, ignored } = resolvePlanningIndex(assetEntries, dataKey, resolveHref);
+  if (planningIndex) target.planning_index = planningIndex;
+  else if (ignored) target.planning_index_ignored = ignored;
+}
+
+/**
  * Normalise a STAC Collection declaring the `gazetteer`/`gazetteer-boundaries`
  * extensions (issue #1) into the bespoke internal manifest shape that the
  * rest of geocoder-core already consumes (`REQUIRED_COLUMNS`/`assertSchema`
@@ -161,11 +229,14 @@ function hasRole(asset, role) {
  */
 export function normalizeStacGazetteerCollection(collection, collectionUrl) {
   const assets = collection.assets ?? {};
+  const assetEntries = Object.entries(assets);
   const assetList = Object.values(assets);
 
-  const indexCandidates = assetList.filter((a) => hasRole(a, 'gazetteer-index'));
-  const indexAsset = indexCandidates.find((a) => !hasRole(a, 'prominent'));
-  const prominentAsset = indexCandidates.find((a) => hasRole(a, 'prominent'));
+  const indexCandidateEntries = assetEntries.filter(([, a]) => hasRole(a, 'gazetteer-index'));
+  const indexEntry = indexCandidateEntries.find(([, a]) => !hasRole(a, 'prominent'));
+  const prominentEntry = indexCandidateEntries.find(([, a]) => hasRole(a, 'prominent'));
+  const indexAsset = indexEntry?.[1];
+  const prominentAsset = prominentEntry?.[1];
 
   if (!indexAsset) {
     throw new CngError(
@@ -190,6 +261,12 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
       footer_metadata_bytes: indexAsset['gazetteer:footer_metadata_bytes'],
     },
   };
+  // Task 8, "declare a planning sidecar in the manifest": a `cng-pqidx/1.0`
+  // sidecar of the gazetteer-index parquet's OWN footer, bound by
+  // `cng:indexes` to this asset's key (`indexEntry[0]`) -- discovered here,
+  // fetched lazily by the Geocoder later (task 9), same division of labor
+  // as `gazetteer:aliases` -> `{ href }` above.
+  attachPlanningIndex(manifest.index, assetEntries, indexEntry?.[0], resolveHref);
 
   if (collection.version !== undefined) {
     manifest.index_version = collection.version;
@@ -248,6 +325,10 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
       feature_id_column: prominentAsset['gazetteer:feature_id_column'] ?? 'feature_id',
       footer_metadata_bytes: prominentAsset['gazetteer:footer_metadata_bytes'],
     };
+    // Same binding, against the PROMINENT asset's own key, so a planning
+    // sidecar of the prominent subset (which has its own, smaller footer)
+    // lands on `prominent_index`, never on `index`.
+    attachPlanningIndex(manifest.prominent_index, assetEntries, prominentEntry?.[0], resolveHref);
   }
 
   // Boundaries: one source asset per level x variant, flattened in the
