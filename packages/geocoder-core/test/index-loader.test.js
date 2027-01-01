@@ -453,6 +453,42 @@ test('group reads project contract columns only', async () => {
   assert.equal(rows[0].addr_parity, 'even');
 });
 
+// --- geocoder.js wiring: manifest range_encoding.columns -> openRangeIndex
+//
+// The two tests above exercise `openRangeIndex`/`readRangeGroup` directly;
+// these cover the other half, that `Geocoder#load()` actually reaches into
+// `this._rangeEncoding` (already resolved by `_resolveAddressMetadata`,
+// earlier in `_doLoad`) and forwards its declared column renames, using the
+// same `__deps` seam as `loadAndCaptureByteLength`/`loadAndCaptureGroupCacheSize`
+// above.
+
+async function loadAndCaptureRangeEncodingColumns(manifestExtra) {
+  const seenOptions = [];
+  const manifest = { ...rangeManifest(0), ...manifestExtra };
+  const deps = {
+    loadManifest: async () => manifest,
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seenOptions.push(options);
+      return { groups: [], rows: 0 };
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  await geocoder.load();
+  return seenOptions[0].rangeEncodingColumns;
+}
+
+test('Geocoder#load(): no declared range_encoding reaches openRangeIndex as an empty rangeEncodingColumns', async () => {
+  assert.deepEqual(await loadAndCaptureRangeEncodingColumns({}), []);
+});
+
+test('Geocoder#load(): a declared range_encoding.columns renaming reaches openRangeIndex as rangeEncodingColumns', async () => {
+  const columns = await loadAndCaptureRangeEncodingColumns({
+    range_encoding: { pattern: 'low-high-prefix', columns: { low: 'house_low', high: 'house_high', parity: 'parity_flag' } },
+  });
+  assert.deepEqual(columns.sort(), ['house_high', 'house_low', 'parity_flag']);
+});
+
 test('projection keeps renamed feature_id column', async () => {
   setHyparquetModules({ hyparquet, compressors });
   const bytes = buildProjectionFixtureParquet({ idColumn: 'shape_id' });
