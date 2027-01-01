@@ -30,6 +30,13 @@
  * the constructor stores them and nothing merges them into a search, so
  * setting either one here is a silent no-op. Pass them to `search()`,
  * which is the only place they are read.
+ *
+ * `groupCacheSize` sizes the row-group LRU a range-mode index's handle
+ * carries (`handle.groupCache`, see index-loader.js's `createGroupCache`)
+ * -- shared by plain search AND the address ladder, not an address-only
+ * knob, despite `addresses.groupCacheSize` (below) being where it used to
+ * live and still working as an alias. The top-level field wins when both
+ * are given.
  * @typedef {{
  *   indexUrl?: string|string[],
  *   limit?: number,
@@ -39,6 +46,7 @@
  *   viewport?: import('@cngeo/spec').BBox,
  *   geometry?: GeometryResolverOptions,
  *   addresses?: boolean|'auto'|Record<string, unknown>,
+ *   groupCacheSize?: number,
  *   fuzzy?: boolean|{ minSimilarity?: number },
  *   ranking?: Record<string, unknown>,
  *   diversity?: Record<string, unknown>,

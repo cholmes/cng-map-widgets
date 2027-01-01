@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { parquetWriteBuffer } from 'hyparquet-writer';
-import { openRangeIndex, searchRangeIndex } from '../src/index-loader.js';
+import {
+  openRangeIndex,
+  searchRangeIndex,
+  createGroupCache,
+  DEFAULT_GROUP_CACHE_SIZE,
+  DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
+} from '../src/index-loader.js';
+import { DEFAULT_ADDRESS_MAX_GROUPS } from '../src/address-search.js';
 import { Geocoder } from '../src/index.js';
 import { setHyparquetModules, clearHyparquetModules } from '../src/cdn.js';
 
@@ -292,4 +299,91 @@ test('searchRangeIndex: a failed group read is retried on the next call, not rep
   );
   assert.equal(flaky.callsByRowStart.get(4), 2, 'the failed group was read again (failed once, then retried once)');
   assert.equal(flaky.callsByRowStart.get(2), 1, 'the group that succeeded the first time was never re-read -- its cache entry survived the sibling failure');
+});
+
+// --- Task 4 code review fix, Important 1: shared cache sizing ------------
+//
+// A cache sized at exactly one consumer's own per-query cap (24, for both
+// `DEFAULT_RANGE_MAX_CANDIDATE_GROUPS` and `DEFAULT_ADDRESS_MAX_GROUPS`)
+// can be wholly evicted by a single query of the OTHER kind: one
+// unselective plain-search keystroke fills all 24 slots with its own
+// groups, and the address ladder that runs right after it on the same
+// query starts cold. `DEFAULT_GROUP_CACHE_SIZE` doubles the larger of the
+// two per-query caps so a single query of either kind can fill at most
+// half the cache.
+
+test('DEFAULT_GROUP_CACHE_SIZE is double the larger of the two per-query caps, not equal to either', () => {
+  assert.equal(DEFAULT_GROUP_CACHE_SIZE, Math.max(DEFAULT_RANGE_MAX_CANDIDATE_GROUPS, DEFAULT_ADDRESS_MAX_GROUPS) * 2);
+  assert.ok(DEFAULT_GROUP_CACHE_SIZE > DEFAULT_RANGE_MAX_CANDIDATE_GROUPS);
+  assert.ok(DEFAULT_GROUP_CACHE_SIZE > DEFAULT_ADDRESS_MAX_GROUPS);
+});
+
+test('createGroupCache: a full-width plain search does not evict a previously cached address-ladder group', () => {
+  // Default size (createGroupCache() with no argument) is what
+  // openRangeIndex attaches when the caller supplies no groupCacheSize --
+  // the case this fix is about.
+  const cache = createGroupCache();
+
+  // The address ladder has already cached its own full DEFAULT_ADDRESS_MAX_GROUPS
+  // worth of groups, at indices that do not collide with the plain-search
+  // indices used below.
+  const addressIndices = Array.from({ length: DEFAULT_ADDRESS_MAX_GROUPS }, (_, i) => 10_000 + i);
+  for (const i of addressIndices) cache.set(i, Promise.resolve([{ marker: `address-${i}` }]));
+
+  // The most unselective plain search possible: DEFAULT_RANGE_MAX_CANDIDATE_GROUPS
+  // distinct, brand-new groups -- the worst case searchRangeIndex itself
+  // ever asks for in one query.
+  const searchIndices = Array.from({ length: DEFAULT_RANGE_MAX_CANDIDATE_GROUPS }, (_, i) => i);
+  for (const i of searchIndices) cache.set(i, Promise.resolve([{ marker: `search-${i}` }]));
+
+  // A cache sized at exactly 24 (either consumer's own per-query cap)
+  // would have evicted every single address-ladder entry by now. At 48,
+  // both full per-query sets fit at once.
+  for (const i of addressIndices) {
+    assert.ok(cache.get(i) !== undefined, `address group ${i} was evicted by the plain search`);
+  }
+});
+
+// --- Task 4 code review fix, Important 2: a top-level, shared option -----
+//
+// `groupCacheSize` sizes a cache shared by plain search and the address
+// ladder, but its only knob used to live under `addresses`, which reads as
+// address-only. `GeocoderOptions.groupCacheSize` is now the top-level
+// field; `addresses.groupCacheSize` keeps working as an alias, and the
+// top-level field wins when both are given.
+
+async function loadAndCaptureGroupCacheSize(geocoderOptions) {
+  const seenOptions = [];
+  const deps = {
+    loadManifest: async () => rangeManifest(0),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seenOptions.push(options);
+      return { groups: [], rows: 0 };
+    },
+  };
+  const geocoder = new Geocoder({
+    indexUrl: 'https://example.test/index.json',
+    loadStrategy: 'range',
+    __deps: deps,
+    ...geocoderOptions,
+  });
+  await geocoder.load();
+  return seenOptions[0].groupCacheSize;
+}
+
+test('Geocoder#load(): a top-level groupCacheSize reaches openRangeIndex', async () => {
+  assert.equal(await loadAndCaptureGroupCacheSize({ groupCacheSize: 99 }), 99);
+});
+
+test('Geocoder#load(): addresses.groupCacheSize still works as an alias when no top-level option is given', async () => {
+  assert.equal(await loadAndCaptureGroupCacheSize({ addresses: { groupCacheSize: 77 } }), 77);
+});
+
+test('Geocoder#load(): the top-level groupCacheSize wins when both are given', async () => {
+  assert.equal(await loadAndCaptureGroupCacheSize({ groupCacheSize: 99, addresses: { groupCacheSize: 77 } }), 99);
+});
+
+test('Geocoder#load(): with neither given, openRangeIndex gets DEFAULT_GROUP_CACHE_SIZE, not the old address-only default of 24', async () => {
+  assert.equal(await loadAndCaptureGroupCacheSize({}), DEFAULT_GROUP_CACHE_SIZE);
 });

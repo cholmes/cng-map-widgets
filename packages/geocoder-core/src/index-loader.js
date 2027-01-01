@@ -8,6 +8,7 @@
 
 import { CngError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
+import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 
 const REQUIRED_COLUMNS = ['name', 'name_norm', 'level', 'country', 'feature_id', 'source', 'bbox'];
 // Optional columns a client reads when present, but never requires:
@@ -470,8 +471,9 @@ export function prefixRange(arr, prefix) {
  *   declared size is coerced to by the caller) reproduces today's behavior exactly: hyparquet
  *   HEADs for it.
  *   `groupCacheSize`, when given, sizes the row-group LRU attached to the returned handle
- *   (`handle.groupCache`, see `createGroupCache`) -- `GeocoderOptions.addresses.groupCacheSize`,
- *   threaded through. `undefined` falls back to `createGroupCache`'s own default (24).
+ *   (`handle.groupCache`, see `createGroupCache`) -- `GeocoderOptions.groupCacheSize` (or its
+ *   `addresses.groupCacheSize` alias), threaded through. `undefined` falls back to
+ *   `createGroupCache`'s own default (`DEFAULT_GROUP_CACHE_SIZE`, further down this file).
  */
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
@@ -541,10 +543,16 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
  * `get()` also refreshes recency on a hit, so eviction (inside `set()`,
  * once `maxEntries` is reached) always drops the least-recently-touched
  * entry.
+ *
+ * Default `maxEntries` is `DEFAULT_GROUP_CACHE_SIZE` (defined further
+ * down, near `DEFAULT_RANGE_MAX_CANDIDATE_GROUPS`) -- NOT either
+ * consumer's own per-query cap, deliberately: see that constant's doc
+ * comment for why sizing this at exactly one consumer's cap lets the
+ * other consumer's query evict it wholesale.
  * @param {number} [maxEntries]
  * @returns {{ get(index: number): Promise<object[]>|undefined, set(index: number, promise: Promise<object[]>): void, delete(index: number): void }}
  */
-export function createGroupCache(maxEntries = 24) {
+export function createGroupCache(maxEntries = DEFAULT_GROUP_CACHE_SIZE) {
   const map = new Map();
   return {
     get(index) {
@@ -623,8 +631,12 @@ export function readRangeGroup(handle, groupIndex) {
   if (cached) return cached;
   const promise = readRangeGroupUncached(handle, groupIndex).catch((err) => {
     // A failed read must not poison the cache: the next call should try
-    // again, not replay the failure.
-    cache.delete(groupIndex);
+    // again, not replay the failure. Guarded (review finding #3): only
+    // delete if THIS promise is still the one cached at this index -- a
+    // slower failure arriving after a newer `set()` already replaced this
+    // slot (e.g. a later call that raced ahead and already succeeded)
+    // must not evict that newer, good entry.
+    if (cache.get(groupIndex) === promise) cache.delete(groupIndex);
     throw err;
   });
   cache.set(groupIndex, promise);
@@ -661,6 +673,32 @@ export const DEFAULT_RANGE_GROUP_CONCURRENCY = 5;
  *  character -- is not a case this function tries to answer completely;
  *  see that function's doc comment for the honest semantics. */
 export const DEFAULT_RANGE_MAX_CANDIDATE_GROUPS = 24;
+
+/**
+ * Default size of the row-group LRU `openRangeIndex` attaches to a handle
+ * (`createGroupCache`'s own default `maxEntries`, used whenever
+ * `options.groupCacheSize` is not given to `openRangeIndex`).
+ *
+ * Code review on the task that introduced the shared cache (follow-up
+ * "plain-search row-group cache") caught this: sizing it at exactly one
+ * consumer's own per-query cap -- 24, for both `DEFAULT_RANGE_MAX_CANDIDATE_GROUPS`
+ * above (plain search) and `DEFAULT_ADDRESS_MAX_GROUPS` (the address
+ * ladder, address-search.js) -- means one unselective plain-search
+ * keystroke can fill every slot and evict every group the address
+ * ladder's very next probe needs, leaving it to start cold; a broad
+ * address-ladder widening stage can do the same to plain search. Sizing
+ * the shared cache at DOUBLE the larger of the two per-query caps means a
+ * single query of either kind can fill at most half the cache, leaving
+ * room for the other kind's groups to survive.
+ *
+ * Honest memory bound: this doubles the worst case this follow-up's
+ * single shared cache introduced -- 24 decoded row groups held at once,
+ * sized to match the one cache that existed before it (the address
+ * ladder's own, separate from plain search's previous total absence of
+ * one) -- to 48 decoded row groups held at once. That is double, not
+ * free; stated here rather than left implicit in the `* 2` below.
+ */
+export const DEFAULT_GROUP_CACHE_SIZE = Math.max(DEFAULT_RANGE_MAX_CANDIDATE_GROUPS, DEFAULT_ADDRESS_MAX_GROUPS) * 2;
 
 /**
  * Fetch only the row group(s) that can contain `prefix` and filter to an

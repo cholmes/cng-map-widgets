@@ -57,6 +57,7 @@ export {
   createGroupCache,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
+  DEFAULT_GROUP_CACHE_SIZE,
 } from './index-loader.js';
 export {
   BUILT_IN_ALIAS_TABLES,

@@ -21,6 +21,7 @@ import {
   prefixRange,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
+  DEFAULT_GROUP_CACHE_SIZE,
 } from './index-loader.js';
 import {
   resolveAliasTable,
@@ -412,8 +413,15 @@ export class Geocoder {
      *  probes into the same neighbourhood of the index (see
      *  `_readAddressRangeGroup`) AND plain search's overlapping
      *  keystroke-to-keystroke row groups (`searchRangeIndex`). One cache
-     *  per handle, not two. */
-    this._addressGroupCacheMax = options.addresses?.groupCacheSize ?? 24;
+     *  per handle, not two -- so this is NOT an address-only setting
+     *  despite where it used to live. `GeocoderOptions.groupCacheSize` is
+     *  the top-level field; `addresses.groupCacheSize` is kept working as
+     *  an alias (the top-level field wins when both are given), since
+     *  that's where published code and the README already point it.
+     *  Falls back to `DEFAULT_GROUP_CACHE_SIZE`, not either consumer's
+     *  own per-query cap -- see that constant's doc comment (index-loader.js)
+     *  for why the two must differ. */
+    this._groupCacheSize = options.groupCacheSize ?? options.addresses?.groupCacheSize ?? DEFAULT_GROUP_CACHE_SIZE;
 
     /** @type {'idle'|'loading'|'ready'|'error'} */
     this._state = 'idle';
@@ -586,8 +594,8 @@ export class Geocoder {
           byteLength: toFiniteNumber(manifest.index?.size),
           // Follow-up "plain-search row-group cache": ONE cache per handle
           // (`handle.groupCache`), shared by the address ladder and plain
-          // search alike -- see `_addressGroupCacheMax`'s own comment.
-          groupCacheSize: this._addressGroupCacheMax,
+          // search alike -- see `_groupCacheSize`'s own comment.
+          groupCacheSize: this._groupCacheSize,
         });
 
     const applyMainIndex = (handle) => {

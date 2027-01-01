@@ -141,6 +141,7 @@ Verified by [`docs/verify-snippets.mjs`](../../docs/verify-snippets.mjs)
 | `fuzzy` | `boolean \| { minSimilarity?, minQueryLength? }` | `{ minSimilarity: 0.9, minQueryLength: 3 }` | yes | The typo fallback below. `false` disables it. |
 | `geometry` | `GeometryResolverOptions` | `{ resolution: 'display' }` | yes | Defaults for `select()`. |
 | `addresses` | `boolean \| 'auto' \| AddressOptions` | `'auto'` | yes | Address matching — see [Addresses](#addresses). `'auto'` is on only for a catalog declaring `gazetteer:range_encoding`; `true` opts in against one that declares nothing. |
+| `groupCacheSize` | `number` | `DEFAULT_GROUP_CACHE_SIZE` (48) | yes | Size of the range-mode row-group LRU (`handle.groupCache`) — **shared** by plain search and the address ladder, not address-only despite `addresses.groupCacheSize` (kept working as an alias; this top-level field wins when both are given). Only read in `loadStrategy: 'range'`/`'auto'`-to-`'range'` mode. |
 | `onVersionSkew` | `'error' \| 'warn' \| 'ignore'` | `'error'` | yes | |
 | `fetch` | `typeof fetch` | `globalThis.fetch` | yes | Every request goes through this. |
 | `signal` | `AbortSignal` | — | **no** | Pass a signal to `load()`/`search()`/`select()` instead. |
@@ -178,7 +179,7 @@ annotated with `moreCount`. `maxPerGroup` caps rows per `(country, level)`
 group instead of shrinking the list. `maxPerGroup: null` disables the cap.
 
 `AddressOptions` (see [Addresses](#addresses)): `{ enabled, maxGroups = 24,
-maxVariants = 6, maxDirectionals = 8, relaxMinTokens = 2, groupCacheSize = 24,
+maxVariants = 6, maxDirectionals = 8, relaxMinTokens = 2, groupCacheSize,
 interpolate = true, directional = true, suffix = true, relax = true,
 suggest = true, locale, aliases }`. `enabled` is the tri-state behind
 `addresses: true | false | 'auto'` — omit it and the object still means
@@ -186,7 +187,11 @@ suggest = true, locale, aliases }`. `enabled` is the tri-state behind
 built-in folding table when the catalog declares none (an unrecognized one
 folds nothing, deliberately); `aliases` hands in a `gazetteer:aliases`-shaped
 table directly, and **wins over the catalog's**, so dropping it is the whole
-migration once a catalog declares its own.
+migration once a catalog declares its own. `groupCacheSize` here is an
+**alias** for the top-level `GeocoderOptions.groupCacheSize` (above) — it
+reads as an address setting because that's where it used to live, but the
+row-group cache it sizes is shared with plain search, and the top-level
+field wins when both are set.
 
 `GeometryResolverOptions`: `{ resolution = 'display', upgradeDisplay = false,
 filterVertexCeiling = 10_000, displayVertexCeiling = 200_000 }`.
