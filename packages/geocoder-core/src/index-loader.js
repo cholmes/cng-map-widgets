@@ -461,7 +461,7 @@ export function prefixRange(arr, prefix) {
  * @param {string} parquetUrl
  * @param {typeof fetch} fetchImpl
  * @param {number} initialFetchSize
- * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number }} [options] see
+ * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number }} [options] see
  *   `projectRow` in the full-load path above for `featureIdColumn`/`defaultSource` (carried on the
  *   returned handle so `searchRangeIndex` can project its rows onto the same canonical schema).
  *   `byteLength`, when given, is the manifest's own declared `index.size` -- passed straight
@@ -469,6 +469,9 @@ export function prefixRange(arr, prefix) {
  *   learn a size the manifest already answered. `undefined` (the default, and what a non-numeric
  *   declared size is coerced to by the caller) reproduces today's behavior exactly: hyparquet
  *   HEADs for it.
+ *   `groupCacheSize`, when given, sizes the row-group LRU attached to the returned handle
+ *   (`handle.groupCache`, see `createGroupCache`) -- `GeocoderOptions.addresses.groupCacheSize`,
+ *   threaded through. `undefined` falls back to `createGroupCache`'s own default (24).
  */
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
@@ -512,6 +515,56 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     loadMs,
     featureIdColumn: options.featureIdColumn ?? 'feature_id',
     defaultSource: options.defaultSource,
+    groupCache: createGroupCache(options.groupCacheSize),
+  };
+}
+
+/**
+ * A small LRU of decoded-row-group-read promises, keyed by group index.
+ *
+ * Extracted from what was `Geocoder#_readAddressRangeGroup`'s own
+ * `this._addressGroupCache` (follow-up task "plain-search row-group
+ * cache"): the address ladder's repeated probes into the same
+ * neighbourhood of the index, and a plain search's overlapping
+ * keystroke-to-keystroke row groups, are the same problem -- the same
+ * group fetched several times in one query, and again on the next one --
+ * so there is now exactly ONE cache per range handle (`openRangeIndex`
+ * attaches it as `handle.groupCache`), consulted by both `readRangeGroup`
+ * (the address path, and this cache's own read primitive) and
+ * `searchRangeIndex` (plain search), not two separate caches.
+ *
+ * Promise-valued and keyed by group index: the value is stored via
+ * `set()` *before* the read it guards has settled, so two concurrent
+ * callers asking for the same group share the one in-flight read instead
+ * of issuing two. A failed read's promise is evicted (`delete()`) by the
+ * caller so the next call retries rather than replaying the failure.
+ * `get()` also refreshes recency on a hit, so eviction (inside `set()`,
+ * once `maxEntries` is reached) always drops the least-recently-touched
+ * entry.
+ * @param {number} [maxEntries]
+ * @returns {{ get(index: number): Promise<object[]>|undefined, set(index: number, promise: Promise<object[]>): void, delete(index: number): void }}
+ */
+export function createGroupCache(maxEntries = 24) {
+  const map = new Map();
+  return {
+    get(index) {
+      const cached = map.get(index);
+      if (cached === undefined) return undefined;
+      // Touch: move to the end of the Map's iteration order, which is
+      // what `set`'s eviction below reads as "oldest".
+      map.delete(index);
+      map.set(index, cached);
+      return cached;
+    },
+    set(index, promise) {
+      if (!map.has(index) && map.size >= maxEntries) {
+        map.delete(map.keys().next().value);
+      }
+      map.set(index, promise);
+    },
+    delete(index) {
+      map.delete(index);
+    },
   };
 }
 
@@ -543,15 +596,45 @@ export function findCandidateGroups(groups, prefix) {
  * `address-search.js`). That search needs the group's rows *unfiltered*,
  * so it can test each one against the range it encodes.
  *
- * Deliberately not cached here. A cache's lifetime is a session's, not a
- * function call's, and this package already has exactly one place that
- * owns per-session index state -- the `Geocoder` instance. See its
- * `_readAddressRangeGroup`.
+ * Cached through `handle.groupCache` (`createGroupCache`, above) when the
+ * handle carries one -- `openRangeIndex` always attaches one, so this is
+ * the normal case; a handle built by hand (plenty of tests do, and a
+ * couple of older call sites still can) simply gets the uncached read it
+ * always got. The address ladder's repeated probes into the same
+ * neighbourhood of the index are what originally motivated this (see
+ * `Geocoder#_readAddressRangeGroup`, which now just delegates here), and
+ * `searchRangeIndex` below shares the very same cache for the same
+ * reason: consecutive keystrokes' candidate groups overlap heavily.
+ *
+ * Not itself an `async function`: the cache check-and-set has to happen
+ * *before* the first `await`, synchronously, so two concurrent callers
+ * asking for the same never-yet-cached group both see the same `set()`
+ * result and share one in-flight read rather than issuing two. A failed
+ * read's promise is evicted so the next call retries instead of replaying
+ * the failure.
  * @param {ReturnType<typeof openRangeIndex> extends Promise<infer T> ? T : never} handle
  * @param {number} groupIndex
  * @returns {Promise<object[]>}
  */
-export async function readRangeGroup(handle, groupIndex) {
+export function readRangeGroup(handle, groupIndex) {
+  const cache = handle.groupCache;
+  if (!cache) return readRangeGroupUncached(handle, groupIndex);
+  const cached = cache.get(groupIndex);
+  if (cached) return cached;
+  const promise = readRangeGroupUncached(handle, groupIndex).catch((err) => {
+    // A failed read must not poison the cache: the next call should try
+    // again, not replay the failure.
+    cache.delete(groupIndex);
+    throw err;
+  });
+  cache.set(groupIndex, promise);
+  return promise;
+}
+
+/** The actual group read, with no cache involved -- `readRangeGroup`'s cache
+ *  wrapper, and `searchRangeIndex`'s workers via `readRangeGroup` itself,
+ *  are the only callers. */
+async function readRangeGroupUncached(handle, groupIndex) {
   const { hyparquet, compressors } = await loadHyparquet();
   const g = handle.groups[groupIndex];
   if (!g) return [];
@@ -633,17 +716,12 @@ export const DEFAULT_RANGE_MAX_CANDIDATE_GROUPS = 24;
  * @param {{ concurrency?: number, maxGroups?: number, onBatch?: (rowsSoFar: object[], info: { completed: number, total: number, truncated: boolean }) => void }} [options]
  */
 export async function searchRangeIndex(handle, prefix, options = {}) {
-  const { hyparquet, compressors } = await loadHyparquet();
   const concurrency = options.concurrency ?? DEFAULT_RANGE_GROUP_CONCURRENCY;
   const maxGroups = options.maxGroups ?? DEFAULT_RANGE_MAX_CANDIDATE_GROUPS;
 
   const allCandidates = findCandidateGroups(handle.groups, prefix);
   const truncated = allCandidates.length > maxGroups;
   const candidateIdx = truncated ? allCandidates.slice(0, maxGroups) : allCandidates;
-
-  const { featureIdColumn, defaultSource } = handle;
-  const needsProjection = featureIdColumn !== 'feature_id' || defaultSource !== undefined;
-  const project = (r) => (needsProjection ? projectRow(r, { featureIdColumn, defaultSource }) : r);
 
   let allRows = [];
   let completed = 0;
@@ -653,15 +731,14 @@ export async function searchRangeIndex(handle, prefix, options = {}) {
     for (;;) {
       const i = cursor++;
       if (i >= candidateIdx.length) return;
-      const g = handle.groups[candidateIdx[i]];
-      const rows = await hyparquet.parquetReadObjects({
-        file: handle.file,
-        metadata: handle.metadata,
-        rowStart: g.rowStart,
-        rowEnd: g.rowEnd,
-        compressors,
-      });
-      const matched = rows.filter((r) => r.name_norm && r.name_norm.startsWith(prefix)).map(project);
+      // `readRangeGroup` is the one shared read primitive (cached via
+      // `handle.groupCache` when the handle carries one, see its doc
+      // comment): already projected onto the canonical schema, so no
+      // separate `projectRow` step is needed here. A keystroke whose
+      // candidate groups overlap the previous one's pays for the overlap
+      // only once.
+      const rows = await readRangeGroup(handle, candidateIdx[i]);
+      const matched = rows.filter((r) => r.name_norm && r.name_norm.startsWith(prefix));
       // Single-threaded JS: this read-then-write of `allRows`/`completed`
       // never straddles an `await`, so two workers can never interleave
       // in the middle of it -- no lock needed.

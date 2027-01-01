@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { parquetWriteBuffer } from 'hyparquet-writer';
-import { openRangeIndex } from '../src/index-loader.js';
+import { openRangeIndex, searchRangeIndex } from '../src/index-loader.js';
 import { Geocoder } from '../src/index.js';
 import { setHyparquetModules, clearHyparquetModules } from '../src/cdn.js';
 
@@ -172,4 +172,124 @@ test('Geocoder#load(): an absent index.size (no size field at all) coerces to by
   const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
   await geocoder.load();
   assert.equal(seenOptions[0].byteLength, undefined);
+});
+
+// --- Task 4, "plain-search row-group cache" -------------------------------
+//
+// `searchRangeIndex` had NO cache at all: consecutive keystrokes ("sa" then
+// "san") whose candidate row groups overlap re-fetch the same groups from
+// scratch every time, even though `readRangeGroup`'s caller
+// (`Geocoder#_readAddressRangeGroup`) already had exactly this LRU for the
+// address ladder's own repeated probes. `createGroupCache` extracts that
+// LRU so `openRangeIndex` can attach ONE of it to the handle
+// (`handle.groupCache`), and both `searchRangeIndex` and `readRangeGroup`
+// consult it -- these tests exercise the real `openRangeIndex` +
+// `searchRangeIndex` against a real parquet fixture, over the same
+// Range-honoring fake fetch used above, and count actual HTTP requests.
+
+/**
+ * Eight rows, sorted by `name_norm` exactly as a real index's builder would
+ * sort them, laid out so that a "sa" search and a later "san" search
+ * candidate DIFFERENT but OVERLAPPING sets of row groups (rowGroupSize: 2
+ * gives four groups of two rows each; "san"'s candidates are a strict
+ * subset of "sa"'s).
+ */
+function buildSearchFixtureParquet() {
+  const names = ['Sacramento', 'Salem', 'San Antonio', 'San Diego', 'San Francisco', 'Santa Fe', 'Saratoga', 'Seattle'];
+  const nameNorms = names.map((n) => n.toLowerCase());
+  for (let i = 1; i < nameNorms.length; i++) {
+    if (!(nameNorms[i - 1] < nameNorms[i])) throw new Error(`fixture rows must be sorted: ${nameNorms[i - 1]} < ${nameNorms[i]}`);
+  }
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'name', data: names, type: 'STRING', nullable: false },
+      { name: 'name_norm', data: nameNorms, type: 'STRING', nullable: false },
+      { name: 'feature_id', data: names.map((_, i) => `f${i}`), type: 'STRING', nullable: false },
+    ],
+    rowGroupSize: 2,
+    createdBy: '@cngeo/geocoder-core test',
+  });
+  return new Uint8Array(buffer);
+}
+
+/** Counts calls to the real `hyparquet.parquetReadObjects`, and can be told
+ *  to throw once (and only once) for a given `rowStart` before delegating
+ *  to the real read -- a controlled, one-shot "this group's read failed"
+ *  that still exercises real decode on every call that is allowed to
+ *  succeed. */
+function flakyHyparquet({ failRowStartOnce } = {}) {
+  const failedOnce = new Set();
+  const callsByRowStart = new Map();
+  return {
+    callsByRowStart,
+    mods: {
+      hyparquet: {
+        ...hyparquet,
+        parquetReadObjects: async (args) => {
+          callsByRowStart.set(args.rowStart, (callsByRowStart.get(args.rowStart) ?? 0) + 1);
+          if (args.rowStart === failRowStartOnce && !failedOnce.has(args.rowStart)) {
+            failedOnce.add(args.rowStart);
+            throw new Error('simulated network failure');
+          }
+          return hyparquet.parquetReadObjects(args);
+        },
+      },
+      compressors,
+    },
+  };
+}
+
+test('searchRangeIndex: a second search over overlapping row groups issues no re-reads', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, { byteLength: bytes.byteLength });
+  assert.ok(handle.groupCache, 'openRangeIndex must attach a groupCache to the handle');
+  const afterOpen = log.length;
+
+  const first = await searchRangeIndex(handle, 'sa');
+  assert.deepEqual(
+    first.map((r) => r.name).sort(),
+    ['Sacramento', 'Salem', 'San Antonio', 'San Diego', 'San Francisco', 'Santa Fe', 'Saratoga'],
+  );
+  const afterFirst = log.length;
+  assert.ok(afterFirst > afterOpen, 'the first search must actually read row groups over the network');
+
+  const second = await searchRangeIndex(handle, 'san');
+  assert.deepEqual(
+    // "Santa Fe" belongs here too -- "san" is a literal prefix of "santa".
+    second.map((r) => r.name).sort(),
+    ['San Antonio', 'San Diego', 'San Francisco', 'Santa Fe'],
+  );
+  assert.equal(log.length, afterFirst, 'every row group "san" needed was already read by "sa" -- zero new requests');
+});
+
+test('searchRangeIndex: a failed group read is retried on the next call, not replayed from the cache', async () => {
+  const bytes = buildSearchFixtureParquet();
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  // Real hyparquet for the metadata/footer read inside openRangeIndex;
+  // the flaky wrapper only affects parquetReadObjects (the row-group
+  // reads searchRangeIndex itself triggers).
+  setHyparquetModules({ hyparquet, compressors });
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, { byteLength: bytes.byteLength });
+
+  // Group containing rows 4-5 ("san francisco", "santa fe") is one of
+  // "san"'s two candidate groups (the other holds "san antonio"/"san
+  // diego") -- fail its first read only.
+  const flaky = flakyHyparquet({ failRowStartOnce: 4 });
+  setHyparquetModules(flaky.mods);
+
+  await assert.rejects(() => searchRangeIndex(handle, 'san'), /simulated network failure/);
+
+  const retried = await searchRangeIndex(handle, 'san');
+  assert.deepEqual(
+    retried.map((r) => r.name).sort(),
+    ['San Antonio', 'San Diego', 'San Francisco', 'Santa Fe'],
+  );
+  assert.equal(flaky.callsByRowStart.get(4), 2, 'the failed group was read again (failed once, then retried once)');
+  assert.equal(flaky.callsByRowStart.get(2), 1, 'the group that succeeded the first time was never re-read -- its cache entry survived the sibling failure');
 });

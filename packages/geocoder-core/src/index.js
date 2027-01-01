@@ -54,6 +54,7 @@ export {
   findCandidateGroups,
   searchRangeIndex,
   readRangeGroup,
+  createGroupCache,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
 } from './index-loader.js';

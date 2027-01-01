@@ -406,10 +406,13 @@ export class Geocoder {
     this._rangeEncoding = null;
     this._postalPattern = null;
     this._labels = null;
-    /** LRU of decoded row groups, for the address ladder's repeated probes
-     *  into the same neighbourhood of the index. Keyed by group index;
-     *  insertion order is the recency order (re-set on hit). */
-    this._addressGroupCache = new Map();
+    /** Size of the row-group LRU `_doLoad` asks `openRangeIndex` to attach
+     *  to `this._range` (`handle.groupCache`, see index-loader.js's
+     *  `createGroupCache`) -- shared by the address ladder's repeated
+     *  probes into the same neighbourhood of the index (see
+     *  `_readAddressRangeGroup`) AND plain search's overlapping
+     *  keystroke-to-keystroke row groups (`searchRangeIndex`). One cache
+     *  per handle, not two. */
     this._addressGroupCacheMax = options.addresses?.groupCacheSize ?? 24;
 
     /** @type {'idle'|'loading'|'ready'|'error'} */
@@ -578,7 +581,14 @@ export class Geocoder {
     // unchanged.
     const mainIndexRaw = strategy === 'full'
       ? this._deps.loadFullIndex(parquetUrl, this._fetch, indexProjection)
-      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, { ...indexProjection, byteLength: toFiniteNumber(manifest.index?.size) });
+      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, {
+          ...indexProjection,
+          byteLength: toFiniteNumber(manifest.index?.size),
+          // Follow-up "plain-search row-group cache": ONE cache per handle
+          // (`handle.groupCache`), shared by the address ladder and plain
+          // search alike -- see `_addressGroupCacheMax`'s own comment.
+          groupCacheSize: this._addressGroupCacheMax,
+        });
 
     const applyMainIndex = (handle) => {
       if (strategy === 'full') this._full = handle;
@@ -789,26 +799,17 @@ export class Geocoder {
    * groups again on the next keystroke. With it, a widening stage usually
    * costs nothing: its extra candidates land in groups the first stage
    * already read.
+   *
+   * Follow-up "plain-search row-group cache": the LRU itself moved to
+   * `index-loader.js`'s `createGroupCache`, attached by `openRangeIndex`
+   * as `this._range.groupCache` -- the SAME cache `searchRangeIndex` now
+   * consults for plain search's own overlapping keystrokes. This method
+   * is now just `readRangeGroup`'s cache-consulting behavior, named for
+   * where the ladder calls it from.
    * @param {number} index
    */
   _readAddressRangeGroup(index) {
-    const cached = this._addressGroupCache.get(index);
-    if (cached) {
-      this._addressGroupCache.delete(index);
-      this._addressGroupCache.set(index, cached);
-      return cached;
-    }
-    const promise = readRangeGroup(this._range, index).catch((err) => {
-      // A failed read must not poison the cache: the next keystroke should
-      // try again, not replay the failure.
-      this._addressGroupCache.delete(index);
-      throw err;
-    });
-    if (this._addressGroupCache.size >= this._addressGroupCacheMax) {
-      this._addressGroupCache.delete(this._addressGroupCache.keys().next().value);
-    }
-    this._addressGroupCache.set(index, promise);
-    return promise;
+    return readRangeGroup(this._range, index);
   }
 
   /**
