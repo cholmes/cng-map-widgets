@@ -591,23 +591,34 @@ export function rangeCovers(range, number, declaredParity = 'preserved') {
 /**
  * Which parity rule is actually in force for one range row: the row's own
  * `addr_parity` where it states one, otherwise the Collection-level
- * declaration.
+ * declaration. Both values are read trimmed and case-folded, so a
+ * publisher's `'EVEN'` or `' odd '` is not a silent no-op. A blank (or
+ * whitespace-only) row value means the row states nothing, and the
+ * Collection declaration applies; an unrecognized NON-empty value means
+ * no parity test.
+ *
+ * A Collection-level `'even'`/`'odd'` -- values the gazetteer extension
+ * defines only at row level -- is honored here rather than silently
+ * ignored: a publisher whose every range is one-sided can say so once.
+ * A row's own `addr_parity` still overrules it.
  *
  * Returns one of `'even'`, `'odd'`, `'preserved'` or `'mixed'`, where
  * `'mixed'` stands for "no parity test" -- which is what `'unknown'`, and
- * any value neither level defines, amount to. Narrowing the vocabulary
- * here is what lets both callers (coverage, and the interpolation `step`)
- * read the same answer instead of each re-deriving it.
+ * any non-empty value neither level defines, amount to. Narrowing the
+ * vocabulary here is what lets both callers (coverage, and the
+ * interpolation `step`) read the same answer instead of each re-deriving
+ * it.
  * @param {{ parity?: string|null }} range
  * @param {string} [declaredParity] the Collection-level `parity`
  * @returns {'even'|'odd'|'preserved'|'mixed'}
  */
 export function effectiveRangeParity(range, declaredParity = 'preserved') {
-  const row = typeof range?.parity === 'string' ? range.parity : null;
+  const row = typeof range?.parity === 'string' ? range.parity.trim().toLowerCase() : '';
   if (row === 'even' || row === 'odd') return row;
   if (row) return 'mixed'; // 'mixed', 'unknown', or anything undefined
-  if (declaredParity === 'even' || declaredParity === 'odd') return declaredParity;
-  return declaredParity === 'preserved' ? 'preserved' : 'mixed';
+  const declared = typeof declaredParity === 'string' ? declaredParity.trim().toLowerCase() : '';
+  if (declared === 'even' || declared === 'odd') return declared;
+  return declared === 'preserved' ? 'preserved' : 'mixed';
 }
 
 /**

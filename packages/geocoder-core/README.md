@@ -631,8 +631,13 @@ can simply state.
 A row's own `addr_parity` — `'even'`, `'odd'` or `'mixed'` — overrules the
 Collection-level `parity` for that row, in both directions: an `'even'` row
 rejects an odd number even under `parity: 'mixed'`, and a `'mixed'` row accepts
-either under `parity: 'preserved'`. Anything else (`'unknown'`, or a value
-neither level defines) means no parity test at all. `effectiveRangeParity` is
+either under `parity: 'preserved'`. Values are read trimmed and case-folded, so
+a publisher's `'EVEN'` is not a silent no-op. A blank (or whitespace-only) row
+value means the row states nothing and the Collection declaration applies; an
+unrecognized non-empty value (`'unknown'`, or anything neither level defines)
+means no parity test at all. A Collection-level `'even'`/`'odd'` — values the
+gazetteer extension defines only at row level — is honored rather than silently
+ignored, with row `addr_parity` still overruling it. `effectiveRangeParity` is
 the one function that decides it, and both the coverage test and the
 interpolation `step` read its answer.
 

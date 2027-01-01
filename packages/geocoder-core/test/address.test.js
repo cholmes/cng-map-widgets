@@ -295,6 +295,30 @@ test('effectiveRangeParity: the row wins, and "no test" collapses to mixed', () 
   assert.equal(effectiveRangeParity({ parity: 'even' }, 'unknown'), 'even');
 });
 
+test('effectiveRangeParity: values are compared trimmed and case-folded', () => {
+  // A miscased or padded value must not silently disable the parity test
+  // -- that is the same silent-no-op class the row/collection fix closed.
+  assert.equal(effectiveRangeParity({ parity: 'EVEN' }, 'mixed'), 'even');
+  assert.equal(effectiveRangeParity({ parity: ' odd ' }, 'preserved'), 'odd');
+  assert.equal(effectiveRangeParity({ parity: 'Mixed' }, 'preserved'), 'mixed');
+  assert.equal(effectiveRangeParity({}, ' Preserved '), 'preserved');
+  assert.equal(effectiveRangeParity({}, 'ODD'), 'odd');
+  // Garbage is still garbage after folding: no parity test.
+  assert.equal(effectiveRangeParity({ parity: 'sideways' }, 'even'), 'mixed');
+  assert.equal(rangeCovers({ low: 2106, high: 2110, parity: 'EVEN' }, 2107, 'mixed'), false);
+  assert.equal(rangeCovers({ low: 2105, high: 2109, parity: ' odd ' }, 2106, 'mixed'), false);
+});
+
+test('effectiveRangeParity: a blank row value falls to the collection declaration', () => {
+  // Blank (or whitespace-only, which trims to blank) means the row states
+  // nothing, so the collection-level declaration applies -- unlike an
+  // unrecognized NON-empty value, which means no parity test at all.
+  assert.equal(effectiveRangeParity({ parity: '' }, 'even'), 'even');
+  assert.equal(effectiveRangeParity({ parity: '   ' }, 'odd'), 'odd');
+  assert.equal(effectiveRangeParity({ parity: '' }, 'preserved'), 'preserved');
+  assert.equal(effectiveRangeParity({ parity: '' }), 'preserved');
+});
+
 test('candidateRangeLows: nearest first, same parity first, bounded by maxSpan', () => {
   const lows = candidateRangeLows(2108, { maxSpan: 6 });
   assert.deepEqual(lows.slice(0, 4), [2108, 2106, 2104, 2102]);
