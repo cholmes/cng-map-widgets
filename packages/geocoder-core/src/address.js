@@ -561,8 +561,15 @@ export function parseRangeName(nameNorm, encoding) {
  * `low % 2 === high % 2`. `'mixed'` means both sides, `'unknown'` means
  * the publisher does not know, and both skip the parity test.
  *
- * A row whose own `low`/`high` disagree on parity is read as mixed
- * regardless of the declaration: the row is evidence about itself.
+ * A row's own `addr_parity` -- `'even'`, `'odd'` or `'mixed'` -- overrules
+ * the Collection-level declaration for that row, in BOTH directions: an
+ * `'even'` row rejects an odd number even under `parity: 'mixed'`, and a
+ * `'mixed'` row accepts either under `parity: 'preserved'`.
+ *
+ * A row whose own `low`/`high` disagree on parity is read as mixed when
+ * nothing else stated a parity: the row is evidence about itself. An
+ * explicit `'even'`/`'odd'` is the publisher's own statement and wins over
+ * that inference.
  * @param {{ low: number, high: number, parity?: string|null }} range
  * @param {number} number
  * @param {string} declaredParity
@@ -573,10 +580,45 @@ export function rangeCovers(range, number, declaredParity = 'preserved') {
   const lo = Math.min(low, high);
   const hi = Math.max(low, high);
   if (number < lo || number > hi) return false;
-  const parity = range.parity ?? declaredParity;
+  const parity = effectiveRangeParity(range, declaredParity);
+  if (parity === 'even') return number % 2 === 0;
+  if (parity === 'odd') return number % 2 !== 0;
   if (parity !== 'preserved') return true;
   if (low % 2 !== high % 2) return true; // the row says it is mixed
   return number % 2 === lo % 2;
+}
+
+/**
+ * Which parity rule is actually in force for one range row: the row's own
+ * `addr_parity` where it states one, otherwise the Collection-level
+ * declaration. Both values are read trimmed and case-folded, so a
+ * publisher's `'EVEN'` or `' odd '` is not a silent no-op. A blank (or
+ * whitespace-only) row value means the row states nothing, and the
+ * Collection declaration applies; an unrecognized NON-empty value means
+ * no parity test.
+ *
+ * A Collection-level `'even'`/`'odd'` -- values the gazetteer extension
+ * defines only at row level -- is honored here rather than silently
+ * ignored: a publisher whose every range is one-sided can say so once.
+ * A row's own `addr_parity` still overrules it.
+ *
+ * Returns one of `'even'`, `'odd'`, `'preserved'` or `'mixed'`, where
+ * `'mixed'` stands for "no parity test" -- which is what `'unknown'`, and
+ * any non-empty value neither level defines, amount to. Narrowing the
+ * vocabulary here is what lets both callers (coverage, and the
+ * interpolation `step`) read the same answer instead of each re-deriving
+ * it.
+ * @param {{ parity?: string|null }} range
+ * @param {string} [declaredParity] the Collection-level `parity`
+ * @returns {'even'|'odd'|'preserved'|'mixed'}
+ */
+export function effectiveRangeParity(range, declaredParity = 'preserved') {
+  const row = typeof range?.parity === 'string' ? range.parity.trim().toLowerCase() : '';
+  if (row === 'even' || row === 'odd') return row;
+  if (row) return 'mixed'; // 'mixed', 'unknown', or anything undefined
+  const declared = typeof declaredParity === 'string' ? declaredParity.trim().toLowerCase() : '';
+  if (declared === 'even' || declared === 'odd') return declared;
+  return declared === 'preserved' ? 'preserved' : 'mixed';
 }
 
 /**
