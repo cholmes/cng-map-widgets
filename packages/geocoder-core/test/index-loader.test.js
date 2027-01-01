@@ -4,6 +4,7 @@ import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { parquetWriteBuffer } from 'hyparquet-writer';
 import { openRangeIndex } from '../src/index-loader.js';
+import { Geocoder } from '../src/index.js';
 import { setHyparquetModules, clearHyparquetModules } from '../src/cdn.js';
 
 // Task 3 ("retire the HEAD"): `openRangeIndex` called
@@ -95,4 +96,80 @@ test('openRangeIndex with a non-numeric byteLength behaves the same as omitting 
   await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, { byteLength: undefined });
 
   assert.equal(log.some((r) => r.method === 'HEAD'), true);
+});
+
+// --- Geocoder#load(): the real call-site coercion (geocoder.js's
+// `toFiniteNumber(manifest.index?.size)`) ----------------------------------
+//
+// The three tests above pin down `openRangeIndex` forwarding whatever
+// `options.byteLength` it's handed -- they never touch `toFiniteNumber`,
+// which is geocoder.js's own job and where the brief's "a non-numeric
+// declared size must behave exactly as today" constraint actually lives.
+// A manifest's `index.size` is attacker-adjacent JSON from a published
+// catalog, not a value this code controls, so a string, `NaN`, or an
+// absent field are all real inputs a catalog could ship. These fake
+// `openRangeIndex` at the `Geocoder` level (the same `__deps` seam
+// `prominent-index.test.js` uses for its own footer_bytes/handleCache
+// assertions) and inspect exactly what `_doLoad` passed it -- the
+// coercion itself, not a re-test of the forwarding already covered above.
+
+function rangeManifest(size) {
+  return {
+    spec: 'cnmw-index/1.0',
+    source: 'test-source',
+    index_version: 'v1',
+    catalog_version: 'cv1',
+    rows: 0,
+    levels: [4],
+    index: { url: './index.parquet', size },
+    boundaries: [],
+    attribution: [],
+  };
+}
+
+async function loadAndCaptureByteLength(size) {
+  const seenOptions = [];
+  const deps = {
+    loadManifest: async () => rangeManifest(size),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seenOptions.push(options);
+      return { groups: [], rows: 0 };
+    },
+  };
+  // `loadStrategy: 'range'` forces the range branch regardless of the
+  // declared size -- the thing under test is the coercion, not the
+  // full-vs-range threshold (already covered elsewhere).
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  await geocoder.load();
+  return seenOptions[0].byteLength;
+}
+
+test('Geocoder#load(): a numeric manifest index.size reaches openRangeIndex as options.byteLength, unchanged', async () => {
+  assert.equal(await loadAndCaptureByteLength(123_456), 123_456);
+});
+
+test('Geocoder#load(): a string index.size (malformed JSON from a catalog) coerces to byteLength: undefined', async () => {
+  assert.equal(await loadAndCaptureByteLength('123456'), undefined);
+});
+
+test('Geocoder#load(): a NaN index.size coerces to byteLength: undefined', async () => {
+  assert.equal(await loadAndCaptureByteLength(NaN), undefined);
+});
+
+test('Geocoder#load(): an absent index.size (no size field at all) coerces to byteLength: undefined', async () => {
+  const seenOptions = [];
+  const manifest = rangeManifest(0);
+  delete manifest.index.size;
+  const deps = {
+    loadManifest: async () => manifest,
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seenOptions.push(options);
+      return { groups: [], rows: 0 };
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  await geocoder.load();
+  assert.equal(seenOptions[0].byteLength, undefined);
 });
