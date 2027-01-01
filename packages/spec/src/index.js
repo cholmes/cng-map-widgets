@@ -96,6 +96,23 @@ export {
 // header. `where` for the engine; `conditions` for the panel, when the rule
 // is a flat AND of comparisons.
 export { CQL2_REFUSALS, parseCql2Text, describePredicate, describeWhere } from './cql2.js';
+// `cng-pqidx/1.0` (spec-draft/parquet-sidecar.md): a published index of a
+// parquet footer. Moved here from `@cngeo/extract-core` (which now
+// re-exports these same names) so that `@cngeo/geocoder-core` -- whose
+// only runtime dependency is this package -- can read a published
+// gazetteer sidecar without depending on extract-core. `coverageMisses` is
+// exported too, even though it is an internal helper elsewhere: it is
+// what `@cngeo/extract-core`'s `parquet-io.js` imports through that
+// package's own re-export file, and that import must keep resolving.
+export {
+  INDEX_SPEC,
+  ParquetIndexError,
+  parseParquetIndex,
+  metadataFromIndex,
+  indexCovers,
+  coverageMisses,
+  indexFromMetadata,
+} from './parquet-index.js';
 
 // §O11: a runtime singleton guard so two different `@cngeo/spec` versions
 // loaded on one zero-build page don't silently diverge on `instanceof`
