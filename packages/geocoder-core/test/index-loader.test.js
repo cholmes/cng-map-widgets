@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { parquetWriteBuffer } from 'hyparquet-writer';
+import { indexFromMetadata } from '@cngeo/spec';
 import {
   openRangeIndex,
   searchRangeIndex,
@@ -575,4 +576,317 @@ test('an empty projection intersection falls back to an unprojected read, not hy
   assert.equal(rows.length, 2);
   assert.equal(rows[0].widget_a, 'A', 'the unprojected fallback must decode every real column, not hyparquet\'s "decode nothing" for columns: []');
   assert.equal(rows[0].widget_b, 1);
+});
+
+// --- Task 9: plan the range index from a declared `cng-pqidx/1.0` sidecar --
+//
+// `openRangeIndex` has always learnt its row-group layout by reading the
+// parquet's own footer: one range GET of `initialFetchSize` bytes (and, by
+// itself, a HEAD for the length -- task 3 retired that one). A published
+// PLANNING SIDECAR (`cng-pqidx/1.0`, spec-draft/parquet-sidecar.md) carries
+// exactly the facts that footer read is for -- per-row-group row counts and
+// per-column statistics -- in one small JSON document, discovered off the
+// manifest by task 8 (`manifest.index.planning_index`).
+//
+// These exercise the REAL hyparquet and the REAL `@cngeo/spec` pqidx reader
+// against a real parquet fixture and a sidecar GENERATED FROM ITS OWN
+// FOOTER (`indexFromMetadata`), served by a fake fetch with real
+// Range/HEAD/Content-Range semantics -- so "the sidecar plans the same
+// groups the footer does" is a measured equality, not a restated
+// assumption.
+
+const SIDECAR_URL = 'https://example.test/index.pqidx.json';
+const PARQUET_URL = 'https://example.test/index.parquet';
+
+/** The footer-derived `cng-pqidx/1.0` document for `bytes`, with `name_norm` statistics. */
+async function buildSidecar(bytes, overrides = {}) {
+  const metadata = await hyparquet.parquetMetadataAsync(
+    { byteLength: bytes.byteLength, slice: async (start, end) => bytes.slice(start, end).buffer },
+    { geoparquet: false },
+  );
+  const index = indexFromMetadata(metadata, {
+    file: { href: PARQUET_URL, byteLength: bytes.byteLength },
+    stats: ['name_norm'],
+    generator: '@cngeo/geocoder-core test',
+  });
+  return { ...index, ...overrides };
+}
+
+/**
+ * A `fetch` serving the parquet `bytes` (Range/HEAD, like object storage)
+ * AND one JSON document at `SIDECAR_URL`, logging `{ url, method, range }`
+ * per request. `options.sidecarStatus`/`options.sidecarBody` override what
+ * the sidecar URL answers; `options.totalOverride` makes every 206 report a
+ * DIFFERENT total byte length than the file really has -- a republished
+ * file, which is what the staleness check exists to catch.
+ */
+function sidecarFetch(bytes, sidecarDoc, log, options = {}) {
+  const inner = rangeFetch(bytes, []);
+  return async function fakeFetch(url, init = {}) {
+    const method = init.method ?? 'GET';
+    const range = init.headers?.get?.('Range') ?? null;
+    log.push({ url: String(url), method, range });
+    if (String(url) === SIDECAR_URL) {
+      const status = options.sidecarStatus ?? 200;
+      if (status !== 200) return new Response(null, { status });
+      const body = options.sidecarBody ?? JSON.stringify(sidecarDoc);
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const res = await inner(url, init);
+    if (res.status === 206 && options.totalOverride !== undefined) {
+      const cr = res.headers.get('content-range');
+      const head = /^bytes (\d+)-(\d+)\//.exec(cr);
+      return new Response(await res.arrayBuffer(), {
+        status: 206,
+        headers: { 'content-range': `bytes ${head[1]}-${head[2]}/${options.totalOverride}` },
+      });
+    }
+    return res;
+  };
+}
+
+test('openRangeIndex plans from a declared sidecar: no HEAD, no footer read, and the SAME groups the footer gives', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const sidecar = await buildSidecar(bytes);
+
+  // The control: what the footer path itself plans.
+  const footerHandle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, log), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+
+  assert.equal(handle.planningSource, 'sidecar');
+  assert.deepEqual(handle.warnings, [], 'a usable sidecar must raise no warning at all');
+  assert.deepEqual(log.map((r) => r.url), [SIDECAR_URL], 'planning must cost exactly one request: the sidecar itself');
+  assert.equal(log.some((r) => r.method === 'HEAD'), false);
+
+  assert.deepEqual(handle.groups, footerHandle.groups, 'sidecar-planned groups must equal footer-planned groups exactly');
+  assert.equal(handle.rows, footerHandle.rows);
+  assert.deepEqual(handle.columns, footerHandle.columns);
+
+  // And the rows a query answers with are identical, through a real read.
+  const viaSidecar = await searchRangeIndex(handle, 'san');
+  const viaFooter = await searchRangeIndex(footerHandle, 'san');
+  assert.ok(viaSidecar.length > 0);
+  assert.deepEqual(viaSidecar, viaFooter, 'searchRangeIndex must answer identically whichever way the plan was built');
+});
+
+test('openRangeIndex falls back to the footer when the sidecar 404s, and says so on the handle', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const footerHandle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, null, log, { sidecarStatus: 404 }), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+
+  assert.equal(handle.planningSource, 'footer');
+  assert.deepEqual(handle.groups, footerHandle.groups, 'the fallback must be a real, working footer plan');
+  assert.equal(handle.warnings.length, 1);
+  assert.equal(handle.warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(handle.warnings[0].reason, 'fetch-failed');
+  assert.equal(handle.warnings[0].url, SIDECAR_URL);
+  assert.ok(log.some((r) => r.url === PARQUET_URL && r.range), 'the footer range read must actually have happened');
+});
+
+test('openRangeIndex falls back to the footer when the sidecar URL serves HTML', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, null, [], { sidecarBody: '<!DOCTYPE html><html><body>404</body></html>' }), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+
+  assert.equal(handle.planningSource, 'footer');
+  assert.equal(handle.warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(handle.warnings[0].reason, 'invalid', 'a body that is not the document it claims to be is invalid, not a fetch failure');
+  assert.ok(handle.groups.length > 0);
+});
+
+test('openRangeIndex falls back to the footer when the sidecar carries no name_norm statistics', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  // A sidecar generated with NO `--stats` at all: structurally valid, and
+  // useless for the one thing the range path plans by.
+  const metadata = await hyparquet.parquetMetadataAsync(
+    { byteLength: bytes.byteLength, slice: async (start, end) => bytes.slice(start, end).buffer },
+    { geoparquet: false },
+  );
+  const sidecar = indexFromMetadata(metadata, { file: { href: PARQUET_URL, byteLength: bytes.byteLength }, stats: [] });
+  assert.deepEqual(sidecar.coverage.statistics, [], 'fixture precondition: no statistics at all');
+
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, []), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+
+  assert.equal(handle.planningSource, 'footer');
+  assert.equal(handle.warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(handle.warnings[0].reason, 'statistics');
+  assert.ok(handle.groups.length > 0);
+});
+
+test('openRangeIndex: a group read against a file whose size no longer matches the sidecar fires onStale exactly once and refuses to decode', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const sidecar = await buildSidecar(bytes);
+  const stale = [];
+
+  const handle = await openRangeIndex(
+    PARQUET_URL,
+    sidecarFetch(bytes, sidecar, [], { totalOverride: bytes.byteLength + 4096 }),
+    65_536,
+    { byteLength: bytes.byteLength, sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }, onStale: (detail) => stale.push(detail) },
+  );
+  assert.equal(handle.planningSource, 'sidecar', 'planning itself costs no range read, so nothing can look stale yet');
+
+  // 's' spans every one of the fixture's four row groups: several reads
+  // see the mismatch concurrently, and `onStale` must still fire once.
+  await assert.rejects(searchRangeIndex(handle, 's'), (err) => err.context?.reason === 'index-stale');
+  assert.equal(stale.length, 1, 'onStale fires ONCE per handle however many concurrent reads saw the mismatch');
+  assert.equal(stale[0].indexUrl, SIDECAR_URL);
+});
+
+// --- Task 9, the Geocoder half: declaration in, warnings out ---------------
+//
+// (There is no `geocoder.test.js` in this package -- the brief named one --
+// so these live here, beside the `openRangeIndex` fixtures they are about
+// and alongside the other `Geocoder#load()` tests already in this file.)
+
+function sidecarManifest(planningIndex, size = 4_000_000) {
+  const manifest = rangeManifest(size);
+  if (planningIndex) manifest.index.planning_index = planningIndex;
+  return manifest;
+}
+
+test('Geocoder#load(): a manifest-declared planning_index reaches openRangeIndex as options.sidecar', async () => {
+  const seen = [];
+  const deps = {
+    loadManifest: async () => sidecarManifest({ url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seen.push(options);
+      return { groups: [], rows: 0, planningSource: 'sidecar' };
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  const info = await geocoder.load();
+  assert.deepEqual(seen[0].sidecar, { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' });
+  assert.equal(typeof seen[0].onStale, 'function', 'the geocoder must hand down a staleness handler, or staleness is undetectable');
+  assert.equal(info.planningSource, 'sidecar', 'IndexInfo must say how the plan was built');
+});
+
+test('Geocoder#load(): no declared planning_index means no sidecar option at all (unchanged behavior)', async () => {
+  const seen = [];
+  const deps = {
+    loadManifest: async () => sidecarManifest(null),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      seen.push(options);
+      return { groups: [], rows: 0, planningSource: 'footer' };
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  const info = await geocoder.load();
+  assert.equal(seen[0].sidecar, undefined);
+  assert.equal(info.planningSource, 'footer');
+});
+
+test('Geocoder#load(): a handle\'s PLANNING_INDEX_FAILED warning is emitted as a warning event, like PROMINENT_INDEX_FAILED', async () => {
+  const warnings = [];
+  const deps = {
+    loadManifest: async () => sidecarManifest({ url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async () => ({
+      groups: [],
+      rows: 0,
+      planningSource: 'footer',
+      warnings: [{ code: 'PLANNING_INDEX_FAILED', reason: 'fetch-failed', message: 'HTTP 404', url: SIDECAR_URL }],
+    }),
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  geocoder.on('warning', (w) => warnings.push(w));
+  await geocoder.load();
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(warnings[0].reason, 'fetch-failed');
+});
+
+test('Geocoder: a stale sidecar re-plans from the footer ONCE, answers the query, and emits PLANNING_INDEX_STALE', async () => {
+  // The DETECTION of staleness is measured against real bytes by the
+  // `onStale` test above; what this one is about is what the Geocoder does
+  // with it -- re-plan, retry the query that was in flight, emit once, and
+  // never loop. So the read is faked (a handle whose `file` is a marker the
+  // fake hyparquet reads) and the rows are plain objects, which is what lets
+  // them carry the `bbox` struct ranking requires.
+  const ROWS = [
+    { name: 'San Diego', name_norm: 'san diego', level: 4, country: 'USA', feature_id: 'f3', source: 'test-source', bbox: { xmin: 0, ymin: 0, xmax: 1, ymax: 1 } },
+  ];
+  const opens = [];
+  const warnings = [];
+  let onStale;
+
+  setHyparquetModules({
+    hyparquet: {
+      ...hyparquet,
+      parquetReadObjects: async (args) => {
+        if (args.file?.stale) {
+          // Exactly what `staleCheckedFetch` does: signal, then fail before
+          // anything is decoded at the wrong offsets.
+          onStale({ url: PARQUET_URL, indexUrl: SIDECAR_URL, reason: 'index-stale', staleReason: 'byte-length' });
+          throw new Error('stale plan: refused to decode');
+        }
+        return ROWS;
+      },
+    },
+    compressors,
+  });
+
+  const handleFor = (stale, planningSource) => ({
+    strategy: 'range',
+    url: PARQUET_URL,
+    file: { stale },
+    metadata: { row_groups: [] },
+    groups: [{ rowStart: 0, rowEnd: 1, min: 'sa', max: 'sz' }],
+    rows: 1,
+    featureIdColumn: 'feature_id',
+    groupCache: createGroupCache(),
+    planningSource,
+    warnings: [],
+  });
+
+  const deps = {
+    loadManifest: async () => sidecarManifest({ url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      opens.push(options);
+      if (options.onStale) onStale = options.onStale;
+      return handleFor(opens.length === 1, opens.length === 1 ? 'sidecar' : 'footer');
+    },
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  geocoder.on('warning', (w) => warnings.push(w));
+  await geocoder.load();
+  assert.equal(opens.length, 1);
+  assert.equal(geocoder.info.planningSource, 'sidecar');
+
+  const results = await geocoder.search('san');
+  assert.ok(results.length > 0, 'the query must be answered, through the re-planned footer handle');
+
+  assert.equal(opens.length, 2, 'exactly one re-plan');
+  assert.equal(opens[1].sidecar, undefined, 'the re-plan must NOT carry the sidecar again, or staleness could loop');
+  assert.equal(opens[1].onStale, undefined, 'nor a staleness handler: a footer plan cannot go stale the same way');
+  assert.equal(warnings.filter((w) => w.code === 'PLANNING_INDEX_STALE').length, 1);
+  assert.equal(geocoder.info.planningSource, 'footer', 'IndexInfo must follow the handle that is actually in use');
+
+  // A second query on the re-planned handle must not re-plan again.
+  await geocoder.search('san');
+  assert.equal(opens.length, 2);
+  assert.equal(warnings.filter((w) => w.code === 'PLANNING_INDEX_STALE').length, 1);
 });

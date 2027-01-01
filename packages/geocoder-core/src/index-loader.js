@@ -6,7 +6,7 @@
 // range-request path (footer-only, then range-read matching row groups).
 // `auto` picks between them per design doc §3.2 / §6.3 item 8.
 
-import { CngError } from '@cngeo/spec';
+import { CngError, parseParquetIndex, metadataFromIndex, indexCovers, ParquetIndexError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { CONTRACT_COLUMNS } from './types.js';
@@ -632,7 +632,7 @@ export function prefixRange(arr, prefix) {
  * @param {string} parquetUrl
  * @param {typeof fetch} fetchImpl
  * @param {number} initialFetchSize
- * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number, rangeEncodingColumns?: readonly string[] }} [options] see
+ * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number, rangeEncodingColumns?: readonly string[], sidecar?: { url: string, spec: string }, onStale?: (detail: Record<string, unknown>) => void }} [options] see
  *   `projectRow` in the full-load path above for `featureIdColumn`/`defaultSource` (carried on the
  *   returned handle so `searchRangeIndex` can project its rows onto the same canonical schema).
  *   `byteLength`, when given, is the manifest's own declared `index.size` -- passed straight
@@ -649,10 +649,304 @@ export function prefixRange(arr, prefix) {
  *   `rangeProjectionColumns`) -- the resolved `gazetteer:range_encoding.columns`' actual
  *   `addr_low`/`addr_high`/`addr_parity` column names, when a catalog renamed them away from the
  *   contract's own. `undefined` (the default) means no renamed address columns to add.
+ *   `sidecar` (task 9), when given, is the manifest's declared planning index
+ *   (`manifest.index.planning_index`, recorded by task 8): `{ url, spec }`, always
+ *   `cng-pqidx/1.0`. The plan is then built from that document instead of the parquet's
+ *   footer -- no HEAD, no footer GET -- and `options.byteLength` is superseded by the
+ *   sidecar's own `file.byte_length`. ANY failure (fetch, parse, coverage, statistics)
+ *   falls back to the footer path and appends a `PLANNING_INDEX_FAILED` entry to
+ *   `handle.warnings`; `handle.planningSource` says which path won.
+ *   `onStale` is called, at most once per handle, when a group read's range response
+ *   shows the file is no longer the one the sidecar describes (see `staleCheckedFetch`);
+ *   that read then fails with `INDEX_FETCH_FAILED` / `context.reason: 'index-stale'`
+ *   rather than decoding at the wrong offsets. Only the sidecar path can fire it.
  */
+// ---------------------------------------------------------------------------
+// Task 9: planning the range index from a published `cng-pqidx/1.0` sidecar.
+//
+// The range path has always learnt its row-group layout from the parquet's
+// OWN footer: one range GET of `initialFetchSize` bytes (64 KB tuned, 512 KB
+// if the manifest declares nothing), plus -- before task 3 -- a HEAD just for
+// the length. A published PLANNING SIDECAR carries exactly the facts that
+// read is for: `row_groups.num_rows` (the cumulative row offsets) and
+// `columns[name_norm].min/max` (the per-group statistics `findCandidateGroups`
+// binary-searches). Reading it instead costs ONE request for a document of a
+// few hundred KB at most, and retires both the HEAD and the footer GET:
+// `file.byte_length` answers the first and `metadataFromIndex` the second.
+//
+// Two rules this path lives by, both of which the fallback below exists for:
+//
+//  1. **Identical answers, or no sidecar.** A plan built from a sidecar must
+//     select the same row groups and decode the same rows as a plan built
+//     from the footer -- so anything less than a full, statistics-carrying
+//     cover of the columns this package projects is refused outright and the
+//     footer is read instead. A faster plan that answers differently is not
+//     an optimisation, it is a bug with a stopwatch.
+//  2. **Never fatal.** Every refusal, and every failure to fetch or parse,
+//     falls back to the footer path and reports itself as a
+//     `PLANNING_INDEX_FAILED` warning on the handle -- the same shape, and
+//     the same non-fatal treatment, as `PROMINENT_INDEX_FAILED`. A sidecar
+//     is an accelerator; a catalog that publishes a broken one is still a
+//     catalog this geocoder reads.
+// ---------------------------------------------------------------------------
+
+/**
+ * A sidecar this loader will not plan from, with `reason` -- the value that
+ * reaches the `PLANNING_INDEX_FAILED` warning. Not a `CngError`: nothing
+ * here is a public failure, since every one of these is caught one frame
+ * up and turned into a footer read (mirrors `@cngeo/spec`'s own
+ * `ParquetIndexError`, whose `'spec'`/`'invalid'` reasons pass straight
+ * through this class).
+ */
+class PlanningIndexUnusable extends Error {
+  /** @param {string} reason @param {string} message @param {unknown} [cause] */
+  constructor(reason, message, cause) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'PlanningIndexUnusable';
+    this.reason = reason;
+  }
+}
+
+/**
+ * How far apart two `Last-Modified` stamps may be and still name one file.
+ * Lifted, value and reasoning both, from `@cngeo/extract-core`'s
+ * `parquet-io.js` (`MAX_MTIME_SKEW_MS`): replicas of one object can disagree
+ * by a second, and a read of a large index makes many requests, so an exact
+ * comparison fails in practice every time. A republished file lands minutes
+ * or hours away, nowhere near this window; the byte-length test below is
+ * unaffected and stays absolute.
+ */
+const MAX_MTIME_SKEW_MS = 2000;
+
+/** Whether two `Last-Modified` values name different versions of a file. @param {string} planned @param {string} seen */
+function mtimeSaysRewritten(planned, seen) {
+  if (planned === seen) return false;
+  const a = Date.parse(planned);
+  const b = Date.parse(seen);
+  if (Number.isNaN(a) || Number.isNaN(b)) return true;
+  return Math.abs(a - b) > MAX_MTIME_SKEW_MS;
+}
+
+/**
+ * A `fetch` for reads planned from a sidecar. A sidecar is a map of byte
+ * offsets into one version of one file; a read at those offsets into a
+ * REPUBLISHED file decodes garbage, or -- far worse -- decodes plausibly
+ * wrong rows, and this path has no footer read of its own to notice.
+ *
+ * Two things a range response can show (the same two, for the same reasons,
+ * as extract-core's `sizeCheckedFetch`):
+ *   - the file's current total size, from `Content-Range: bytes a-b/TOTAL`,
+ *     or a `416` saying the range is gone -- absolute, no tolerance;
+ *   - its `Last-Modified`, when the sidecar declared one, beyond
+ *     `MAX_MTIME_SKEW_MS`. A browser can always read this header; it can
+ *     read `Content-Range` only where the host exposes it, which GitHub
+ *     Pages, for one, does not -- so on such a host this is the only one of
+ *     the two tests that runs.
+ *
+ * On a mismatch it calls `onStale` -- **once per handle**, however many
+ * concurrent group reads see it, since the flag lives in this closure and
+ * this closure is made once per handle -- and then THROWS, before a byte is
+ * decoded. The throw is the point: the caller's retry (the `Geocoder`
+ * re-plans from the footer and re-runs the query) is what turns a stale
+ * plan into a right answer, and a silently-returned response would instead
+ * produce a wrong one.
+ *
+ * @param {typeof fetch} fetchImpl
+ * @param {string} url the parquet's URL
+ * @param {{ byteLength: number, lastModified: string|null, sidecarUrl: string, onStale?: (detail: Record<string, unknown>) => void }} plan
+ */
+function staleCheckedFetch(fetchImpl, url, plan) {
+  let fired = false;
+  return async (input, init) => {
+    const res = await fetchImpl(input, init);
+    const total = /\/(\d+)\s*$/.exec(res.headers?.get?.('content-range') ?? '')?.[1];
+    const actualBytes = total === undefined ? null : Number(total);
+    const modified = res.headers?.get?.('last-modified') ?? null;
+    const resized = res.status === 416 || (actualBytes !== null && actualBytes !== plan.byteLength);
+    const rewritten = Boolean(plan.lastModified && modified && mtimeSaysRewritten(plan.lastModified, modified));
+    if (!resized && !rewritten) return res;
+    const detail = {
+      url,
+      indexUrl: plan.sidecarUrl,
+      reason: 'index-stale',
+      staleReason: resized ? 'byte-length' : 'last-modified',
+      plannedBytes: plan.byteLength,
+      actualBytes,
+      plannedLastModified: plan.lastModified,
+      lastModified: modified,
+    };
+    if (!fired) {
+      fired = true;
+      // A handler that throws must not become this read's failure: the
+      // read has its own, more specific one to report, just below.
+      try {
+        plan.onStale?.(detail);
+      } catch {
+        /* the handler's problem, not this read's */
+      }
+    }
+    throw new CngError(
+      `${url} is not the file ${plan.sidecarUrl} describes; the plan built from that planning index has been dropped.`,
+      'INDEX_FETCH_FAILED',
+      { retryable: true, context: detail },
+    );
+  };
+}
+
+/**
+ * Plan a range handle from a declared sidecar, or throw
+ * `PlanningIndexUnusable`. Never reads the parquet: `asyncBufferFromUrl`
+ * with a known `byteLength` issues no request at all, and the metadata comes
+ * from the document.
+ * @param {string} parquetUrl
+ * @param {typeof fetch} fetchImpl
+ * @param {{ sidecar: { url: string }, featureIdColumn: string, onStale?: (detail: Record<string, unknown>) => void, rangeEncodingColumns?: readonly string[] }} options
+ */
+async function planFromSidecar(parquetUrl, fetchImpl, options) {
+  const sidecarUrl = options.sidecar.url;
+
+  let res;
+  try {
+    res = await fetchImpl(sidecarUrl, { cache: 'no-store' });
+  } catch (cause) {
+    throw new PlanningIndexUnusable('fetch-failed', `Planning index fetch failed: ${cause?.message ?? cause}`, cause);
+  }
+  if (!res.ok) throw new PlanningIndexUnusable('fetch-failed', `Planning index fetch failed: HTTP ${res.status}`);
+
+  let text;
+  try {
+    text = await res.text();
+  } catch (cause) {
+    throw new PlanningIndexUnusable('fetch-failed', `Planning index body could not be read: ${cause?.message ?? cause}`, cause);
+  }
+
+  let index;
+  try {
+    // Text, not `res.json()`, so that "the URL served an HTML error page"
+    // is this module's `'invalid'` rather than an opaque SyntaxError --
+    // `parseParquetIndex` takes a raw string for exactly that reason.
+    index = parseParquetIndex(text, { url: sidecarUrl });
+  } catch (cause) {
+    if (cause instanceof ParquetIndexError) throw new PlanningIndexUnusable(cause.reason, cause.message, cause);
+    throw new PlanningIndexUnusable('invalid', `Planning index could not be parsed: ${cause?.message ?? cause}`, cause);
+  }
+
+  // --- coverage: every contract column the FILE has must be covered ---------
+  //
+  // The brief says `indexCovers(index, CONTRACT_COLUMNS ∩ schema)`, where
+  // `schema` is the sidecar's own (pruned) schema. Taken literally that is
+  // nearly tautological -- `parseParquetIndex` already requires every
+  // top-level column of the pruned schema to be named in
+  // `coverage.columns`, so the intersection is covered by construction.
+  // The check that actually bites is against the FILE's columns, which
+  // `coverage.file_columns` names (§6.5's D4; `indexFromMetadata` always
+  // emits it): a sidecar that covers `name_norm` alone, of a file that has
+  // `bbox` and `level` too, is structurally valid and would plan reads
+  // that silently decode fewer columns than the footer path does -- which
+  // is rule 1 above, broken. `file_columns` absent (a hand-written
+  // document) falls back to the pruned schema, i.e. the brief's literal
+  // reading.
+  const fileColumns = Array.isArray(index.coverage.file_columns) ? index.coverage.file_columns : topLevelSchemaColumnNames(index.schema);
+  const available = new Set(fileColumns);
+  const required = CONTRACT_COLUMNS
+    .map((col) => (col === 'feature_id' ? options.featureIdColumn : col))
+    .filter((col) => available.has(col));
+  for (const col of options.rangeEncodingColumns ?? []) {
+    if (typeof col === 'string' && col && available.has(col) && !required.includes(col)) required.push(col);
+  }
+  const covers = indexCovers(index, required);
+  if (!covers.ok) {
+    throw new PlanningIndexUnusable('coverage', `Planning index does not cover the column(s) this index is read by: ${covers.missing.join(', ')}`);
+  }
+
+  // --- statistics: `name_norm` min/max per group, or there is no plan ------
+  //
+  // `findCandidateGroups` IS a binary search over these. Without them the
+  // footer path falls back to `['', '\uffff']` -- "this group could hold
+  // anything" -- for every group, which is a correct but useless plan: every
+  // query would read every row group. A sidecar that cannot do better than
+  // that is not worth planning from, so it is refused and the footer read.
+  const nameNorm = index.columns.find((c) => c.path === 'name_norm');
+  const hasStats = index.coverage.statistics.includes('name_norm')
+    && nameNorm
+    && Array.isArray(nameNorm.min)
+    && Array.isArray(nameNorm.max)
+    // `String()` on a `{ b64 }` raw-bytes statistic (§6.6.1) would silently
+    // yield "[object Object]" and mis-sort every group, so a non-string
+    // statistic is refused rather than coerced.
+    && nameNorm.min.every((v) => typeof v === 'string')
+    && nameNorm.max.every((v) => typeof v === 'string');
+  if (!hasStats) {
+    throw new PlanningIndexUnusable('statistics', 'Planning index carries no usable per-row-group name_norm statistics.');
+  }
+
+  const numRows = index.row_groups.num_rows;
+  if (numRows.length === 0) throw new PlanningIndexUnusable('invalid', 'Planning index declares no row groups.');
+  const groups = [];
+  let rowStart = 0;
+  for (let g = 0; g < numRows.length; g++) {
+    const n = Number(numRows[g]);
+    groups.push({ rowStart, rowEnd: rowStart + n, min: nameNorm.min[g], max: nameNorm.max[g] });
+    rowStart += n;
+  }
+
+  const { hyparquet } = await loadHyparquet();
+  const byteLength = index.file.byte_length;
+  const guardedFetch = staleCheckedFetch(fetchImpl, parquetUrl, {
+    byteLength,
+    lastModified: index.file.last_modified ?? null,
+    sidecarUrl,
+    onStale: options.onStale,
+  });
+  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: guardedFetch, byteLength, requestInit: { cache: 'no-store' } });
+
+  return { file, metadata: metadataFromIndex(index), groups, rows: rowStart, byteLength };
+}
+
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
   const t0 = performance.now();
+  const featureIdColumn = options.featureIdColumn ?? 'feature_id';
+
+  // Task 9: plan from the declared sidecar when there is one, and fall back
+  // to the footer read below on ANY failure -- see `planFromSidecar` and the
+  // section comment above it for the two rules this obeys. The warning is
+  // carried on the handle rather than thrown: the geocoder emits it as a
+  // `warning` event, exactly as it does `PROMINENT_INDEX_FAILED`.
+  /** @type {{ code: string, reason: string, message: string, url: string, detail?: unknown }[]} */
+  const warnings = [];
+  if (options.sidecar?.url) {
+    try {
+      const planned = await planFromSidecar(parquetUrl, fetchImpl, { ...options, sidecar: options.sidecar, featureIdColumn });
+      return {
+        strategy: 'range',
+        url: parquetUrl,
+        file: planned.file,
+        metadata: planned.metadata,
+        groups: planned.groups,
+        rows: planned.rows,
+        loadMs: performance.now() - t0,
+        featureIdColumn,
+        defaultSource: options.defaultSource,
+        groupCache: createGroupCache(options.groupCacheSize),
+        columns: Array.isArray(planned.metadata.schema)
+          ? rangeProjectionColumns(planned.metadata.schema, { featureIdColumn, rangeEncodingColumns: options.rangeEncodingColumns })
+          : undefined,
+        planningSource: 'sidecar',
+        planningIndexUrl: options.sidecar.url,
+        warnings,
+      };
+    } catch (err) {
+      warnings.push({
+        code: 'PLANNING_INDEX_FAILED',
+        reason: err instanceof PlanningIndexUnusable ? err.reason : 'invalid',
+        message: `Planning index unusable; planning from the parquet footer instead. ${err?.message ?? err}`,
+        url: options.sidecar.url,
+        detail: err,
+      });
+    }
+  }
+
   const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, byteLength: options.byteLength, requestInit: { cache: 'no-store' } });
   // `geoparquet: false` for consistency with geometry-resolver.js (this
   // index file has no geometry column per design doc §6.1, so it's
@@ -682,7 +976,6 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     throw new CngError('Index parquet has no row groups.', 'INDEX_SCHEMA_MISMATCH');
   }
   const loadMs = performance.now() - t0;
-  const featureIdColumn = options.featureIdColumn ?? 'feature_id';
   return {
     strategy: 'range',
     url: parquetUrl,
@@ -704,6 +997,11 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     // `readRangeGroupUncached` omits `columns` and hyparquet decodes every
     // column, same as before this task.
     columns: Array.isArray(metadata.schema) ? rangeProjectionColumns(metadata.schema, { featureIdColumn, rangeEncodingColumns: options.rangeEncodingColumns }) : undefined,
+    // Task 9: how this plan was built, for `IndexInfo` and for measurement.
+    // `'footer'` whether no sidecar was declared at all or a declared one
+    // was refused -- `warnings` is what tells those two apart.
+    planningSource: 'footer',
+    warnings,
   };
 }
 

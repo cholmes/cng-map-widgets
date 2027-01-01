@@ -449,6 +449,21 @@ export class Geocoder {
     this._mainReady = false;
     this._mainReadyPromise = null;
 
+    // Task 9, "plan the range index from a declared cng-pqidx sidecar".
+    // `_rangeReopen` remembers everything `_doLoad` handed `openRangeIndex`,
+    // so a stale sidecar can be re-planned from the footer without
+    // re-reading the manifest; `_planningSource` is what `IndexInfo`
+    // reports; `_planningStale` is the fire-once guard (the re-plan carries
+    // no sidecar, so nothing can make it fire twice, but a second group read
+    // racing the first must not start a second re-plan either);
+    // `_replanPromise`/`_replanCount` are how a query in flight when the
+    // staleness was found learns to retry itself, exactly once.
+    this._rangeReopen = null;
+    this._planningSource = undefined;
+    this._planningStale = false;
+    this._replanPromise = null;
+    this._replanCount = 0;
+
     // Footer prefetch (manifest contract addition `footer_bytes`, task 2):
     // one open-file-handle cache per Geocoder instance, keyed by resolved
     // boundary URL, shared between the background prefetch below and every
@@ -587,9 +602,7 @@ export class Geocoder {
     // `toFiniteNumber` makes a non-numeric or absent `size` come out
     // `undefined` -- `openRangeIndex`'s own default, today's behavior,
     // unchanged.
-    const mainIndexRaw = strategy === 'full'
-      ? this._deps.loadFullIndex(parquetUrl, this._fetch, indexProjection)
-      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, {
+    const rangeOptions = {
           ...indexProjection,
           byteLength: toFiniteNumber(manifest.index?.size),
           // Follow-up "plain-search row-group cache": ONE cache per handle
@@ -605,12 +618,39 @@ export class Geocoder {
           // `rangeProjectionColumns`). Absent declaration -> `columns`
           // absent -> `[]` -> no-op, same projection as the contract alone.
           rangeEncodingColumns: Object.values(this._rangeEncoding?.columns ?? {}),
+    };
+    // Task 9, "plan the range index from a declared cng-pqidx sidecar": task
+    // 8 recorded the declaration on the manifest (`index.planning_index`, a
+    // `{ url, spec }` or nothing at all); this is the one place that acts on
+    // it. Absent -> `sidecar: undefined` -> `openRangeIndex` reads the
+    // footer, exactly as it always did. `onStale` is handed down so a read
+    // that discovers the described file has been republished can be answered
+    // by a footer re-plan rather than by garbage -- see
+    // `_onPlanningIndexStale`. `_rangeReopen` is what that re-plan needs.
+    const sidecar = manifest.index?.planning_index;
+    this._rangeReopen = { url: parquetUrl, footerBytes, options: rangeOptions };
+    const mainIndexRaw = strategy === 'full'
+      ? this._deps.loadFullIndex(parquetUrl, this._fetch, indexProjection)
+      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, {
+          ...rangeOptions,
+          ...(sidecar?.url ? { sidecar, onStale: (detail) => this._onPlanningIndexStale(detail) } : {}),
         });
 
     const applyMainIndex = (handle) => {
       if (strategy === 'full') this._full = handle;
       else this._range = handle;
       this._mainReady = true;
+      // Task 9: `openRangeIndex` reports a refused planning sidecar as a
+      // warning ON THE HANDLE rather than by throwing -- a broken sidecar
+      // costs a footer read, never a failed load. Surfaced here, once,
+      // whichever branch below applied the handle, in exactly the shape
+      // `PROMINENT_INDEX_FAILED` is surfaced in.
+      for (const warning of handle?.warnings ?? []) this._emitter.emit('warning', warning);
+      this._planningSource = handle?.planningSource;
+      // The prominent branch applies the main handle AFTER `_info` was
+      // built and `load()` resolved, so patch the field rather than leave
+      // it reporting the value it had before the handle existed.
+      if (this._info) this._info = { ...this._info, planningSource: this._planningSource };
       return handle;
     };
 
@@ -705,6 +745,12 @@ export class Geocoder {
       strategy,
       attribution: this._attribution,
       loadMs,
+      // Task 9: `'sidecar'` when the plan came from a declared
+      // `cng-pqidx/1.0` planning index, `'footer'` when it came from the
+      // parquet's own footer (declared-and-refused included -- the
+      // `PLANNING_INDEX_FAILED` warning is what tells those apart), and
+      // `undefined` on the full-load path, which plans nothing.
+      planningSource: this._planningSource,
       // Present only when the manifest declared a prominent index, win or
       // lose: `ready` is false in the (rare) case its own load failed, so
       // a caller/UI can tell "two-wave search is active" apart from
@@ -732,6 +778,88 @@ export class Geocoder {
     this._scheduleFooterPrefetch();
 
     return this._info;
+  }
+
+  /**
+   * A group read discovered that the file the planning sidecar describes has
+   * been republished (`index-loader.js`'s `staleCheckedFetch`: the range
+   * response's total byte length, or its `Last-Modified`, no longer matches
+   * what the sidecar declared). The read itself has already failed, before
+   * decoding anything -- that is the point of it -- so nothing wrong has
+   * been returned to anyone. What is left is to stop planning from that
+   * document and answer the query anyway.
+   *
+   * Re-opens the range index from the parquet's own FOOTER (no `sidecar`,
+   * no `onStale`: this handle cannot go stale the same way, and a re-plan
+   * that carried the sidecar again could loop), swaps it in, and emits
+   * `PLANNING_INDEX_STALE`. Dropping `this._range` drops its row-group LRU
+   * with it -- the cache has lived on the handle since the "plain-search
+   * row-group cache" follow-up, precisely so that dropping one handle
+   * cannot leave another's half-read groups behind.
+   *
+   * Fires at most once per load: several concurrent group reads can all see
+   * the mismatch (`staleCheckedFetch` itself only calls this for the first
+   * of them, and `_planningStale` guards the rest, including a read from a
+   * different handle).
+   * @param {Record<string, unknown>} detail
+   */
+  _onPlanningIndexStale(detail) {
+    if (this._planningStale) return;
+    this._planningStale = true;
+    this._replanCount += 1;
+    this._emitter.emit('warning', {
+      code: 'PLANNING_INDEX_STALE',
+      message: `The planning index at ${detail?.indexUrl} no longer describes ${detail?.url}; re-planning from the parquet footer.`,
+      detail,
+    });
+    const reopen = this._rangeReopen;
+    if (!reopen) {
+      this._replanPromise = Promise.resolve(null);
+      return;
+    }
+    this._replanPromise = this._deps
+      .openRangeIndex(reopen.url, this._fetch, reopen.footerBytes, reopen.options)
+      .then((handle) => {
+        this._range = handle;
+        this._planningSource = handle?.planningSource;
+        if (this._info) this._info = { ...this._info, planningSource: this._planningSource };
+        for (const warning of handle?.warnings ?? []) this._emitter.emit('warning', warning);
+        return handle;
+      })
+      .catch((err) => {
+        this._emitter.emit('error', err);
+        return null;
+      });
+  }
+
+  /**
+   * `_searchRangeRowsFirstWave`, plus the one retry a stale planning sidecar
+   * is allowed to cause.
+   *
+   * A sidecar-planned handle can only be discovered stale while a read is in
+   * flight, which means mid-query: the read fails (`staleCheckedFetch`
+   * throws rather than let anything decode at the wrong offsets) and
+   * `_onPlanningIndexStale` starts a footer re-plan. This waits for that
+   * re-plan and runs the query again, once, so the caller gets the answer
+   * rather than the failure.
+   *
+   * Exactly once, and only for THIS cause: the retry is gated on
+   * `_replanCount` having moved during this very call, and the re-planned
+   * handle carries no sidecar, so the second attempt cannot raise the count
+   * again. A read that fails for any other reason is rethrown untouched.
+   * @param {string} queryNorm
+   */
+  async _searchRangeRowsWithStaleRetry(queryNorm) {
+    const before = this._replanCount;
+    try {
+      const rows = await this._searchRangeRowsFirstWave(queryNorm);
+      if (this._replanCount === before) return rows;
+    } catch (err) {
+      if (this._replanCount === before) throw err;
+    }
+    const handle = await this._replanPromise;
+    if (!handle) return [];
+    return this._searchRangeRowsFirstWave(queryNorm);
   }
 
   /**
@@ -1420,7 +1548,7 @@ export class Geocoder {
         const [start, end] = prefixRange(this._full.nameNorms, queryNorm);
         return this._full.rows.slice(start, end);
       }
-      if (this._range) return this._searchRangeRowsFirstWave(queryNorm);
+      if (this._range) return this._searchRangeRowsWithStaleRetry(queryNorm);
     }
     if (this._prominentFull) {
       const [start, end] = prefixRange(this._prominentFull.nameNorms, queryNorm);
@@ -1460,8 +1588,10 @@ export class Geocoder {
 
     let settledFirst = false;
     let resolveFirst;
-    const firstWavePromise = new Promise((resolve) => {
+    let rejectFirst;
+    const firstWavePromise = new Promise((resolve, reject) => {
       resolveFirst = resolve;
+      rejectFirst = reject;
     });
 
     const donePromise = searchRangeIndex(handle, queryNorm, {
@@ -1484,7 +1614,19 @@ export class Geocoder {
     // first-wave path above may never reach that await at all if
     // `searchRangeIndex` itself throws before calling `onBatch` enough
     // times. This mirrors `_mainReadyPromise`'s `.catch` in `_doLoad`.
-    donePromise.catch(() => {});
+    // ...and when it throws BEFORE the first wave could settle, that
+    // failure is this promise's only possible outcome: `onBatch` will never
+    // be called `firstBatchTarget` times, so without this the caller awaits
+    // forever (task 9 found this: a stale planning sidecar makes the very
+    // first group read fail, and `_searchRangeRowsWithStaleRetry` has to see
+    // that to be able to re-plan and retry). A failure arriving AFTER the
+    // first wave settled stays swallowed, exactly as before -- `search()`'s
+    // own `.catch` on the scheduled completion wave owns it from there.
+    donePromise.catch((err) => {
+      if (settledFirst) return;
+      settledFirst = true;
+      rejectFirst(err);
+    });
 
     this._rangeCompletionPromise = firstBatchTarget < totalGroups ? donePromise : null;
     return firstWavePromise;
@@ -2136,6 +2278,10 @@ export class Geocoder {
     this._boundaryHandleCache = new Map();
     this._footerPrefetchStarted = false;
     this._rangeCompletionPromise = null;
+    this._rangeReopen = null;
+    this._planningSource = undefined;
+    this._planningStale = false;
+    this._replanPromise = null;
     this._setState('idle');
   }
 }
