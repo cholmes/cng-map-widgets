@@ -154,9 +154,10 @@ test('postal_code column: it is OPTIONAL -- an index without it loads with no sc
 test('postal_code column: a declared column survives the loader row projection untouched', async () => {
   // There is no column whitelist on this path -- `projectRow` aliases the
   // feature-id column and defaults `source`, and passes every other column
-  // through. This pins that, because it is what makes the column reach
-  // `_rankAndFilter` in RANGE mode too (which reads whole rows through the
-  // same projection, and shares one `_rankAndFilter` with full-load).
+  // through. This pins the FULL-LOAD loader (`loadFullIndex`) only; the
+  // range path reads its row groups through `searchRangeIndex`, which the
+  // range-mode test at the bottom of this file drives end to end against
+  // real parquet bytes.
   const rows = [
     { name: '4100 Delmar Blvd', name_norm: '4100 delmar blvd', level: 3, country: 'US', shape_id: 'a1', bbox: { xmin: 0, ymin: 0, xmax: 1, ymax: 1 }, postal_code: '63108' },
   ];
@@ -192,6 +193,25 @@ test('columnPostal: a numeric cell is coerced, per the repo BigInt pitfall', () 
   assert.equal(columnPostal(Infinity), null);
 });
 
+test('columnPostal: only a POSITIVE INTEGER is coerced -- 0, negatives and fractions are no postal code', () => {
+  // `columnPostal(0) -> '0'` would not just invent a postal code: it would
+  // also suppress the `gazetteer:postal_pattern` fallback for that row,
+  // because the `??` chain stops at the first non-null.
+  assert.equal(columnPostal(0), null);
+  assert.equal(columnPostal(-63108), null);
+  assert.equal(columnPostal(631.08), null);
+  assert.equal(columnPostal(0n), null);
+  assert.equal(columnPostal(-63108n), null);
+});
+
+test('postal_code column: a zero cell does NOT suppress the declared pattern fallback', async () => {
+  const g = makeGeocoder([{ name: '4100 Delmar Blvd, St. Louis, MO 63108', extra: { postal_code: 0 } }], {
+    manifestExtra: { postal_pattern: '\\b(\\d{5})\\b' },
+  });
+  const [hit] = await g.search('4100 Delmar');
+  assert.equal(hit.postal, '63108', 'a zero cell is no postal code, so the pattern must still answer');
+});
+
 test('columnPostal: an absent, blank or non-scalar cell is no postal code at all', () => {
   assert.equal(columnPostal(undefined), null);
   assert.equal(columnPostal(null), null);
@@ -216,4 +236,119 @@ test('postal_code column: an interpolated address inherits its parcel run postal
   const [hit] = await g.search('2108 Blair Ave');
   assert.equal(hit.rank.matchStage, 'interpolated');
   assert.equal(hit.postal, '63106', 'a synthesized row carries the source run own column');
+});
+
+// --- 5. the RANGE path serves the column too ----------------------------
+//
+// Everything above reaches rows through the full-load path or through the
+// `__deps` fakes. This one is the guard for column projection on range
+// reads: `searchRangeIndex` reads whole row groups today, and a future
+// change that projects columns there and leaves `postal_code` out must
+// fail HERE, not silently in production. So: real hyparquet and real
+// parquet bytes (hyparquet-writer, two row groups), served through a
+// Range-aware fetch stub, with the real `openRangeIndex`/`searchRangeIndex`
+// doing the reads. A `gazetteer:postal_pattern` is ALSO declared, and the
+// formatted name carries a DIFFERENT five-digit code than the column --
+// a range read that loses the column cannot pass by leaking into the
+// pattern fallback.
+
+/** A `fetch` that serves `bytes` with real HTTP Range semantics (the shape
+ *  extract-core's test helper uses; hyparquet's `asyncBufferFromUrl` issues
+ *  a HEAD for the length, then ranged GETs). */
+function rangeHost(bytes) {
+  return async function fakeFetch(url, init = {}) {
+    const range = init.headers?.get?.('Range') ?? null;
+    if (init.method === 'HEAD' || !range) {
+      return new Response(init.method === 'HEAD' ? null : bytes, {
+        status: 200,
+        headers: { 'content-length': String(bytes.byteLength), 'accept-ranges': 'bytes' },
+      });
+    }
+    const m = /bytes=(\d+)-(\d*)/.exec(range);
+    const start = Number(m[1]);
+    const end = m[2] === '' ? bytes.byteLength : Number(m[2]) + 1;
+    const slice = bytes.slice(start, end);
+    return new Response(slice, {
+      status: 206,
+      headers: { 'content-range': `bytes ${start}-${end - 1}/${bytes.byteLength}`, 'content-length': String(slice.byteLength) },
+    });
+  };
+}
+
+test('postal_code column: RANGE mode delivers the column from real parquet row groups, ahead of the declared pattern', async () => {
+  const hyparquet = await import('hyparquet');
+  const { compressors } = await import('hyparquet-compressors');
+  const { parquetWriteBuffer } = await import('hyparquet-writer');
+  setHyparquetModules({ hyparquet, compressors });
+
+  // Four rows, ascending by name_norm (the builder guarantee), split into
+  // two row groups so the read really is a per-group range fetch.
+  const rows = [
+    { name: '1 Absent Ave, St. Louis, MO 63101', postal_code: null },
+    { name: '2 Filler St, St. Louis, MO 63102', postal_code: '63102' },
+    { name: '4100 Delmar Blvd, St. Louis, MO 63108', postal_code: '63112' },
+    { name: '9 Zed Way, St. Louis, MO 63109', postal_code: '63109' },
+  ].map((r) => ({
+    ...r,
+    name_norm: normalize(r.name),
+    level: 3,
+    country: 'US',
+    feature_id: r.name,
+    source: 'test-gazetteer',
+    bbox: { xmin: BBOX.xmin, ymin: BBOX.ymin, xmax: BBOX.xmax, ymax: BBOX.ymax },
+  }));
+  const str = (name) => ({ name, type: 'BYTE_ARRAY', converted_type: 'UTF8', repetition_type: 'OPTIONAL' });
+  const dbl = (name) => ({ name, type: 'DOUBLE', repetition_type: 'OPTIONAL' });
+  const columns = [
+    str('name'),
+    str('name_norm'),
+    { name: 'level', type: 'INT32', repetition_type: 'OPTIONAL' },
+    str('country'),
+    str('feature_id'),
+    str('source'),
+    [{ name: 'bbox', repetition_type: 'OPTIONAL', num_children: 4 }, dbl('xmin'), dbl('ymin'), dbl('xmax'), dbl('ymax')],
+    str('postal_code'),
+  ];
+  const columnNames = ['name', 'name_norm', 'level', 'country', 'feature_id', 'source', 'bbox', 'postal_code'];
+  const bytes = new Uint8Array(parquetWriteBuffer({
+    columnData: columnNames.map((name) => ({ name, data: rows.map((r) => r[name]) })),
+    schema: [{ name: 'schema', num_children: columns.length }, ...columns.flat()],
+    rowGroupSize: 2,
+  }));
+
+  const g = new Geocoder({
+    indexUrl: 'https://example.test/index.json',
+    loadStrategy: 'range',
+    fuzzy: false,
+    limit: 5,
+    fetch: rangeHost(bytes),
+    __deps: {
+      loadManifest: async () => ({
+        spec: 'cnmw-index/1.0',
+        source: 'test-gazetteer',
+        index_version: 'v1',
+        catalog_version: 'cv1',
+        rows: rows.length,
+        levels: [3],
+        index: { url: './index.parquet', size: bytes.byteLength },
+        postal_pattern: '\\b(\\d{5})\\b',
+        attribution: [{ text: 'Test', license: 'CC0-1.0', share_alike: false }],
+      }),
+    },
+  });
+  await g.load();
+  assert.equal(g.info.strategy, 'range');
+
+  const [delmar] = await g.search('4100 Delmar');
+  assert.ok(delmar, 'nothing resolved on the range path');
+  assert.equal(
+    delmar.postal,
+    '63112',
+    "the range read must deliver the row's postal_code column; '63108' here means the column was dropped and the pattern leaked through",
+  );
+
+  // And the pattern still answers a range-read row whose column is null.
+  const [absent] = await g.search('1 Absent');
+  assert.equal(absent.postal, '63101');
+  g.close();
 });

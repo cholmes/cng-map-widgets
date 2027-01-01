@@ -132,9 +132,9 @@
  * "(+N more)". `postal` is the row's own optional `postal_code` column,
  * else whatever the catalog's `gazetteer:postal_pattern` finds in the
  * formatted name -- the column wins, as the extension recommends -- and
- * stays null when there is neither. `classLabel` likewise stays null
- * unless the catalog declares `gazetteer:labels`; neither is ever
- * guessed.
+ * stays null when there is neither. `classLabel` comes from the catalog's
+ * declared `gazetteer:labels`, falling back to the raw `class` string
+ * (see `resolveLabel`); neither is ever guessed.
  * `population` and `class` are the raw index columns, exposed so a UI can
  * use them directly (a population badge); both are absent on an index
  * without the column, and `0` is a real population on Who's On First

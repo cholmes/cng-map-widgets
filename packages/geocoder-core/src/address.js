@@ -768,14 +768,17 @@ export function extractPostal(pattern, ...texts) {
  * `JSON.stringify` throw (see `toFiniteNumber`'s note in geocoder.js, and
  * the repo's pitfall 5). Such a column cannot carry `'01234'` at all --
  * that is the publisher's choice to make, not something to repair here.
- * Anything else (a struct, a list, a boolean) is no postal code.
+ * Only a positive integer is coerced: `0`, a negative or a fraction is no
+ * postal code anywhere, and coercing one (`'0'`) would also suppress the
+ * `gazetteer:postal_pattern` fallback for that row. Anything else (a
+ * struct, a list, a boolean) is no postal code either.
  * @param {unknown} value the row's `postal_code` cell
  * @returns {string | null}
  */
 export function columnPostal(value) {
   if (typeof value === 'string') return value.trim() || null;
-  if (typeof value === 'bigint') return String(value);
-  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  if (typeof value === 'bigint') return value > 0n ? String(value) : null;
+  if (typeof value === 'number') return Number.isInteger(value) && value > 0 ? String(value) : null;
   return null;
 }
 

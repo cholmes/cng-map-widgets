@@ -642,7 +642,8 @@ unit-tested with no network: `resolveAliasTable`, `resolveRangeEncoding`,
 `directionalVariants`, `splitTrailingSuffix`, `continuesWithSuffix`,
 `relaxTrailingTokens`, `parseAddressQuery`, `parseRangeName`, `parseRangeRow`,
 `rangeCovers`, `candidateRangeLows`, `rangeFraction`, `interpolateInBbox`,
-`interpolatedName`, `extractPostal`, `looksLikeAddress`. The one piece that
+`interpolatedName`, `extractPostal`, `columnPostal`, `looksLikeAddress`. The
+one piece that
 reads rows, `findRangeMatches`, takes its reading as an injected seam
 (`prefixRows`, or `groupsFor` + `readGroup`) so it is testable with plain
 arrays — and so a host can build its own ladder on the same primitives.
