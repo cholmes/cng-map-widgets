@@ -506,3 +506,73 @@ test('projection keeps renamed feature_id column', async () => {
   assert.equal(Object.prototype.hasOwnProperty.call(rows[0], 'shape_id'), false, 'projectRow already renames shape_id away -- unchanged by this task');
   assert.equal(Object.prototype.hasOwnProperty.call(rows[0], 'fat_extra'), false, 'a publisher-only column must never be decoded, even alongside a renamed id column');
 });
+
+// --- Review fix, Important 1 --------------------------------------------
+//
+// The two tests above never pass `rangeEncodingColumns`: their address
+// columns (`addr_low`/`addr_high`/`addr_parity`) are already on
+// `CONTRACT_COLUMNS`, so the union half of `rangeProjectionColumns` was
+// never actually exercised end to end. This drives a genuinely
+// NON-contract column name (`house_low`, the way a catalog's
+// `gazetteer:range_encoding.columns` might rename `addr_low`) through a
+// real `openRangeIndex` + `readRangeGroup`, and checks it both survives
+// (because it's named in `rangeEncodingColumns`) and that an unrelated
+// publisher extra still does not.
+
+test('rangeEncodingColumns lets a non-contract renamed column survive projection, while an unrelated publisher extra still drops', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const columnData = [
+    { name: 'name', data: ['Alpha', 'Beta'], type: 'STRING', nullable: false },
+    { name: 'name_norm', data: ['alpha', 'beta'], type: 'STRING', nullable: false },
+    { name: 'feature_id', data: ['f1', 'f2'], type: 'STRING', nullable: false },
+    // A catalog's own renamed addr_low column -- NOT on CONTRACT_COLUMNS,
+    // must survive only because it's named in rangeEncodingColumns below.
+    { name: 'house_low', data: [100, 200], type: 'INT32', nullable: false },
+    // An unrelated publisher extra -- must still be dropped even though
+    // rangeEncodingColumns is non-empty this time.
+    { name: 'fat_extra', data: ['x'.repeat(5000), 'y'.repeat(5000)], type: 'STRING', nullable: false },
+  ];
+  const bytes = new Uint8Array(parquetWriteBuffer({ columnData, rowGroupSize: 2, createdBy: '@cngeo/geocoder-core test' }));
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, {
+    byteLength: bytes.byteLength,
+    rangeEncodingColumns: ['house_low'],
+  });
+  const rows = await readRangeGroup(handle, 0);
+
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].house_low, 100, 'a renamed range_encoding column not on CONTRACT_COLUMNS must survive projection when named in rangeEncodingColumns');
+  assert.equal(Object.prototype.hasOwnProperty.call(rows[0], 'fat_extra'), false, 'an unrelated publisher extra must still be dropped even when rangeEncodingColumns is non-empty');
+});
+
+// --- Review fix, Important 2 ---------------------------------------------
+//
+// hyparquet's `parquetReadObjects({ columns: [] })` means "decode
+// nothing", not "no filter" (hyparquet/src/plan.js) -- so an empty
+// intersection (a schema sharing NO column with CONTRACT_COLUMNS or
+// rangeEncodingColumns) must fall back to an unprojected read, never a
+// `columns: []` read. Before this task such a catalog's every
+// (oddly-named) real column decoded; this proves that is still true,
+// by reading real rows off a real fixture whose schema shares nothing
+// with the contract at all.
+
+test('an empty projection intersection falls back to an unprojected read, not hyparquet\'s decode-nothing columns: []', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const columnData = [
+    { name: 'widget_a', data: ['A', 'B'], type: 'STRING', nullable: false },
+    { name: 'widget_b', data: [1, 2], type: 'INT32', nullable: false },
+  ];
+  const bytes = new Uint8Array(parquetWriteBuffer({ columnData, rowGroupSize: 2, createdBy: '@cngeo/geocoder-core test' }));
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, { byteLength: bytes.byteLength });
+  assert.equal(handle.columns, undefined, 'an empty intersection must store undefined on the handle, never a truthy empty array');
+
+  const rows = await readRangeGroup(handle, 0);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].widget_a, 'A', 'the unprojected fallback must decode every real column, not hyparquet\'s "decode nothing" for columns: []');
+  assert.equal(rows[0].widget_b, 1);
+});

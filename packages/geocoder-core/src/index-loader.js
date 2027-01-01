@@ -443,14 +443,21 @@ function topLevelSchemaColumnNames(schema) {
  * publisher's extras (Overture's `geometry` point column, anything else
  * not on this list) are never decoded.
  *
- * Empty-safe: a schema with none of the wanted columns returns `[]`, which
- * reads as "every contract column is missing" -- the range path does no
- * schema pre-flight today (only `loadFullIndex` calls `assertSchema`), so
- * that case surfaces downstream exactly as it always has, unchanged by
- * this projection.
+ * Empty-safe, but NOT by returning an empty array: hyparquet's
+ * `parquetReadObjects({ columns: [] })` means "decode nothing", not "no
+ * filter" (hyparquet/src/plan.js) -- so a schema with none of the wanted
+ * columns (every contract column missing) returns `undefined` instead,
+ * which `readRangeGroupUncached` reads as "don't pass a `columns` option at
+ * all" and falls back to the old, unprojected full-column read. Before
+ * this task such a catalog would decode every one of its (oddly-named)
+ * real columns; this keeps that, rather than silently decoding zero
+ * columns on every row. The range path does no schema pre-flight today
+ * (only `loadFullIndex` calls `assertSchema`), so this is "surface
+ * downstream exactly as it always has", same as before this projection
+ * existed at all.
  * @param {readonly { name: string, num_children?: number }[]} schema
  * @param {{ featureIdColumn?: string, rangeEncodingColumns?: readonly string[] }} [options]
- * @returns {string[]}
+ * @returns {string[]|undefined}
  */
 function rangeProjectionColumns(schema, { featureIdColumn = 'feature_id', rangeEncodingColumns = [] } = {}) {
   const wanted = new Set(CONTRACT_COLUMNS.map((col) => (col === 'feature_id' ? featureIdColumn : col)));
@@ -458,7 +465,8 @@ function rangeProjectionColumns(schema, { featureIdColumn = 'feature_id', rangeE
     if (typeof col === 'string' && col) wanted.add(col);
   }
   const topLevel = new Set(topLevelSchemaColumnNames(schema));
-  return [...wanted].filter((col) => topLevel.has(col));
+  const projected = [...wanted].filter((col) => topLevel.has(col));
+  return projected.length ? projected : undefined;
 }
 
 /**
@@ -744,7 +752,13 @@ async function readRangeGroupUncached(handle, groupIndex) {
     // hand-built handle (several tests build one directly, never through
     // `openRangeIndex`), in which case `columns: undefined` reproduces
     // today's behavior exactly: hyparquet decodes every column.
-    ...(handle.columns ? { columns: handle.columns } : {}),
+    // `?.length` (not just truthiness) matters: hyparquet reads
+    // `columns: []` as "decode nothing", not "no filter", so a truthy but
+    // EMPTY array must fall through to the unprojected read too, the same
+    // as `undefined` -- `rangeProjectionColumns` itself never produces one,
+    // but this guard holds even if some other caller's hand-built handle
+    // ever sets `columns: []` directly.
+    ...(handle.columns?.length ? { columns: handle.columns } : {}),
   });
   const { featureIdColumn, defaultSource } = handle;
   if (featureIdColumn === 'feature_id' && defaultSource === undefined) return rows;
