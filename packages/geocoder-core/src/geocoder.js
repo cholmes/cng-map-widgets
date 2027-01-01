@@ -596,6 +596,15 @@ export class Geocoder {
           // (`handle.groupCache`), shared by the address ladder and plain
           // search alike -- see `_groupCacheSize`'s own comment.
           groupCacheSize: this._groupCacheSize,
+          // Task 5, "projected group reads": `_resolveAddressMetadata`
+          // (above, in `_doLoad`) already resolved `manifest.range_encoding`
+          // onto `this._rangeEncoding` -- its `columns`, when a catalog
+          // renamed `addr_low`/`addr_high`/`addr_parity` away from the
+          // contract's own names, is what a range-mode group read must ask
+          // for under those real names instead (`index-loader.js`'s
+          // `rangeProjectionColumns`). Absent declaration -> `columns`
+          // absent -> `[]` -> no-op, same projection as the contract alone.
+          rangeEncodingColumns: Object.values(this._rangeEncoding?.columns ?? {}),
         });
 
     const applyMainIndex = (handle) => {

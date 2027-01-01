@@ -6,6 +6,7 @@ import { parquetWriteBuffer } from 'hyparquet-writer';
 import {
   openRangeIndex,
   searchRangeIndex,
+  readRangeGroup,
   createGroupCache,
   DEFAULT_GROUP_CACHE_SIZE,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
@@ -386,4 +387,86 @@ test('Geocoder#load(): the top-level groupCacheSize wins when both are given', a
 
 test('Geocoder#load(): with neither given, openRangeIndex gets DEFAULT_GROUP_CACHE_SIZE, not the old address-only default of 24', async () => {
   assert.equal(await loadAndCaptureGroupCacheSize({}), DEFAULT_GROUP_CACHE_SIZE);
+});
+
+// --- Task 5, "projected group reads" --------------------------------------
+//
+// A range-mode group read (`readRangeGroup`/`readRangeGroupUncached`,
+// consumed by `searchRangeIndex` and the address ladder alike) used to ask
+// hyparquet for every column in the file. Overture's names index carries a
+// `geometry` point column alongside the contract columns, and nothing here
+// ever reads it -- every row group paid to decode and transport bytes this
+// client throws away. `CONTRACT_COLUMNS` (types.js) is now the requested
+// `columns` projection, intersected against the file's own schema so a
+// missing contract column is never requested (hyparquet throws on an
+// unknown column name) and a renamed `feature_id` column is requested under
+// its real name.
+
+/**
+ * A fixture with every contract column this task's two tests care about,
+ * PLUS one publisher-only column no contract lists -- stood in as a large
+ * per-row string (not a single byte) so a leaked read is unmistakable
+ * rather than a coincidentally-cheap value to have decoded by accident.
+ * @param {{ idColumn?: string }} [opts] `idColumn` lets the second test
+ *   rename the feature-id column the way geoboundaries-catalog's
+ *   `shape_id` does.
+ */
+function buildProjectionFixtureParquet({ idColumn = 'feature_id' } = {}) {
+  const columnData = [
+    { name: 'name', data: ['Alpha', 'Beta'], type: 'STRING', nullable: false },
+    { name: 'name_norm', data: ['alpha', 'beta'], type: 'STRING', nullable: false },
+    { name: idColumn, data: ['f1', 'f2'], type: 'STRING', nullable: false },
+    // `bbox`/`geometry_ref`: plain JS values, auto-detected as JSON
+    // BYTE_ARRAY columns by hyparquet-writer's schema inference -- real
+    // structure doesn't matter for this test, only that each is ONE
+    // top-level column name the projection must keep.
+    { name: 'bbox', data: [[-1, -1, 1, 1], [2, 2, 3, 3]] },
+    { name: 'geometry_ref', data: [{ file: 'a.parquet', row_group: 0, row: 0 }, { file: 'a.parquet', row_group: 0, row: 1 }] },
+    { name: 'addr_low', data: [100, 200], type: 'INT32', nullable: false },
+    { name: 'addr_high', data: [110, 210], type: 'INT32', nullable: false },
+    { name: 'addr_parity', data: ['even', 'odd'], type: 'STRING', nullable: false },
+    // The publisher extra: not on CONTRACT_COLUMNS, must never be requested.
+    { name: 'fat_extra', data: ['x'.repeat(5000), 'y'.repeat(5000)], type: 'STRING', nullable: false },
+  ];
+  const buffer = parquetWriteBuffer({ columnData, rowGroupSize: 2, createdBy: '@cngeo/geocoder-core test' });
+  return new Uint8Array(buffer);
+}
+
+test('group reads project contract columns only', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildProjectionFixtureParquet();
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, { byteLength: bytes.byteLength });
+  const rows = await readRangeGroup(handle, 0);
+
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(Object.prototype.hasOwnProperty.call(row, 'fat_extra'), false, 'a publisher-only column must never be decoded into a range-group row');
+  }
+  assert.equal(rows[0].name, 'Alpha');
+  assert.ok(rows[0].bbox, 'bbox must survive projection');
+  assert.ok(rows[0].geometry_ref, 'geometry_ref must survive projection');
+  assert.equal(rows[0].addr_low, 100);
+  assert.equal(rows[0].addr_high, 110);
+  assert.equal(rows[0].addr_parity, 'even');
+});
+
+test('projection keeps renamed feature_id column', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildProjectionFixtureParquet({ idColumn: 'shape_id' });
+  const log = [];
+  const fetchImpl = rangeFetch(bytes, log);
+
+  const handle = await openRangeIndex('https://example.test/index.parquet', fetchImpl, 65_536, {
+    byteLength: bytes.byteLength,
+    featureIdColumn: 'shape_id',
+  });
+  const rows = await readRangeGroup(handle, 0);
+
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].feature_id, 'f1', 'the renamed id column must be requested under its real schema name, then projected onto feature_id as today');
+  assert.equal(Object.prototype.hasOwnProperty.call(rows[0], 'shape_id'), false, 'projectRow already renames shape_id away -- unchanged by this task');
+  assert.equal(Object.prototype.hasOwnProperty.call(rows[0], 'fat_extra'), false, 'a publisher-only column must never be decoded, even alongside a renamed id column');
 });

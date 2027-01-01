@@ -9,6 +9,7 @@
 import { CngError } from '@cngeo/spec';
 import { loadHyparquet } from './cdn.js';
 import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
+import { CONTRACT_COLUMNS } from './types.js';
 
 const REQUIRED_COLUMNS = ['name', 'name_norm', 'level', 'country', 'feature_id', 'source', 'bbox'];
 // Optional columns a client reads when present, but never requires:
@@ -395,6 +396,72 @@ function assertSchema(firstRow, { featureIdColumn, defaultSource } = {}) {
 }
 
 /**
+ * Direct-child (top-level, physical) column names of a parquet footer's
+ * flat `schema` array (thrift `SchemaElement[]`, `schema[0]` the synthetic
+ * root). A struct/group column's own leaf fields are flattened inline,
+ * immediately after it, in the same array -- naively mapping every
+ * element's `.name` would list a struct's children as columns of their
+ * own (`bbox`, *and* `xmin`/`ymin`/`xmax`/`ymax`, if a catalog ever ships
+ * a struct-shaped `bbox`), which `parquetReadObjects`'s `columns` option
+ * does not accept: only real top-level names. This walk treats every
+ * group as ONE column, by skipping its flattened subtree.
+ * @param {readonly { name: string, num_children?: number }[]} schema
+ * @returns {string[]}
+ */
+function topLevelSchemaColumnNames(schema) {
+  /** Element count of the subtree rooted at `schema[index]`, itself included. */
+  function subtreeSize(index) {
+    const numChildren = schema[index].num_children ?? 0;
+    let size = 1;
+    let seen = 0;
+    while (seen < numChildren) {
+      size += subtreeSize(index + size);
+      seen += 1;
+    }
+    return size;
+  }
+  const names = [];
+  let i = 1; // schema[0] is the synthetic root
+  while (i < schema.length) {
+    names.push(schema[i].name);
+    i += subtreeSize(i);
+  }
+  return names;
+}
+
+/**
+ * The `columns` projection a range-mode group read asks `parquetReadObjects`
+ * for (task 5, "projected group reads"): `CONTRACT_COLUMNS`
+ * (types.js) -- with `feature_id` requested under whatever name the
+ * manifest's `index.feature_id_column` actually renamed it to -- unioned
+ * with any columns a catalog's `gazetteer:range_encoding.columns` renamed
+ * (`rangeEncodingColumns`, the resolved encoding's actual `addr_low`/
+ * `addr_high`/`addr_parity` column names, when they differ from the
+ * contract's own), intersected against the file's own top-level schema
+ * columns -- so a column the file does not have is never requested
+ * (`parquetReadObjects` throws on an unknown column name) and a
+ * publisher's extras (Overture's `geometry` point column, anything else
+ * not on this list) are never decoded.
+ *
+ * Empty-safe: a schema with none of the wanted columns returns `[]`, which
+ * reads as "every contract column is missing" -- the range path does no
+ * schema pre-flight today (only `loadFullIndex` calls `assertSchema`), so
+ * that case surfaces downstream exactly as it always has, unchanged by
+ * this projection.
+ * @param {readonly { name: string, num_children?: number }[]} schema
+ * @param {{ featureIdColumn?: string, rangeEncodingColumns?: readonly string[] }} [options]
+ * @returns {string[]}
+ */
+function rangeProjectionColumns(schema, { featureIdColumn = 'feature_id', rangeEncodingColumns = [] } = {}) {
+  const wanted = new Set(CONTRACT_COLUMNS.map((col) => (col === 'feature_id' ? featureIdColumn : col)));
+  for (const col of rangeEncodingColumns) {
+    if (typeof col === 'string' && col) wanted.add(col);
+  }
+  const topLevel = new Set(topLevelSchemaColumnNames(schema));
+  return [...wanted].filter((col) => topLevel.has(col));
+}
+
+/**
  * Full-load strategy: fetch the whole index parquet, decode every row,
  * return an in-memory structure ready for binary-search prefix queries.
  * @param {string} parquetUrl
@@ -462,7 +529,7 @@ export function prefixRange(arr, prefix) {
  * @param {string} parquetUrl
  * @param {typeof fetch} fetchImpl
  * @param {number} initialFetchSize
- * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number }} [options] see
+ * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number, groupCacheSize?: number, rangeEncodingColumns?: readonly string[] }} [options] see
  *   `projectRow` in the full-load path above for `featureIdColumn`/`defaultSource` (carried on the
  *   returned handle so `searchRangeIndex` can project its rows onto the same canonical schema).
  *   `byteLength`, when given, is the manifest's own declared `index.size` -- passed straight
@@ -474,6 +541,11 @@ export function prefixRange(arr, prefix) {
  *   (`handle.groupCache`, see `createGroupCache`) -- `GeocoderOptions.groupCacheSize` (or its
  *   `addresses.groupCacheSize` alias), threaded through. `undefined` falls back to
  *   `createGroupCache`'s own default (`DEFAULT_GROUP_CACHE_SIZE`, further down this file).
+ *   `rangeEncodingColumns` (task 5, "projected group reads"), when given, is unioned into the
+ *   `columns` projection every group read below now requests (`handle.columns`, see
+ *   `rangeProjectionColumns`) -- the resolved `gazetteer:range_encoding.columns`' actual
+ *   `addr_low`/`addr_high`/`addr_parity` column names, when a catalog renamed them away from the
+ *   contract's own. `undefined` (the default) means no renamed address columns to add.
  */
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
@@ -507,6 +579,7 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     throw new CngError('Index parquet has no row groups.', 'INDEX_SCHEMA_MISMATCH');
   }
   const loadMs = performance.now() - t0;
+  const featureIdColumn = options.featureIdColumn ?? 'feature_id';
   return {
     strategy: 'range',
     url: parquetUrl,
@@ -515,9 +588,19 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
     groups,
     rows: rowStart,
     loadMs,
-    featureIdColumn: options.featureIdColumn ?? 'feature_id',
+    featureIdColumn,
     defaultSource: options.defaultSource,
     groupCache: createGroupCache(options.groupCacheSize),
+    // Task 5, "projected group reads": the `columns` every group read below
+    // (`readRangeGroupUncached`) asks `parquetReadObjects` for, computed
+    // once here rather than per read -- the schema never changes within one
+    // handle's lifetime. `Array.isArray` guards a footer with no `schema`
+    // array at all (a handful of pre-existing tests fake
+    // `parquetMetadataAsync` down to just `row_groups`, never reading a
+    // row) -- `undefined` there reproduces today's behavior exactly:
+    // `readRangeGroupUncached` omits `columns` and hyparquet decodes every
+    // column, same as before this task.
+    columns: Array.isArray(metadata.schema) ? rangeProjectionColumns(metadata.schema, { featureIdColumn, rangeEncodingColumns: options.rangeEncodingColumns }) : undefined,
   };
 }
 
@@ -656,6 +739,12 @@ async function readRangeGroupUncached(handle, groupIndex) {
     rowStart: g.rowStart,
     rowEnd: g.rowEnd,
     compressors,
+    // Task 5, "projected group reads": `handle.columns` (computed once by
+    // `openRangeIndex`, see `rangeProjectionColumns`) -- absent on a
+    // hand-built handle (several tests build one directly, never through
+    // `openRangeIndex`), in which case `columns: undefined` reproduces
+    // today's behavior exactly: hyparquet decodes every column.
+    ...(handle.columns ? { columns: handle.columns } : {}),
   });
   const { featureIdColumn, defaultSource } = handle;
   if (featureIdColumn === 'feature_id' && defaultSource === undefined) return rows;
