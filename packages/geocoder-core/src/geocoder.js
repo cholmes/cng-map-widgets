@@ -817,8 +817,27 @@ export class Geocoder {
       this._replanPromise = Promise.resolve(null);
       return;
     }
+    // Review finding (Critical 1): the re-plan must NOT reuse
+    // `reopen.options.byteLength`. That is the manifest's declared
+    // `index.size`, and the staleness signal that fires in practice is
+    // precisely "the file's byte length is not that" -- so re-planning with
+    // it sends `asyncBufferFromUrl` looking for the footer at the old tail
+    // offset, where hyparquet finds no `PAR1` and throws. The re-plan then
+    // resolves `null`, the retry below returns `[]`, and `search()` reports
+    // "no results" for a query that has an answer, permanently (this
+    // handler is fire-once for the Geocoder's lifetime). The handler
+    // already knows the truth: `detail.actualBytes`, the total the range
+    // response itself reported. When the mismatch was a `Last-Modified`
+    // one, or the host does not expose `Content-Range` at all, that is
+    // absent -- and `undefined` is then the right answer too: hyparquet
+    // HEADs for the size, which costs one request on a path that has
+    // already failed once and is the only way to learn a length nothing
+    // declared correctly.
+    const actualBytes = typeof detail?.actualBytes === 'number' && Number.isFinite(detail.actualBytes)
+      ? detail.actualBytes
+      : undefined;
     this._replanPromise = this._deps
-      .openRangeIndex(reopen.url, this._fetch, reopen.footerBytes, reopen.options)
+      .openRangeIndex(reopen.url, this._fetch, reopen.footerBytes, { ...reopen.options, byteLength: actualBytes })
       .then((handle) => {
         this._range = handle;
         this._planningSource = handle?.planningSource;
@@ -843,10 +862,21 @@ export class Geocoder {
    * re-plan and runs the query again, once, so the caller gets the answer
    * rather than the failure.
    *
-   * Exactly once, and only for THIS cause: the retry is gated on
-   * `_replanCount` having moved during this very call, and the re-planned
-   * handle carries no sidecar, so the second attempt cannot raise the count
-   * again. A read that fails for any other reason is rethrown untouched.
+   * Two things make a read this call's business to retry: `_replanCount`
+   * moving during this very call (the query that was in flight when the
+   * mismatch was found), or the failure itself being the staleness failure
+   * (`context.reason: 'index-stale'`). The second is not redundant, and was
+   * a review finding (Important 2): a query that STARTS after `onStale`
+   * fired but before the re-plan's `.then` has swapped `this._range` reads
+   * the old, still-stale handle, fails the same way, and sees an unmoved
+   * count -- so, gated on the count alone, every keystroke landing in that
+   * 300-800 ms window rejected, mid-recovery, for a condition already being
+   * recovered from.
+   *
+   * Exactly once either way, and only for this cause: the re-planned handle
+   * carries neither `sidecar` nor `onStale`, so it can raise neither the
+   * count nor that reason a second time. A read that fails for any other
+   * reason is rethrown untouched.
    * @param {string} queryNorm
    */
   async _searchRangeRowsWithStaleRetry(queryNorm) {
@@ -855,7 +885,7 @@ export class Geocoder {
       const rows = await this._searchRangeRowsFirstWave(queryNorm);
       if (this._replanCount === before) return rows;
     } catch (err) {
-      if (this._replanCount === before) throw err;
+      if (this._replanCount === before && err?.context?.reason !== 'index-stale') throw err;
     }
     const handle = await this._replanPromise;
     if (!handle) return [];
@@ -1300,7 +1330,20 @@ export class Geocoder {
     if (generation !== this._searchGeneration) return []; // superseded: resolve to [], never reject
 
     const t0 = performance.now();
-    const results = await this._runSearch(prefix, options);
+    let results;
+    try {
+      results = await this._runSearch(prefix, options);
+    } catch (err) {
+      // The same treatment `load()` gets four lines up, and for the same
+      // documented promise: "a superseded search resolves to `[]`, never
+      // rejects" (AGENTS.md recipe 1, this package's README). Range mode
+      // made this reachable: `_searchRangeRowsFirstWave` now rejects when
+      // its first group read fails, where it used to hang -- so a query
+      // whose read 502s while a later keystroke supersedes it would
+      // otherwise reject a promise nobody is still interested in.
+      if (generation !== this._searchGeneration) return [];
+      throw err;
+    }
     // Read and clear immediately: nothing else can run between
     // `_runSearch` returning and this line (no `await`), so a
     // same-instance call already in flight for a *different* query can

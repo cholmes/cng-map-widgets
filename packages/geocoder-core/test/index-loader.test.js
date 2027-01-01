@@ -890,3 +890,214 @@ test('Geocoder: a stale sidecar re-plans from the footer ONCE, answers the query
   assert.equal(opens.length, 2);
   assert.equal(warnings.filter((w) => w.code === 'PLANNING_INDEX_STALE').length, 1);
 });
+
+// --- Task 9, fix round 1: the three review findings --------------------------
+
+/**
+ * A fixture whose rows carry everything `_rankAndFilter` needs -- `bbox`
+ * above all, which is read unconditionally (`row.bbox.xmin`), so a fixture
+ * without it cannot reach `search()` at all. `count` sizes the file, which
+ * is how a "republished, and now bigger" file is made.
+ */
+function buildRankableParquet(count) {
+  const names = Array.from({ length: count }, (_, i) => `San Place ${String(i).padStart(3, '0')}`);
+  const bbox = { xmin: 0, ymin: 0, xmax: 1, ymax: 1 };
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'name', data: names, type: 'STRING', nullable: false },
+      { name: 'name_norm', data: names.map((n) => n.toLowerCase()), type: 'STRING', nullable: false },
+      { name: 'level', data: names.map(() => 4), type: 'INT32', nullable: false },
+      { name: 'country', data: names.map(() => 'USA'), type: 'STRING', nullable: false },
+      { name: 'feature_id', data: names.map((_, i) => `f${i}`), type: 'STRING', nullable: false },
+      { name: 'bbox', data: names.map(() => bbox) },
+    ],
+    rowGroupSize: 2,
+    createdBy: '@cngeo/geocoder-core test',
+  });
+  return new Uint8Array(buffer);
+}
+
+test('Geocoder: the footer re-plan reads the file as it is NOW, not at the byte length the sidecar and manifest both got wrong', async () => {
+  // Review finding, Critical 1. The whole point of the staleness path is a
+  // catalog republishing its names index under a live reader -- and a
+  // republished index is a DIFFERENT SIZE, which is the very thing the check
+  // fires on. Re-planning with `manifest.index.size` (the size the sidecar
+  // also declared, and the one now known to be wrong) sends hyparquet
+  // looking for the footer at the old tail offset, where it throws
+  // `parquet file invalid (footer != PAR1)`; the re-plan then resolves null
+  // and `search()` answers "no results" for a query that has an answer.
+  //
+  // Real hyparquet, real footer, real bytes on both sides: the sidecar (and
+  // the manifest) describe an 8-row file, and the fetch serves the 40-row
+  // file that replaced it.
+  setHyparquetModules({ hyparquet, compressors });
+  const oldBytes = buildRankableParquet(8);
+  const newBytes = buildRankableParquet(40);
+  assert.notEqual(oldBytes.byteLength, newBytes.byteLength, 'fixture precondition: the republished file is a different size');
+  const sidecar = await buildSidecar(oldBytes);
+  assert.equal(sidecar.file.byte_length, oldBytes.byteLength);
+
+  const warnings = [];
+  const deps = {
+    // `index.size` is the STALE declaration too -- both published facts about
+    // this file's length are wrong, which is exactly the real case.
+    loadManifest: async () => sidecarManifest({ url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }, oldBytes.byteLength),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex,
+    _fetchFor: null,
+  };
+  const geocoder = new Geocoder({
+    indexUrl: 'https://example.test/index.json',
+    loadStrategy: 'range',
+    fetch: sidecarFetch(newBytes, sidecar, []),
+    __deps: deps,
+  });
+  geocoder.on('warning', (w) => warnings.push(w));
+  geocoder.on('error', (err) => warnings.push({ code: 'ERROR', err }));
+  await geocoder.load();
+  assert.equal(geocoder.info.planningSource, 'sidecar');
+
+  const results = await geocoder.search('san place 00');
+  assert.ok(results.length > 0, 'the re-planned footer handle must actually read the republished file, not fail on a stale byte length');
+  assert.equal(warnings.filter((w) => w.code === 'PLANNING_INDEX_STALE').length, 1);
+  assert.equal(warnings.filter((w) => w.code === 'ERROR').length, 0, 'a working re-plan emits no error event');
+  assert.equal(geocoder.info.planningSource, 'footer');
+});
+
+/** A fake read whose handles are told apart by `file.stale`, with a release-on-demand re-plan. */
+function stalenessHarness() {
+  const ROWS = [
+    { name: 'San Diego', name_norm: 'san diego', level: 4, country: 'USA', feature_id: 'f3', source: 'test-source', bbox: { xmin: 0, ymin: 0, xmax: 1, ymax: 1 } },
+  ];
+  const state = { opens: [], onStale: null, staleReads: 0, releaseReplan: null };
+  setHyparquetModules({
+    hyparquet: {
+      ...hyparquet,
+      parquetReadObjects: async (args) => {
+        if (!args.file?.stale) return ROWS;
+        state.staleReads += 1;
+        state.onStale({ url: PARQUET_URL, indexUrl: SIDECAR_URL, reason: 'index-stale', staleReason: 'byte-length', actualBytes: 5077 });
+        const err = new Error('stale plan: refused to decode');
+        err.context = { reason: 'index-stale' };
+        throw err;
+      },
+    },
+    compressors,
+  });
+  const handleFor = (stale, planningSource) => ({
+    strategy: 'range',
+    url: PARQUET_URL,
+    file: { stale },
+    metadata: { row_groups: [] },
+    groups: [{ rowStart: 0, rowEnd: 1, min: 'sa', max: 'sz' }],
+    rows: 1,
+    featureIdColumn: 'feature_id',
+    groupCache: createGroupCache(),
+    planningSource,
+    warnings: [],
+  });
+  state.deps = {
+    loadManifest: async () => sidecarManifest({ url: SIDECAR_URL, spec: 'cng-pqidx/1.0' }),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async (url, fetchImpl, footerBytes, options) => {
+      state.opens.push(options);
+      if (options.onStale) {
+        state.onStale = options.onStale;
+        return handleFor(true, 'sidecar');
+      }
+      // The re-plan: held open until the test releases it, so a query can be
+      // started inside the window it is pending for.
+      if (state.holdReplan) await new Promise((resolve) => { state.releaseReplan = resolve; });
+      return handleFor(false, 'footer');
+    },
+  };
+  return state;
+}
+
+test('Geocoder: a query starting DURING the footer re-plan is retried too, not rejected', async () => {
+  // Review finding, Important 2. `this._range` is swapped only in the
+  // re-plan's `.then`, so a keystroke landing in that window reads the
+  // still-stale handle and fails with the same `'index-stale'` reason -- but
+  // `_replanCount` has not moved during ITS call, so a gate reading only the
+  // count rethrows. A user typing at four keystrokes a second through a
+  // 300-800 ms re-plan saw keystrokes 2-4 reject, mid-recovery.
+  const h = stalenessHarness();
+  h.holdReplan = true;
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: h.deps });
+  await geocoder.load();
+
+  // Keystroke 1 finds the staleness and starts the (held) re-plan.
+  const first = geocoder.search('san');
+  while (h.releaseReplan === null) await new Promise((r) => setTimeout(r, 1));
+  assert.equal(h.opens.length, 2, 'the re-plan is in flight');
+
+  // Keystroke 2, inside the window: `this._range` is still the stale handle.
+  const second = geocoder.search('san');
+  await new Promise((r) => setTimeout(r, 1));
+  h.releaseReplan();
+
+  assert.ok((await second).length > 0, 'a query that starts during the re-plan must be answered, not rejected');
+  assert.deepEqual(await first, [], 'and the superseded one resolves empty, as always');
+  assert.equal(h.opens.length, 2, 'still exactly one re-plan');
+});
+
+test('Geocoder#search(): a superseded range-mode search whose read FAILS still resolves [], never rejects', async () => {
+  // Review finding, Important 3. Making `_searchRangeRowsFirstWave` reject
+  // (so a stale plan can be retried at all) also made an ordinary read
+  // failure reject `search()` where it used to hang -- which collides with
+  // the documented "a superseded search resolves to [], never rejects"
+  // (AGENTS.md recipe 1, this package's README). `search()` checked the
+  // generation only AFTER awaiting `_runSearch`.
+  const ROWS = [
+    { name: 'San Diego', name_norm: 'san diego', level: 4, country: 'USA', feature_id: 'f3', source: 'test-source', bbox: { xmin: 0, ymin: 0, xmax: 1, ymax: 1 } },
+  ];
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  let failFirst;
+  setHyparquetModules({
+    hyparquet: {
+      ...hyparquet,
+      // Keyed by row group, not by call order: the two queries below
+      // deliberately land in DIFFERENT groups, because `handle.groupCache`
+      // is shared and two searches of the same group would share one read
+      // (and so one failure) -- which is correct behaviour, and not what
+      // this test is about.
+      parquetReadObjects: async (args) => {
+        if (args.rowStart !== 0) return ROWS;
+        started();
+        await new Promise((resolve) => { failFirst = resolve; });
+        throw new Error('HTTP 502');          // a plain network failure, nothing to do with staleness
+      },
+    },
+    compressors,
+  });
+  const deps = {
+    loadManifest: async () => sidecarManifest(null),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async () => ({
+      strategy: 'range',
+      url: PARQUET_URL,
+      file: {},
+      metadata: { row_groups: [] },
+      groups: [
+        { rowStart: 0, rowEnd: 1, min: 'sal', max: 'sam' },
+        { rowStart: 1, rowEnd: 2, min: 'san', max: 'sao' },
+      ],
+      rows: 2,
+      featureIdColumn: 'feature_id',
+      groupCache: createGroupCache(),
+      planningSource: 'footer',
+      warnings: [],
+    }),
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  await geocoder.load();
+
+  const superseded = geocoder.search('sal');  // row group 0: the read that will fail
+  await startedPromise;                        // it is inside `_runSearch`, reading
+  const winner = geocoder.search('san');       // row group 1, and supersedes it
+  failFirst();                                 // ...and only now does its read fail
+
+  assert.deepEqual(await superseded, [], 'a superseded search resolves to [] even when its own read rejected');
+  assert.ok((await winner).length > 0);
+});
