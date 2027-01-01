@@ -564,9 +564,11 @@ async function groupGeocoder() {
     assert.equal(hit.class, 'address');
 
     // The pure resolvers, with a declaration, from the same package.
-    const { resolvePostalPattern, extractPostal, resolveLabel } = await import('@cngeo/geocoder-core');
+    const { resolvePostalPattern, extractPostal, columnPostal, resolveLabel } = await import('@cngeo/geocoder-core');
     assert.equal(resolvePostalPattern(undefined), null);
     assert.equal(extractPostal(resolvePostalPattern('\\b(\\d{5})\\b'), hit.name), '63108');
+    assert.equal(columnPostal('  63108 '), '63108');
+    assert.equal(columnPostal(''), null);
     assert.equal(resolveLabel({ classes: { address: { en: 'Address' } } }, { class: 'address' }), 'Address');
     geocoder.close();
     return `postal null and classLabel "${hit.classLabel}" against a catalog declaring neither`;

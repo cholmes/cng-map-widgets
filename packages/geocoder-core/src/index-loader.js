@@ -36,7 +36,16 @@ const REQUIRED_COLUMNS = ['name', 'name_norm', 'level', 'country', 'feature_id',
 // here, and was simply missing from the list until the "primaryName on
 // alt matches" follow-up (task 1) noticed. Documentation only, as above:
 // nothing enforces its presence.
-const OPTIONAL_COLUMNS = ['parent_name', 'parent_id', 'area_km2', 'country_name', 'geometry_ref', 'class', 'population', 'alt_of'];
+// `postal_code` (gazetteer extension v1.1.0, issue #39) belongs on this
+// list for the same reason `alt_of` does: it is read straight off the
+// decoded row (`row.postal_code`, through `columnPostal`) in geocoder.js's
+// result projection, and nothing enforces its presence -- an index without
+// it leaves `postal` to the catalog's `gazetteer:postal_pattern`, and to
+// `null` when there is no pattern either. No published catalog carries it
+// yet. **Watch the decoded type here too:** a publisher who types it as
+// parquet `INT64` hands hyparquet a `BigInt`, which is why `columnPostal`
+// coerces rather than testing for `string`.
+const OPTIONAL_COLUMNS = ['parent_name', 'parent_id', 'area_km2', 'country_name', 'geometry_ref', 'class', 'population', 'alt_of', 'postal_code'];
 
 /**
  * Fetch and validate the index manifest (design doc §6.4).

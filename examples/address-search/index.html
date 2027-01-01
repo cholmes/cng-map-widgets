@@ -186,9 +186,12 @@ function render(result) {
 
   const meta = document.createElement('div');
   meta.className = 'meta';
-  // `classLabel` falls back to the raw `class` string, and `postal` is null
-  // unless the catalog declares `gazetteer:postal_pattern`. Neither is
-  // guessed, so both are rendered only when there is something to render.
+  // `classLabel` falls back to the raw `class` string. `postal` is the
+  // row's own optional `postal_code` column, else what the catalog's
+  // declared `gazetteer:postal_pattern` finds in the formatted name -- the
+  // column wins where a catalog carries both -- and null with neither.
+  // Neither is guessed, so both are rendered only when there is something
+  // to render.
   meta.textContent = [
     result.classLabel,
     result.parentName,

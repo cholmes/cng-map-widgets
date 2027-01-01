@@ -82,6 +82,7 @@ export {
   interpolateInBbox,
   interpolatedName,
   extractPostal,
+  columnPostal,
   looksLikeAddress,
 } from './address.js';
 export {

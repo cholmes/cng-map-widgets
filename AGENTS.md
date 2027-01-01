@@ -382,11 +382,15 @@ Hard rules:
   interpolated point is arithmetic on a parcel-run bbox, not a surveyed
   location. `interpolated.fraction` and `low`/`high` are what let a UI say
   "between 2106 and 2110" instead of implying a rooftop.
-- **`postal` is `null` unless the catalog declares
-  `gazetteer:postal_pattern`**, and `classLabel` falls back to the raw
-  `class` string unless it declares `gazetteer:labels`. Neither is ever
-  guessed: five digits is a US ZIP, a French *code postal* and a Finnish
-  *postinumero*, and they are not interchangeable.
+- **`postal` comes from the row's own optional `postal_code` column, and
+  falls back to the catalog's declared `gazetteer:postal_pattern`** — the
+  column wins where a catalog carries both, which is what the extension
+  itself recommends (the pattern exists for a code embedded in a formatted
+  `name`). It is `null` when there is neither, and `classLabel` falls back
+  to the raw `class` string unless the catalog declares
+  `gazetteer:labels`. Neither is ever guessed: five digits is a US ZIP, a
+  French *code postal* and a Finnish *postinumero*, and they are not
+  interchangeable.
 - **An address query costs more than a place query.** Measured against the
   live 786,159-row St. Louis index: a plain prefix hit is ~130 ms at the
   median; an interpolated one ~390 ms (p90 ~800 ms), because finding the
@@ -1822,9 +1826,9 @@ manifest.attribution;      // [{ text, license, url, share_alike }]  <- snake_ca
 Index columns — required: `name`, `name_norm`, `level`, `country`,
 `feature_id` (renamable), `source` (defaultable), `bbox`. Read when present:
 `parent_name`, `parent_id`, `country_name`, `area_km2`, `geometry_ref`,
-`name_lang`, `alt_of`, `class`, `population`, and — for addresses (Recipe 1b)
-— `addr_low`, `addr_high`, `addr_parity` when the catalog declares them under
-`gazetteer:range_encoding.columns`. A missing required column throws
+`name_lang`, `alt_of`, `class`, `population`, `postal_code`, and — for
+addresses (Recipe 1b) — `addr_low`, `addr_high`, `addr_parity` when the
+catalog declares them under `gazetteer:range_encoding.columns`. A missing required column throws
 `INDEX_SCHEMA_MISMATCH` naming it. No silent coercion.
 
 ### A STAC Collection instead of a manifest
