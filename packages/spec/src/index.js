@@ -112,6 +112,7 @@ export {
   indexCovers,
   coverageMisses,
   indexFromMetadata,
+  jsonableStat,
 } from './parquet-index.js';
 
 // §O11: a runtime singleton guard so two different `@cngeo/spec` versions

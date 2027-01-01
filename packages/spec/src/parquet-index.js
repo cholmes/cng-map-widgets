@@ -105,8 +105,16 @@ function reviveStat(v) {
   return v;
 }
 
-/** The inverse of `reviveStat`, for the generator: a raw statistic value -> something JSON can carry. @param {unknown} v */
-function jsonableStat(v) {
+/**
+ * The inverse of `reviveStat`, for the generator: a raw statistic value ->
+ * something JSON can carry. Exported (task 12) so `tools/make-parquet-index.mjs`
+ * can apply the exact same BigInt/Uint8Array/Date coercion to a
+ * data-computed `computed_statistics` min/max as `indexFromMetadata` does
+ * to a footer-derived one, rather than a second, possibly-diverging
+ * implementation of pitfall 5's rule.
+ * @param {unknown} v
+ */
+export function jsonableStat(v) {
   if (v === undefined || v === null) return null;
   if (typeof v === 'bigint') return Number(v); // pitfall 5: coerce bigint, never drop it
   if (v instanceof Uint8Array) return { b64: b64encode(v) };
@@ -198,7 +206,8 @@ function topLevelSubtrees(schema) {
  * @property {any[]} schema
  * @property {{ num_rows: number[] }} row_groups
  * @property {any[]} columns
- * @property {{ column: string, bbox: (number[]|null)[], bbox_split?: (number[][]|null)[] }} [geometry]
+ * @property {{ column: string, bbox: (number[]|null)[], bbox_split?: (number[][]|null)[], derived?: string }} [geometry]
+ * @property {Record<string, { min: (number|null)[], max: (number|null)[] }>} [computedStatistics] pqidx 1.1, additive (design doc §6.9): `computed_statistics` on the wire, validated and BigInt-coerced here, `undefined` when the document carries none -- see `parseComputedStatistics` below.
  */
 
 /**
@@ -355,9 +364,79 @@ export function parseParquetIndex(json, _opts = {}) {
       // module's job is only to accept and preserve it for a later client.
       throw invalid(`geometry.bbox_split, when present, must be an array of length ${n}`);
     }
+    // §6.9 (pqidx 1.1, additive): `derived: "data"` says this bbox was
+    // read from the column's own rows, not a re-encoding of the footer's
+    // native GeospatialStatistics -- carried, not interpreted, same as
+    // `bbox_split` above. Any other string is accepted too (forward
+    // compatibility with a later provenance value); only the TYPE is
+    // checked here.
+    if (d.geometry.derived !== undefined && typeof d.geometry.derived !== 'string') {
+      throw invalid('geometry.derived, when present, must be a string');
+    }
   }
 
+  // --- computed_statistics (optional, §6.9: pqidx 1.1, additive) ---
+  const computedStatistics = parseComputedStatistics(d, n);
+  if (computedStatistics !== undefined) d.computedStatistics = computedStatistics;
+
   return /** @type {ParquetIndex} */ (d);
+}
+
+/**
+ * Validate and normalize `computed_statistics` (design doc §6.9, pqidx
+ * 1.1, additive): a publisher-computed min/max per row group, for any
+ * top-level column, DERIVED FROM THE COLUMN'S OWN DATA rather than a
+ * re-encoding of the footer (contrast `columns[].min`/`.max`, which hard
+ * rule 5 requires be reproducible from the footer alone -- this block is
+ * the one exception, and is re-derivable from the DATA instead, which is
+ * what the generator's `--check` re-reads and compares against).
+ *
+ * A 1.0 client ignores this key outright (hard rule 1: unknown keys are
+ * ignored). A 1.1-aware caller gets it back as `index.computedStatistics`
+ * -- camelCase, unlike every other field this module round-trips
+ * verbatim, because it is a derived, VALIDATED copy, not the raw document
+ * value: every number is coerced from `BigInt` (pitfall 5) and checked
+ * finite, `null` means "unknown for this group, never prune by it" (the
+ * same convention §6.6.1 already uses for a footer statistic), and a
+ * document with no `computed_statistics` key at all leaves
+ * `index.computedStatistics` `undefined` -- never an object of all-`null`
+ * entries, which would be a bound source with nothing to say dressed up
+ * as one.
+ * @param {Record<string, any>} d the raw document (already past the envelope checks above)
+ * @param {number} n `row_groups.num_rows.length`
+ * @returns {Record<string, { min: (number|null)[], max: (number|null)[] }> | undefined}
+ */
+function parseComputedStatistics(d, n) {
+  if (d.computed_statistics === undefined) return undefined;
+  const raw = d.computed_statistics;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw invalid('computed_statistics must be an object when present');
+  }
+  /** @type {Record<string, { min: (number|null)[], max: (number|null)[] }>} */
+  const out = {};
+  for (const [path, stat] of Object.entries(raw)) {
+    if (typeof stat !== 'object' || stat === null || Array.isArray(stat)) {
+      throw invalid(`computed_statistics["${path}"] must be an object`);
+    }
+    /** @type {{ min: (number|null)[], max: (number|null)[] }} */
+    const entry = { min: [], max: [] };
+    for (const field of /** @type {const} */ (['min', 'max'])) {
+      const arr = stat[field];
+      if (!Array.isArray(arr) || arr.length !== n) {
+        throw invalid(`computed_statistics["${path}"].${field} must be an array of length ${n}`);
+      }
+      entry[field] = arr.map((v, i) => {
+        if (v === null || v === undefined) return null;
+        const num = typeof v === 'bigint' ? Number(v) : v;
+        if (typeof num !== 'number' || !Number.isFinite(num)) {
+          throw invalid(`computed_statistics["${path}"].${field}[${i}] must be a finite number or null`);
+        }
+        return num;
+      });
+    }
+    out[path] = entry;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

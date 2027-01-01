@@ -21,6 +21,29 @@
 //                            degrades is est.outputBytes's model, which falls
 //                            back to a format's generic per-row constant
 //                            instead of the real per-row geometry figure).
+//     --computed-stats a,b   Top-level columns to carry DATA-DERIVED min/max
+//                            for, as the top-level "computed_statistics"
+//                            block (spec-draft/parquet-sidecar.md §6.9,
+//                            pqidx 1.1, additive). Unlike --stats (which
+//                            only ever re-encodes the footer's OWN
+//                            statistics), this reads every row of every
+//                            named column, group by group, and computes the
+//                            min/max itself -- for a column whose footer
+//                            statistics are absent, coarse, or simply not
+//                            trusted. Each name need not be one of
+//                            --columns: it is read and summarized
+//                            independently of the main covered-column list.
+//     --computed-bbox <col>  A struct column ({xmin,ymin,xmax,ymax}) to
+//                            compute a per-row-group ENCLOSING bbox for, by
+//                            reading the column's own rows rather than
+//                            relying on native footer GeospatialStatistics
+//                            (which a plain numeric struct never has). Sets
+//                            geometry.{column,bbox} with derived:"data", so
+//                            a 1.1-aware reader can tell this bbox apart
+//                            from a footer-native one. The column MUST also
+//                            be named in --columns (or the default "every
+//                            column"), because geometry.column must be a
+//                            covered column (§6.7).
 //     --out <path>           Default: <stem>.pqidx.json beside the input, or
 //                            in $PWD for a URL. Requires exactly one input.
 //     --indent               Pretty-print (for inspection; never for publication).
@@ -49,7 +72,14 @@
 //      coverage.statistics (Date vs ISO-string compared by epoch ms, as
 //      prune.js's toEpochMs does), AND the same geometry.bbox per row
 //      group as the footer's own GeospatialStatistics, when geometry is
-//      carried.
+//      carried. AND, when the index carries computed_statistics or a
+//      data-derived geometry (derived:"data"), the SAME min/max/bbox a
+//      fresh read of the real column data produces -- this half is NOT a
+//      re-encoding of the footer (there is no footer statistic to compare
+//      against), so it is re-derived from the DATA and compared instead
+//      (spec-draft/parquet-sidecar.md §6.9): a value hand-edited after the
+//      fact fails this check exactly as a corrupted footer-derived
+//      statistic fails #4 above.
 //   5. No chunk carries file_path (hyparquet refuses those outright) --
 //      enforced by indexFromMetadata() itself.
 //   6. file.byte_length matches the source's real size, and -- for a URL --
@@ -65,7 +95,7 @@ import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, basename, join, resolve } from 'node:path';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
-import { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata } from '../packages/extract-core/src/parquet-index.js';
+import { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, jsonableStat } from '../packages/extract-core/src/parquet-index.js';
 import { remoteByteLength } from '../packages/extract-core/src/parquet-io.js';
 import { toEpochMs } from '../packages/extract-core/src/prune.js';
 
@@ -86,6 +116,8 @@ function parseArgs(argv) {
     else if (arg === '--columns-from') options.columns = readFileSync(argv[++i], 'utf8').split('\n').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--stats') options.stats = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--geometry') options.geometryColumn = argv[++i];
+    else if (arg === '--computed-stats') options.computedStats = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (arg === '--computed-bbox') options.computedBbox = argv[++i];
     else if (arg === '--no-uncompressed') options.uncompressed = false;
     else if (arg === '--out') options.out = argv[++i];
     else if (arg === '--indent') options.indent = true;
@@ -227,8 +259,13 @@ function verifyRoundTrip(index, realMetadata) {
   }
 
   // #4c (finding 6): `geometry.bbox` against the real footer's native
-  // GeospatialStatistics, per row group.
-  if (index.geometry) {
+  // GeospatialStatistics, per row group. Skipped for a task-12
+  // data-derived geometry (`derived: "data"`): that bbox was never meant
+  // to match the footer's native statistics (the whole reason
+  // `--computed-bbox` exists is for a column -- a plain numeric struct --
+  // that has none at all). `verifyComputedStatistics` is the audit for
+  // that case, re-reading the real DATA instead; see the caller.
+  if (index.geometry && index.geometry.derived !== 'data') {
     for (let g = 0; g < n; g++) {
       const real = new Map(realMetadata.row_groups[g].columns.map((c) => [c.meta_data.path_in_schema.join('.'), c.meta_data]));
       const realGeo = real.get(index.geometry.column)?.geospatial_statistics?.bbox;
@@ -239,6 +276,141 @@ function verifyRoundTrip(index, realMetadata) {
         (Array.isArray(realBbox) && Array.isArray(gotBbox) && realBbox.length === 4 && realBbox.every((v, i) => v === gotBbox[i]));
       if (!bboxEqual) {
         throw new Error(`row group ${g}: geometry.bbox ${JSON.stringify(gotBbox)} !== footer's GeospatialStatistics ${JSON.stringify(realBbox)}`);
+      }
+    }
+  }
+}
+
+/**
+ * Task 12: read `statsColumns` (and, if given, `bboxColumn`) from the REAL
+ * file, group by group, and compute the per-row-group min/max (and, for
+ * `bboxColumn`, the per-row-group enclosing box) directly from the row
+ * DATA -- never from footer statistics, which is the whole point of
+ * `computed_statistics` (spec-draft/parquet-sidecar.md §6.9: this block is
+ * the one part of a pqidx document that is NOT a re-encoding of the
+ * footer, and is instead audited against the data by `--check`). Projected
+ * per group (only the named columns, only that group's rows), so this
+ * costs one extra read per row group, not a second pass over the whole
+ * file -- the same shape `openSource`'s caller already reads the footer
+ * with.
+ *
+ * Every value is coerced `bigint -> Number` before comparison (pitfall 5):
+ * an INT64 column (`population`, plausibly) decodes from hyparquet as a
+ * `BigInt`, and `<`/`>` on a mix of `BigInt` and `Number` throws.
+ *
+ * @param {import('hyparquet').AsyncBuffer} file
+ * @param {any} metadata a REAL hyparquet `FileMetaData` (not an index-rebuilt one)
+ * @param {{ statsColumns: string[], bboxColumn: string|null }} opts
+ * @returns {Promise<{ statistics: Record<string, { min: (number|null)[], max: (number|null)[] }>, bbox: (number[]|null)[] }>}
+ */
+async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColumn }) {
+  const n = metadata.row_groups.length;
+  /** @type {Record<string, { min: (number|null)[], max: (number|null)[] }>} */
+  const statistics = {};
+  for (const col of statsColumns) statistics[col] = { min: [], max: [] };
+  /** @type {(number[]|null)[]} */
+  const bbox = [];
+
+  const columnsToRead = [...new Set([...statsColumns, ...(bboxColumn ? [bboxColumn] : [])])];
+  const coerce = (v) => (typeof v === 'bigint' ? Number(v) : v);
+  const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+
+  let rowStart = 0;
+  for (let g = 0; g < n; g++) {
+    const numRows = Number(metadata.row_groups[g].num_rows);
+    const rowEnd = rowStart + numRows;
+    const rows = columnsToRead.length
+      ? await hyparquet.parquetReadObjects({ file, metadata, columns: columnsToRead, rowStart, rowEnd, compressors, utf8: false })
+      : [];
+
+    for (const col of statsColumns) {
+      let min = null;
+      let max = null;
+      for (const row of rows) {
+        const v = coerce(row[col]);
+        if (!finite(v)) continue; // absent, null, or not numeric: contributes nothing to this group's bound
+        if (min === null || v < min) min = v;
+        if (max === null || v > max) max = v;
+      }
+      statistics[col].min.push(min);
+      statistics[col].max.push(max);
+    }
+
+    if (bboxColumn) {
+      let xmin = null;
+      let ymin = null;
+      let xmax = null;
+      let ymax = null;
+      for (const row of rows) {
+        const b = row[bboxColumn];
+        if (!b) continue;
+        const vx0 = coerce(b.xmin);
+        const vy0 = coerce(b.ymin);
+        const vx1 = coerce(b.xmax);
+        const vy1 = coerce(b.ymax);
+        if (!finite(vx0) || !finite(vy0) || !finite(vx1) || !finite(vy1)) continue;
+        xmin = xmin === null ? vx0 : Math.min(xmin, vx0);
+        ymin = ymin === null ? vy0 : Math.min(ymin, vy0);
+        xmax = xmax === null ? vx1 : Math.max(xmax, vx1);
+        ymax = ymax === null ? vy1 : Math.max(ymax, vy1);
+      }
+      bbox.push(xmin === null ? null : [xmin, ymin, xmax, ymax]);
+    }
+
+    rowStart = rowEnd;
+  }
+  return { statistics, bbox };
+}
+
+/**
+ * #4d (task 12): when the index carries `computed_statistics` and/or a
+ * data-derived `geometry` (`geometry.derived === 'data'`), re-read the
+ * named column(s) from the real file, recompute what `generate()` would
+ * have written, and compare. This is the one audit the footer-only
+ * round-trip in `verifyRoundTrip` above cannot do: a computed statistic
+ * has no footer counterpart to check against, so it is checked against
+ * the DATA instead -- which is also what makes a doctored value (a max
+ * quietly hand-edited after the fact) impossible to publish silently.
+ *
+ * Re-parses `index` first so this works identically whether it is called
+ * with the snake_case document `generate()` just built (`computed_statistics`)
+ * or the camelCase `index.computedStatistics` `parseParquetIndex` already
+ * produced for `check()` -- both carry the original snake_case key, so a
+ * fresh parse always finds it.
+ * @param {any} index
+ * @param {import('hyparquet').AsyncBuffer} file
+ * @param {any} realMetadata
+ */
+async function verifyComputedStatistics(index, file, realMetadata) {
+  const parsed = parseParquetIndex(JSON.parse(JSON.stringify(index)));
+  const statsColumns = parsed.computedStatistics ? Object.keys(parsed.computedStatistics) : [];
+  const bboxColumn = parsed.geometry?.derived === 'data' ? parsed.geometry.column : null;
+  if (statsColumns.length === 0 && !bboxColumn) return;
+
+  const fresh = await computeDataDerivedStats(file, realMetadata, { statsColumns, bboxColumn });
+
+  for (const col of statsColumns) {
+    const claimed = parsed.computedStatistics[col];
+    const got = fresh.statistics[col];
+    for (let g = 0; g < got.min.length; g++) {
+      if ((claimed.min[g] ?? null) !== (got.min[g] ?? null)) {
+        throw new Error(`computed_statistics["${col}"].min[${g}] is ${JSON.stringify(claimed.min[g])}, but the real data gives ${JSON.stringify(got.min[g])}`);
+      }
+      if ((claimed.max[g] ?? null) !== (got.max[g] ?? null)) {
+        throw new Error(`computed_statistics["${col}"].max[${g}] is ${JSON.stringify(claimed.max[g])}, but the real data gives ${JSON.stringify(got.max[g])}`);
+      }
+    }
+  }
+
+  if (bboxColumn) {
+    for (let g = 0; g < fresh.bbox.length; g++) {
+      const claimed = parsed.geometry.bbox[g] ?? null;
+      const got = fresh.bbox[g] ?? null;
+      const equal =
+        (claimed === null && got === null) ||
+        (Array.isArray(claimed) && Array.isArray(got) && claimed.length === 4 && claimed.every((v, i) => v === got[i]));
+      if (!equal) {
+        throw new Error(`geometry.bbox[${g}] (derived:"data") is ${JSON.stringify(claimed)}, but the real data gives ${JSON.stringify(got)}`);
       }
     }
   }
@@ -278,7 +450,36 @@ async function generate(input, options) {
     generator: GENERATOR,
   });
 
+  // Task 12: computed_statistics / a data-derived geometry bbox -- read
+  // directly from the column data, never from footer statistics (§6.9).
+  if (options.computedStats?.length || options.computedBbox) {
+    const requested = [...(options.computedStats ?? []), ...(options.computedBbox ? [options.computedBbox] : [])];
+    const notInFooter = requested.filter((name) => !index.coverage.file_columns.includes(name));
+    if (notInFooter.length) {
+      throw new Error(`--computed-stats/--computed-bbox column(s) not in the footer's schema: ${notInFooter.join(', ')}`);
+    }
+    if (options.computedBbox && !index.coverage.columns.includes(options.computedBbox)) {
+      throw new Error(`--computed-bbox ${options.computedBbox} must also be named in --columns (geometry.column must be a covered column, §6.7)`);
+    }
+
+    const computed = await computeDataDerivedStats(source.file, realMetadata, {
+      statsColumns: options.computedStats ?? [],
+      bboxColumn: options.computedBbox ?? null,
+    });
+
+    if (options.computedStats?.length) {
+      index.computed_statistics = Object.fromEntries(
+        Object.entries(computed.statistics).map(([col, { min, max }]) => [col, { min: min.map(jsonableStat), max: max.map(jsonableStat) }]),
+      );
+    }
+    if (options.computedBbox) {
+      index.geometry = { column: options.computedBbox, bbox: computed.bbox, derived: 'data' };
+      index.coverage.geometry_statistics = [options.computedBbox];
+    }
+  }
+
   verifyRoundTrip(index, realMetadata);
+  await verifyComputedStatistics(index, source.file, realMetadata);
 
   const json = options.indent ? JSON.stringify(index, null, 2) : JSON.stringify(index);
   const outPath = outputPathFor(input, options);
@@ -290,7 +491,8 @@ async function generate(input, options) {
   console.log(`  footer requests: ${source.requests}, footer read in ${elapsedMs} ms`);
   console.log(`  index: ${json.length} bytes raw, covering ${index.coverage.columns.length}/${index.coverage.file_columns.length} columns, ${index.row_groups.num_rows.length} row groups, ${index.num_rows} rows`);
   if (index.coverage.statistics.length) console.log(`  statistics carried for: ${index.coverage.statistics.join(', ')}`);
-  if (index.geometry) console.log(`  geometry bbox carried for: ${index.geometry.column}`);
+  if (index.geometry) console.log(`  geometry bbox carried for: ${index.geometry.column}${index.geometry.derived === 'data' ? ' (computed from data)' : ''}`);
+  if (index.computed_statistics) console.log(`  computed_statistics carried for: ${Object.keys(index.computed_statistics).join(', ')}`);
   return outPath;
 }
 
@@ -313,6 +515,7 @@ async function check(input, options) {
   }
 
   verifyRoundTrip(index, realMetadata);
+  await verifyComputedStatistics(index, source.file, realMetadata);
 
   const footerLength = index.file.footer_length ?? Number(realMetadata.metadata_length) + 8;
   for (const w of warningsFor(index, footerLength)) console.warn(`[warn] ${indexPath}: ${w}`);

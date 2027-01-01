@@ -599,8 +599,93 @@ decidable from the document alone) and fall back to the single enclosing
    that a narrower `--stats` made it unable to prune. (2026-11-30: this rule
    previously said "only its cost", full stop; corrected after review.)
 5. **An index is derived data.** It MUST be reproducible from the parquet
-   file's footer alone (`geometry.bbox_split` excepted), so anyone can audit
-   or regenerate it.
+   file's footer alone (`geometry.bbox_split` excepted, and — §6.9, pqidx
+   1.1 — `computed_statistics` and a `geometry` block marked
+   `derived: "data"`, both of which are reproducible from the column DATA
+   instead, which is the audit `--check` performs for them).
+
+### 6.9 `computed_statistics` — statistics derived from the data, not the footer (pqidx 1.1, additive)
+
+Every statistic specified so far — `columns[].min`/`.max`/`.null_count`
+(§6.6.1), `geometry.bbox` as built by `indexFromMetadata` (§6.7) — is a
+re-encoding of what the parquet footer already says, which is what makes hard
+rule 5 ("an index is derived data… reproducible from the footer alone") true
+without qualification through 1.0. `computed_statistics` is the one thing in
+this format that is NOT that: it is a per-row-group bound the generator
+produces by **reading the column's own rows**, for a column whose footer
+statistics are absent, too coarse to be worth carrying, or simply not the
+question being asked (there is no "maximum across a whole column, restricted
+to rows matching some other criterion" statistic a parquet footer can ever
+hold).
+
+```jsonc
+"computed_statistics": {
+  "population": { "min": [0, 1200, 45000], "max": [50000, 9000000, 120000] },
+  "level":      { "min": [0, 2, 1] }
+}
+```
+
+One object, keyed by top-level column name (need not be one of `coverage`'s
+covered columns — `computed_statistics` has no dependency on the pruned
+schema at all); each value a `{ min?, max? }` object of arrays **parallel to
+`row_groups.num_rows`**, same convention as §6.6's parallel arrays. A `null`
+entry means *unknown for this group, never prune by it* — identical to what
+`null` already means in a footer-derived `min`/`max` (§6.6.1). A 1.0 client
+ignores this key outright (hard rule 1); a 1.1-aware reader gets it back as
+`index.computedStatistics` (camelCase — the one field this module does not
+round-trip verbatim, because every value is validated and BigInt-coerced
+(pitfall 5) on the way in, not merely passed through).
+
+**Bbox-as-computed reuses `geometry.bbox` (§6.7) rather than inventing a
+second bbox field.** A plain numeric struct column (`bbox: {xmin, ymin,
+xmax, ymax}`, the shape a gazetteer's own per-row bbox column takes) carries
+no native `GeospatialStatistics` at all — that only ever exists for a
+declared geometry/geography logical type — so there is nothing for
+`indexFromMetadata`'s ordinary auto-detection to find. The generator's
+`--computed-bbox <structCol>` flag fills `geometry.bbox` anyway, by reading
+every row's four fields and taking the per-row-group envelope, and marks the
+provenance on the block itself:
+
+```jsonc
+"geometry": {
+  "column": "bbox",
+  "bbox": [[-10, -5, 0, 5], [0, -5, 10, 5], null],
+  "derived": "data"
+}
+```
+
+`derived` is absent on a footer-native bbox (today's 1.0 behaviour,
+unchanged) and `"data"` on one computed this way. A client reads `bbox`
+identically either way — `rankByBounds`-style ranking and the row-group-bbox
+pruning cascade both just need a correct per-group covering, and do not care
+how it was produced — `derived` is provenance for an auditor, not a
+different contract for a consumer. `geometry.column` MUST still be a
+**covered** column (§6.7's existing rule, unchanged): a computed bbox over a
+column the index does not otherwise cover is refused the same way a
+footer-native one naming an uncovered column is.
+
+**The audit property this changes, stated plainly.** Hard rule 5 used to be
+unconditional: every byte of a pqidx document could be regenerated from
+nothing but the parquet file's own footer, which is what let `--check`
+re-derive and compare without ever reading a row of data. `computed_statistics`
+and a `derived: "data"` `geometry.bbox` cannot be checked that way — there is
+no footer value to compare against — so `--check` (and the generator's own
+round-trip check before it writes anything) instead **re-reads the real
+column data and recomputes the same min/max/bbox a fresh run would produce**,
+and fails if a published value disagrees. A hand-edited `max` (or a bug in a
+future generator change) is caught the same way a corrupted footer-derived
+statistic already is (§11, validation #4) — just against the data instead of
+the footer, because for this one block the data is the only ground truth
+there is.
+
+One consequence worth stating: **`computed_statistics`/a computed
+`geometry.bbox` cost the generator a full projected read of the named
+column(s)**, group by group — not free the way every other statistic in this
+format is (lifted from a footer the generator already had to open). For a
+column with no usable footer statistic at all (the common case this exists
+for), that is still far cheaper than a client doing the same read on every
+query it ever makes; for a column the footer already statisticizes well,
+`--stats` remains the cheaper choice.
 
 ---
 
@@ -1079,12 +1164,23 @@ node tools/make-parquet-index.mjs <parquet file or https URL>... [options]
   --geometry <col>       The column whose per-row-group bbox to carry.
                          Default: the one column that has GeospatialStatistics, else the
                          declared GeoParquet covering, else none (and a warning).
+  --computed-stats a,b   §6.9 (pqidx 1.1, additive): columns to carry a DATA-DERIVED
+                         min/max for, read from the rows themselves rather than the
+                         footer's own statistics -- for a column the footer does not
+                         statisticize at all, or not usefully.
+  --computed-bbox <col>  §6.9: a struct column ({xmin,ymin,xmax,ymax}) to compute a
+                         per-row-group enclosing bbox for from the data, when the column
+                         has no native GeospatialStatistics to fall back to. Fills
+                         geometry.bbox, marked derived:"data"; the column must also be
+                         named in --columns.
   --no-uncompressed      Omit total_uncompressed_size (smaller; est.readBytes stays exact
                          either way -- est.outputBytes's MODEL degrades to a format's
                          generic per-row constant instead of the real geometry figure).
   --out <path>           Default: <stem>.pqidx.json beside the input, or in $PWD for a URL.
   --indent               Pretty-print (for a worked example; never for publication).
   --check <path>         Validate an existing index instead of writing one. Exit 1 on failure.
+                         Re-reads the real data to verify computed_statistics/a
+                         data-derived geometry.bbox too (§6.9), not just the footer.
 ```
 
 Against a URL it reads only the tail and the footer (two range requests), the

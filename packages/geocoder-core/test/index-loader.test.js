@@ -1438,6 +1438,101 @@ test('footerLevelBounds: null for a hand-built handle with no usable metadata, a
   assert.equal(footerLevelBounds(undefined), null);
 });
 
+// --- Task 12: computed_statistics / geometry wired into footerLevelBounds --
+
+test('footerLevelBounds: maxPopulation comes from handle.computedStatistics.population.max, with no footer counterpart to fall back to', () => {
+  const handle = {
+    groups: [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }],
+    computedStatistics: { population: { min: [0, 200], max: [50_000, 9_000_000] } },
+  };
+  assert.deepEqual(footerLevelBounds(handle), { maxPopulation: [50_000, 9_000_000] });
+});
+
+test('footerLevelBounds: bbox comes from handle.geometry.bbox, whichever way it was produced', () => {
+  const handle = {
+    groups: [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }],
+    geometry: { column: 'bbox', bbox: [[-10, -10, 0, 0], null], derived: 'data' },
+  };
+  assert.deepEqual(footerLevelBounds(handle), { bbox: [[-10, -10, 0, 0], null] });
+});
+
+test('footerLevelBounds: computed_statistics.level.min is PREFERRED over the footer\'s own level statistics', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildLevelFixtureParquet([0, 1, 2, 3, 1, 0]); // footer minLevel would be [0, 2, 0]
+  const handle = await openRangeIndex('https://example.test/level.parquet', rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+  // Graft a computed block on as if a sidecar had supplied it -- a
+  // narrower unit test than the full openRangeIndex/planFromSidecar
+  // round trip below, isolating just the "computed wins" rule.
+  handle.computedStatistics = { level: { min: [9, 9, 9], max: [9, 9, 9] } };
+  assert.deepEqual(footerLevelBounds(handle), { minLevel: [9, 9, 9] }, 'computed_statistics.level.min must override the footer statistics entirely, not merge with them');
+});
+
+test('footerLevelBounds: a computed block whose array length disagrees with the handle\'s groups is ignored, not trusted', () => {
+  const handle = {
+    groups: [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }, { min: 'e', max: 'f' }],
+    computedStatistics: { level: { min: [0, 1], max: [0, 1] }, population: { min: [0], max: [10] } }, // both length 2, groups.length is 3
+  };
+  assert.equal(footerLevelBounds(handle), null, 'a length mismatch must never be silently trusted as a real bound');
+});
+
+test('footerLevelBounds: all three sources (minLevel, maxPopulation, bbox) combine onto one bounds object', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildLevelFixtureParquet([0, 1, 2, 3, 1, 0]); // groups of 2: [0,1] [2,3] [1,0] -> footer minLevel [0, 2, 0]
+  // Built directly (not via `buildSidecar`, which only ever requests
+  // `name_norm` statistics) so the sidecar's OWN re-encoded footer
+  // statistics include `level` too -- this is what lets `minLevel` below
+  // fall through to something real instead of `null`.
+  const realMetadata = await hyparquet.parquetMetadataAsync(
+    { byteLength: bytes.byteLength, slice: async (start, end) => bytes.slice(start, end).buffer },
+    { geoparquet: false },
+  );
+  const sidecar = {
+    ...indexFromMetadata(realMetadata, {
+      file: { href: PARQUET_URL, byteLength: bytes.byteLength },
+      stats: ['name_norm', 'level'],
+      generator: '@cngeo/geocoder-core test',
+    }),
+    computed_statistics: { population: { min: [0, 100, 200], max: [50, 150, 250] } },
+    geometry: { column: 'level', bbox: [[0, 0, 1, 1], [1, 1, 2, 2], [2, 2, 3, 3]], derived: 'data' },
+  };
+
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, log), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+  assert.equal(handle.planningSource, 'sidecar');
+
+  // The sidecar document's computed_statistics/geometry are carried onto
+  // the handle verbatim (the "decide where to carry it" seam this task adds).
+  assert.deepEqual(handle.computedStatistics, { population: { min: [0, 100, 200], max: [50, 150, 250] } });
+  assert.deepEqual(handle.geometry, { column: 'level', bbox: [[0, 0, 1, 1], [1, 1, 2, 2], [2, 2, 3, 3]], derived: 'data' });
+
+  const bounds = footerLevelBounds(handle);
+  // minLevel: no computed_statistics.level was declared, so this falls
+  // through to the sidecar-rebuilt metadata's OWN level statistics --
+  // identical to the plain footer path's, since the sidecar is built from
+  // this exact footer.
+  assert.deepEqual(bounds.minLevel, [0, 2, 0]);
+  assert.deepEqual(bounds.maxPopulation, [50, 150, 250]);
+  assert.deepEqual(bounds.bbox, [[0, 0, 1, 1], [1, 1, 2, 2], [2, 2, 3, 3]]);
+});
+
+test('footerLevelBounds: a sidecar handle with neither computed_statistics nor geometry, and no footer level statistics, is still null', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet(); // no `level` column at all
+  const sidecar = await buildSidecar(bytes);
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, log), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+  assert.equal(handle.planningSource, 'sidecar');
+  assert.equal(handle.computedStatistics, undefined);
+  assert.equal(handle.geometry, undefined);
+  assert.equal(footerLevelBounds(handle), null);
+});
+
 // Note for the task report, not a test: every OTHER fixture in this file
 // (`buildSearchFixtureParquet`, the address fixtures, etc.) carries no
 // `level` column with statistics, so `footerLevelBounds` returns `null`

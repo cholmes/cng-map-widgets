@@ -16,6 +16,36 @@ import { parseParquetIndex, metadataFromIndex } from '../src/parquet-index.js';
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const CLI = join(REPO_ROOT, 'tools', 'make-parquet-index.mjs');
 
+// Task 12: computed_statistics / a data-derived geometry bbox -- a
+// `population` column (INT64, so hyparquet decodes it as BigInt -- the
+// exact hazard pitfall 5 warns about, exercised here on the GENERATOR side
+// rather than only the reader's) and a `bbox` struct column with no
+// native GeospatialStatistics at all (a plain numeric struct, not a
+// declared geometry type), which is exactly the case `--computed-bbox`
+// exists for: there is nothing in the footer to fall back to.
+function buildComputedStatsFixtureBytes() {
+  const rows = [];
+  for (let g = 0; g < 3; g++) {
+    for (let r = 0; r < 4; r++) {
+      rows.push({
+        id: `g${g}-r${r}`,
+        population: BigInt(g * 100_000 + r * 1_000), // parquet INT64 -- hyparquet-writer wants a BigInt for an explicit type: 'INT64' column
+        bbox: { xmin: g, ymin: r, xmax: g + 1, ymax: r + 1 },
+      });
+    }
+  }
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'id', data: rows.map((r) => r.id), type: 'STRING', nullable: true },
+      { name: 'population', data: rows.map((r) => r.population), type: 'INT64', nullable: true },
+      { name: 'bbox', data: rows.map((r) => r.bbox) },
+    ],
+    rowGroupSize: 4,
+    createdBy: 'cng-pqidx CLI computed-stats fixture',
+  });
+  return new Uint8Array(buffer);
+}
+
 function buildFixtureBytes() {
   const rows = [];
   for (let g = 0; g < 3; g++) {
@@ -170,6 +200,105 @@ test('make-parquet-index.mjs refuses a column that does not exist in the footer'
     const parquetPath = join(dir, 'fixture.parquet');
     writeFileSync(parquetPath, buildFixtureBytes());
     assert.throws(() => execFileSync('node', [CLI, parquetPath, '--columns', 'id,ghost'], { stdio: 'pipe' }));
+  });
+});
+
+// --- Task 12: computed_statistics / --computed-bbox (pqidx 1.1, additive) ---
+
+test('make-parquet-index.mjs --computed-stats writes data-derived min/max, distinct from the footer statistics', async () => {
+  await withTmpDir(async (dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+
+    // `--stats ''`: no column gets the FOOTER's own re-encoded statistics
+    // (population is otherwise numeric-eligible for the generator's
+    // default `--stats` set), so the only source of a min/max anywhere in
+    // this document is `--computed-stats`, reading the real data itself.
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--stats', '', '--computed-stats', 'population', '--out', outPath]);
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    // Groups of 4 rows: g=0 -> population 0,1000,2000,3000; g=1 -> 100000..103000; g=2 -> 200000..203000.
+    assert.deepEqual(doc.computed_statistics, { population: { min: [0, 100_000, 200_000], max: [3_000, 103_000, 203_000] } });
+    // Distinct from `--stats` (which only ever re-encodes the FOOTER's own
+    // statistics): this column carries no `columns[].min`/`.max` at all.
+    assert.equal(doc.columns.find((c) => c.path === 'population').min, undefined);
+
+    const index = parseParquetIndex(doc);
+    assert.deepEqual(index.computedStatistics, doc.computed_statistics);
+
+    // --check re-reads the real data and must accept its own honest output.
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+  });
+});
+
+test('make-parquet-index.mjs --check catches a doctored computed_statistics max', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'population', '--out', outPath]);
+
+    // Sanity: the honest index passes.
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.computed_statistics.population.max[0] = 999_999; // doctor row group 0's max upward
+    writeFileSync(outPath, JSON.stringify(doc));
+
+    assert.throws(
+      () => execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' }),
+      /computed_statistics/,
+      '--check must re-read the real data and catch a max that no longer matches it',
+    );
+  });
+});
+
+test('make-parquet-index.mjs --computed-bbox fills geometry.bbox from the data, marked derived:"data"', async () => {
+  await withTmpDir(async (dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-bbox', 'bbox', '--out', outPath]);
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    assert.equal(doc.geometry.column, 'bbox');
+    assert.equal(doc.geometry.derived, 'data');
+    // Group g=0: rows r=0..3 -> bbox {xmin:0,ymin:r,xmax:1,ymax:r+1} -> enclosing [0,0,1,4].
+    assert.deepEqual(doc.geometry.bbox, [
+      [0, 0, 1, 4],
+      [1, 0, 2, 4],
+      [2, 0, 3, 4],
+    ]);
+
+    const index = parseParquetIndex(doc);
+    assert.equal(index.geometry.derived, 'data');
+
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+  });
+});
+
+test('make-parquet-index.mjs --check catches a doctored data-derived geometry.bbox', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-bbox', 'bbox', '--out', outPath]);
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.geometry.bbox[0] = [-999, -999, 999, 999];
+    writeFileSync(outPath, JSON.stringify(doc));
+
+    assert.throws(() => execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' }));
+  });
+});
+
+test('make-parquet-index.mjs --computed-bbox requires the column to also be named in --columns', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    assert.throws(() => execFileSync('node', [CLI, parquetPath, '--columns', 'id,population', '--computed-bbox', 'bbox'], { stdio: 'pipe' }));
   });
 });
 

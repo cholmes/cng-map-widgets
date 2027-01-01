@@ -964,7 +964,22 @@ async function planFromSidecar(parquetUrl, fetchImpl, options) {
   });
   const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: guardedFetch, byteLength, requestInit: { cache: 'no-store' } });
 
-  return { file, metadata: metadataFromIndex(index), groups, rows: rowStart, byteLength };
+  return {
+    file,
+    metadata: metadataFromIndex(index),
+    groups,
+    rows: rowStart,
+    byteLength,
+    // Task 12: carried straight off the parsed sidecar document, for
+    // `footerLevelBounds` (below) to read -- `computed_statistics` (a
+    // publisher's data-derived population max / level min) and `geometry`
+    // (a per-row-group bbox, native-footer OR data-derived; either is a
+    // correct covering) are both `undefined` on a sidecar that declares
+    // neither, which is exactly the null-safety `footerLevelBounds`
+    // already has to honor for a footer-only handle.
+    computedStatistics: index.computedStatistics,
+    geometry: index.geometry,
+  };
 }
 
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
@@ -989,6 +1004,8 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
         metadata: planned.metadata,
         groups: planned.groups,
         rows: planned.rows,
+        computedStatistics: planned.computedStatistics,
+        geometry: planned.geometry,
         loadMs: performance.now() - t0,
         featureIdColumn,
         defaultSource: options.defaultSource,
@@ -1332,46 +1349,99 @@ export function selectCandidateGroups(groups, candidates, options = {}) {
 }
 
 /**
- * Per-row-group `level` bounds read straight off already-fetched footer
- * metadata (task 11's one real bound source; task 12 adds the sidecar's
- * `computed_statistics`) -- free, since `openRangeIndex` always fetches
- * this footer (or its sidecar stand-in, `metadataFromIndex`) anyway, never
- * an extra request.
+ * Per-row-group bounds for `selectCandidateGroups`' ranking, read straight
+ * off already-fetched metadata and, when the handle came from a sidecar
+ * (task 9's `planFromSidecar`, above), its DATA-DERIVED `computed_statistics`
+ * and `geometry` blocks (task 12, spec-draft/parquet-sidecar.md §6.9) --
+ * free either way, since `openRangeIndex` always fetches the footer (or its
+ * sidecar stand-in) anyway, never an extra request.
  *
- * Measured live (2027-01-01) against the published geoBoundaries names
- * index: the footer DOES carry per-row-group `level` statistics (both
- * `hyparquet-writer`'s and, apparently, whatever DuckDB build produced
- * that catalog default to writing them) -- coarse (the index sorts by
- * `name_norm`, not `level`, so `min_value` only ever came back `0` or `2`
- * across that file's 35 groups) but real: it does separate "this group
- * has an ADM0/1 row" from "every row here is ADM2". Whether a given
- * catalog's footer carries it at all is NOT assumed -- this returns
- * `null` rather than a bound source it cannot vouch for.
+ * Three sources, each independently optional, each null-safe:
  *
- * @param {{ metadata?: { row_groups?: readonly object[] }, groups?: readonly object[] }} handle
- * @returns {{ minLevel: (number|null)[] } | null} `null` when no group on
- *   the handle has a decodable `level` minimum at all (full-load handles,
- *   hand-built test handles, and any sidecar-planned handle whose document
- *   declared no `level` statistics all land here) -- never an array of
- *   every entry `null`, which would be a bound source with nothing to say
+ * - `minLevel`: the sidecar's `computed_statistics.level.min`, when
+ *   present, is PREFERRED over the footer's own `level` statistics --
+ *   it is read from the real data rather than whatever a writer happened
+ *   to emit, so it is trusted first. Otherwise, the footer path: measured
+ *   live (2027-01-01) against the published geoBoundaries names index, the
+ *   footer DOES carry per-row-group `level` statistics (both
+ *   `hyparquet-writer`'s and, apparently, whatever DuckDB build produced
+ *   that catalog default to writing them) -- coarse (the index sorts by
+ *   `name_norm`, not `level`, so `min_value` only ever came back `0` or `2`
+ *   across that file's 35 groups) but real. Whether a given catalog's
+ *   footer carries it at all is NOT assumed.
+ * - `maxPopulation`: the sidecar's `computed_statistics.population.max`,
+ *   when present. No footer-native counterpart exists for this at all (a
+ *   footer's own statistics are keyed by column, and nothing computes a
+ *   "max across all covered columns" figure), so this is the sidecar or
+ *   nothing.
+ * - `bbox`: the sidecar's `geometry.bbox`, when present -- a correct
+ *   per-row-group covering whichever way it was produced (native footer
+ *   `GeospatialStatistics`, re-encoded through `indexFromMetadata`, or a
+ *   data-derived one from `--computed-bbox`; `geometry.derived` only says
+ *   which, and `rankByBounds` has no reason to care).
+ *
+ * @param {{
+ *   metadata?: { row_groups?: readonly object[] },
+ *   groups?: readonly object[],
+ *   computedStatistics?: Record<string, { min: (number|null)[], max: (number|null)[] }>,
+ *   geometry?: { bbox?: (readonly number[]|null)[] },
+ * }} handle
+ * @returns {{ minLevel?: (number|null)[], maxPopulation?: (number|null)[], bbox?: (readonly number[]|null)[] } | null}
+ *   `null` when NONE of the three sources above has anything to say at all
+ *   (full-load handles, hand-built test handles, and a sidecar-planned
+ *   handle whose document declared none of `level` statistics/
+ *   `computed_statistics`/`geometry` all land here) -- a key is present
+ *   only when its source has something to say, never an array of every
+ *   entry `null`, which would be a bound source with nothing to say
  *   dressed up as one.
  */
 export function footerLevelBounds(handle) {
-  const rowGroups = handle?.metadata?.row_groups;
   const groups = handle?.groups;
-  if (!Array.isArray(rowGroups) || !Array.isArray(groups) || rowGroups.length !== groups.length) return null;
+  if (!Array.isArray(groups)) return null;
+  const n = groups.length;
 
-  let any = false;
-  const minLevel = rowGroups.map((rg) => {
-    const col = Array.isArray(rg?.columns) ? rg.columns.find((c) => c.meta_data?.path_in_schema?.join('.') === 'level') : undefined;
-    const raw = col?.meta_data?.statistics?.min_value;
-    if (raw === undefined || raw === null) return null;
-    const n = typeof raw === 'bigint' ? Number(raw) : raw;
-    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
-    any = true;
-    return n;
-  });
-  return any ? { minLevel } : null;
+  /** @type {(number|null)[] | null} */
+  let minLevel = null;
+  const computedLevel = handle?.computedStatistics?.level;
+  if (Array.isArray(computedLevel?.min) && computedLevel.min.length === n) {
+    minLevel = computedLevel.min; // preferred: read from the data, not the footer's own statistics
+  } else {
+    const rowGroups = handle?.metadata?.row_groups;
+    if (Array.isArray(rowGroups) && rowGroups.length === n) {
+      let anyFooter = false;
+      const fromFooter = rowGroups.map((rg) => {
+        const col = Array.isArray(rg?.columns) ? rg.columns.find((c) => c.meta_data?.path_in_schema?.join('.') === 'level') : undefined;
+        const raw = col?.meta_data?.statistics?.min_value;
+        if (raw === undefined || raw === null) return null;
+        const v = typeof raw === 'bigint' ? Number(raw) : raw;
+        if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+        anyFooter = true;
+        return v;
+      });
+      if (anyFooter) minLevel = fromFooter;
+    }
+  }
+
+  /** @type {(number|null)[] | null} */
+  let maxPopulation = null;
+  const computedPopulation = handle?.computedStatistics?.population;
+  if (Array.isArray(computedPopulation?.max) && computedPopulation.max.length === n) {
+    maxPopulation = computedPopulation.max;
+  }
+
+  /** @type {(readonly number[]|null)[] | null} */
+  let bbox = null;
+  const geometryBbox = handle?.geometry?.bbox;
+  if (Array.isArray(geometryBbox) && geometryBbox.length === n) {
+    bbox = geometryBbox;
+  }
+
+  if (minLevel === null && maxPopulation === null && bbox === null) return null;
+  return {
+    ...(minLevel !== null ? { minLevel } : {}),
+    ...(maxPopulation !== null ? { maxPopulation } : {}),
+    ...(bbox !== null ? { bbox } : {}),
+  };
 }
 
 /**
