@@ -1699,11 +1699,12 @@ export class Geocoder {
    *
    * Concurrent callers share one in-flight fetch (`_vocabPromise`), so
    * "≤ 1 vocab fetch, amortized" holds across a burst of keystrokes as
-   * well as across a session.
-   * @param {AbortSignal} [signal]
+   * well as across a session. **It takes no `AbortSignal` for that exact
+   * reason** -- see the comment on the fetch itself -- and it never
+   * rejects, so no caller can be failed by another caller's cancellation.
    * @returns {Promise<{ tokens: readonly { name_norm: string, firstGroup: number, lastGroup: number }[] } | null>}
    */
-  async _loadVocabulary(signal) {
+  async _loadVocabulary() {
     if (this._vocabState === 'absent') return null;
     if (this._vocabState === 'ready') return this._vocab;
     if (this._vocabPromise) return this._vocabPromise;
@@ -1711,7 +1712,17 @@ export class Geocoder {
     this._vocabState = 'loading';
     this._vocabPromise = (async () => {
       try {
-        const res = await this._fetch(url, { signal, cache: 'no-store' });
+        // **Deliberately unsignalled** (review round 1, Important). This
+        // fetch is shared: the first caller starts it and every later one
+        // awaits the same promise. Passing the FIRST caller's
+        // `AbortSignal` therefore makes one keystroke's controller able to
+        // reject a different, live keystroke's search -- reproduced, and
+        // reachable from ordinary one-controller-per-keystroke typeahead.
+        // What this loads is process-wide state, not one caller's answer,
+        // so no one caller gets to cancel it; each caller's own
+        // `options.signal?.throwIfAborted()` right after the await is what
+        // makes an abort that caller's business and nobody else's.
+        const res = await this._fetch(url, { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const doc = await res.json();
         const vocab = parseVocabulary(doc, this._manifest);
@@ -1720,12 +1731,16 @@ export class Geocoder {
         return vocab;
       } catch (err) {
         if (err?.name === 'AbortError') {
-          // Not a failure of the sidecar: the caller went away. Leave it
-          // `'unloaded'` so the next query tries again, and re-throw so
-          // the abort propagates exactly as every other awaited fetch in
-          // this class lets it.
+          // No signal of ours can produce this any more, but a
+          // host-supplied `fetch` with an abort of its own still can.
+          // Not a failure of the sidecar, so it is not latched: leave the
+          // state `'unloaded'` (the cleared `_vocabPromise` lets the next
+          // query try again) and emit no warning. Resolved `null` rather
+          // than re-thrown, for this method's whole reason to exist --
+          // nothing awaiting a shared promise should be rejected by
+          // something that happened to another caller.
           this._vocabState = 'unloaded';
-          throw err;
+          return null;
         }
         this._vocab = null;
         this._vocabState = 'absent'; // permanent: one warning, never retried
@@ -1812,7 +1827,7 @@ export class Geocoder {
       options.signal?.throwIfAborted();
     }
 
-    const vocab = await this._loadVocabulary(options.signal);
+    const vocab = await this._loadVocabulary();
     if (generation !== this._searchGeneration) return null;
     options.signal?.throwIfAborted();
     if (!vocab || vocab.tokens.length === 0) return null;

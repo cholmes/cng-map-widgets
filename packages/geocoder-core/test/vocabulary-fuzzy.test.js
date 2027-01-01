@@ -339,6 +339,120 @@ test('a superseded search during the vocabulary fetch resolves to [] and issues 
   assert.equal(reads.length, readsAtRelease, 'a superseded query ran a rewritten search anyway');
 });
 
+/**
+ * A geocoder whose vocabulary fetch is held open by a gate the test
+ * releases, so two searches can be in flight against the SAME in-flight
+ * fetch -- which is what the two tests below are about.
+ */
+function makeGatedVocabGeocoder(tokens = ['brooklyn']) {
+  const rows = [rowFor('Brooklyn')];
+  const { handle, rowsByStart } = makeRangeFixture(rows);
+  setHyparquetModules(fakeHyparquet(rowsByStart));
+  let releaseVocab;
+  let fetches = 0;
+  let started = 0;
+  let signalled = 0;
+  const vocabGate = new Promise((resolve) => {
+    releaseVocab = resolve;
+  });
+  const geocoder = new Geocoder({
+    indexUrl: 'https://example.org/gazetteer/collection.json',
+    limit: 5,
+    loadStrategy: 'range',
+    // Honours `init.signal` exactly as a real `fetch` does -- which is
+    // what makes the cross-talk test below a reproduction rather than a
+    // shape. A fake that ignored the signal would pass either way.
+    fetch: async (url, init) => {
+      fetches++;
+      if (init?.signal) signalled++;
+      started++;
+      const aborted = init?.signal
+        ? new Promise((_, reject) => {
+            init.signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          })
+        : null;
+      await (aborted ? Promise.race([vocabGate, aborted]) : vocabGate);
+      return { ok: true, status: 200, json: async () => vocabDoc(tokens) };
+    },
+    __deps: {
+      loadManifest: async () => ({
+        spec: 'cnmw-index/1.0',
+        source: 'test-gazetteer',
+        index_version: 'v1',
+        catalog_version: 'cv1',
+        rows: 1,
+        levels: [0, 1, 2],
+        index: { url: './index.parquet', size: INDEX_BYTES },
+        vocabulary: { url: './vocab.json' },
+        boundaries: [],
+        attribution: [],
+      }),
+      loadFullIndex: async () => {
+        throw new Error('range mode');
+      },
+      openRangeIndex: async () => handle,
+    },
+  });
+  return { geocoder, release: () => releaseVocab(), counts: () => ({ fetches, started, signalled }) };
+}
+
+test('concurrent fuzzy queries share ONE vocabulary fetch', async () => {
+  const { geocoder, release, counts } = makeGatedVocabGeocoder();
+  await geocoder.load();
+
+  // Both in flight against the same un-settled fetch. (The second
+  // supersedes the first -- that is search()'s contract -- but both reach
+  // `_loadVocabulary`, which is the point: it is the SHARING that is under
+  // test, not the supersede.)
+  const a = geocoder.search('brookln');
+  await delay(5);
+  const b = geocoder.search('brooklnn');
+  await delay(5);
+  assert.equal(counts().fetches, 1, 'two concurrent fuzzy queries issued two vocabulary fetches');
+  release();
+  const [resA, resB] = await Promise.all([a, b]);
+  assert.deepEqual(resA, [], 'the superseded query resolves to []');
+  assert.equal(resB[0].name, 'Brooklyn');
+  assert.equal(counts().fetches, 1, 'the vocabulary was fetched more than once in all');
+});
+
+test("one caller's abort during the shared fetch does not reject another caller's search", async () => {
+  // Review round 1, Important. The shared fetch used to be started with
+  // the FIRST caller's `AbortSignal` baked in, so one keystroke's
+  // controller could reject a different, live keystroke's search --
+  // reachable from ordinary one-controller-per-keystroke typeahead. The
+  // fetch now carries no signal at all; each caller's own
+  // `throwIfAborted()` is what makes an abort its own business.
+  const { geocoder, release, counts } = makeGatedVocabGeocoder();
+  await geocoder.load();
+
+  const controllerA = new AbortController();
+  const a = geocoder.search('brookln', { signal: controllerA.signal });
+  await delay(5);
+  assert.equal(counts().fetches, 1, 'the first caller never started the shared fetch');
+  assert.equal(counts().signalled, 0, 'the shared vocabulary fetch must carry no caller AbortSignal');
+
+  const controllerB = new AbortController();
+  const b = geocoder.search('brooklnn', { signal: controllerB.signal });
+  await delay(5);
+
+  controllerA.abort();
+  release();
+
+  // A is aborted AND superseded: `[]` either way, and never a rejection
+  // that escapes to a caller who is still interested.
+  await assert.doesNotReject(async () => {
+    assert.deepEqual(await a, []);
+  });
+  const resB = await b;
+  assert.equal(resB[0].name, 'Brooklyn', "a live caller's search was failed by another caller's abort");
+  assert.equal(controllerB.signal.aborted, false, 'B was never aborted, so nothing may have rejected it');
+});
+
 test('a superseded search during the REWRITTEN range read resolves to [] as well', async () => {
   // The second generation check, behind the one the test above pins. The
   // rewritten search is a real range read, and on a live catalog it is the
