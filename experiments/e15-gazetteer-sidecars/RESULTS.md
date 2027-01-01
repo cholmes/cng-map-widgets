@@ -14,6 +14,149 @@ headers arrived. `geocoder-core`'s own planner is never asked what a search
 will cost; nothing here is its estimate. The only figures that are the
 client's answer rather than the wire's are `rowsReturned`, `topIds` and `hit`.
 
+## Verdicts
+
+One row per candidate this experiment built and measured. "Gate(s)" is what
+the candidate's own task brief required it to clear; "measured result" is
+the number that settled it; everything else in this document is the
+evidence behind these seven rows.
+
+| candidate | gate(s) | measured result | verdict | evidence |
+|---|---|---|---|---|
+| **D** — client-only fixes | none (this is the control every later candidate is measured against) | typo-ladder retry cost down 54–85% on requests/bytes/time (stlouis/bexar); warm-session reuse gains a further 1.5–3.2× on top of instance-reuse's own 1.4–6.8×; identity gate PASS across 496 queries, known-race exception only | **Ships** | [Candidate D](#candidate-d-client-only-fixes) |
+| **A** — published planning sidecar | Gate 1: sidecar ≥10× smaller than the footer it replaces; Gate 2: cold depth 3→2; Gate 4: identity match | Gate 1: 4.3× / 2.1× / 2.1× (overture / stlouis / bexar) — all under 10×; Gate 2: depth unchanged at 3 on every scenario; Gate 4: PASS; real, non-headline cold-bytes win of 8.4–33.7% per range-path query, zero behavior change, self-disclosing fallback | **Does not ship** (fails both headline gates) — but delivers a real win outside what those gates measured | [Candidate A](#candidate-a-a-published-planning-sidecar) |
+| **A-truncation** — truncated-prefix `name_norm` stats | implement only if it would cut ≥30% of sidecar bytes | `name_norm` min/max weight: 5.3% (overture) / 18.1% (stlouis) / 17.6% (bexar) — all under 30%, dominated instead by offset/length/num_values arrays for every other covered column | **Not warranted — not built** | [Candidate A](#candidate-a-a-published-planning-sidecar), "String-stats weight" |
+| **B** — rank-bounded selection, footer-only bounds | recall@5 beats control; no lost exact match; requests not up; byte-identical on non-truncated queries | not a measurement distinct from `control` on any of the three catalogs — Overture's footer already carries `level` statistics unconditionally, St. Louis/Bexar's footers carry none either way, so the brief's three bounds-source variants collapse to two measurable ones | **Not built as a distinct variant** — design collapsed 3→2 | [Candidate B](#candidate-b-rank-bounded-candidate-group-selection-under-truncation) |
+| **B-computed** — rank-bounded selection, `computed_statistics` bounds | same four gates, against the sidecar-computed variant | recall@5 **0/7** (per-group bounds saturate on short, high-fan-out prefixes); 2 of ~90 lost exact matches at a result-list boundary; 8 of ~90 request-count increases (one traced to a structural fast-wave/range-path split, not a cost regression within one path); byte-identical gate not isolable from Candidate A's own sidecar-size saving | **Does not ship** — fails every gate it could be run against, and does not earn its complexity | [Candidate B](#candidate-b-rank-bounded-candidate-group-selection-under-truncation) |
+| **C1** — vocabulary sidecar (`cng-gazvocab/1.0`) | resolution rate × bytes held × added search rounds, scored per catalog (a product to weigh, not a single pass/fail) | bexar: 14/18 vs prominent baseline's 9/18 non-address typos, at ~1/5 the session-amortized bytes (0.24 vs 1.28 MiB), paid lazily; stlouis: 14/16 vs prominent's 16/16 — loses two; overture: 60.15 MiB vocabulary = 30× the ~2 MiB budget, and masked by the catalog's existing prominent-index precedence regardless | **Ships on bexar. Does not ship on stlouis. Disqualified on overture** (budget, and masked even if it weren't) | [Task 16](#task-16-measuring-candidate-c1-the-vocabulary-sidecar-against-the-prominent-baseline) |
+| **C2** — deletion-hash buckets (`cng-gaztypo/1.0`) | build only if C1 fails everywhere AND the prominent baseline also fails somewhere | that conjunction never held: on every catalog measured, at least one of {prominent, C1} already gave the best answer found | **Not built — trigger never fired** | [Step 3: the C2 decision](#step-3-the-c2-decision) |
+
+`B-computed`'s own verdict is a clear no, but the `computed_statistics`
+field it reads from is not undone by that verdict: Task 12 added it to the
+`cng-pqidx/1.1` sidecar spec for reasons independent of Candidate B's
+selection logic — it is also what a plain Candidate-A sidecar's own
+`footerLevelBounds` fallback would read, the cleaner isolation Candidate
+B's own verdict names as the right next step and did not have time to run.
+The spec field ships; Candidate B's use of it does not.
+
+The Task 14/14b **prominent-subset baseline** is not a row above because it
+was never a gated candidate — it is the measurement floor C1 is compared
+against (St. Louis 50%→94%(→100% after 14b) non-address typo resolution at
+1.50 MiB eager; Bexar 33%→56%(→50% after 14b) at 1.28 MiB eager), and it is
+where a real `geocoder-core` race was found and fixed (see
+[Task 14](#task-14-the-prominent-subset-baseline)).
+
+### What this does not show
+
+- **Cold means first wave, not first answer.** `measure.mjs`'s cold path
+  reads whichever `search()` promise settles first and never listens for
+  the `'results'` / `wave: 'final'` event the two-wave client fires when a
+  corrected answer lands moments later (see
+  [Still open: the harness never drains the second wave](#still-open-the-harness-never-drains-the-second-wave)).
+  Every "cold" hit-rate, request, and byte figure in this document, for
+  every candidate, is a first-wave figure for that reason — it is a
+  property of the harness, not of any one candidate's measurement.
+- **One network location, a handful of sessions.** Every number here was
+  measured from one home connection against the live catalogs on
+  `data.source.coop`. Absolute `ms` figures are reported as ranges rather
+  than single numbers for exactly this reason (e14 saw the same search
+  take 9.6s, 8.1s and 7.3s in one afternoon); a different network path
+  would move the absolute latencies without necessarily moving the
+  request/byte/depth counts, which is why those three — not `ms` — are the
+  load-bearing metrics throughout.
+- **3-run medians, not distributions.** Every headline request/byte/depth
+  figure is a median of 3 runs. That is enough to see a stable effect
+  repeat (a 54–85% drop, a saturated bound) but not enough to characterize
+  a distribution's tails — the "worst measured" rows in the retry-ladder
+  tables are single observations, labeled as such, not medians.
+- **Live-catalog nondeterminism is a property of the client, not an
+  artifact of this experiment's measurement.**
+  [A finding that changes the identity gate](#a-finding-that-changes-the-identity-gate)
+  documents a real, structural race — the prominent-wave/main-index
+  two-wave resolution, and single-character-keystroke completion-order
+  effects — that recurs in every candidate's identity check in this
+  document, not only the baseline's. Every identity-gate verdict above is
+  scored against that known race, not against bit-for-bit
+  reproducibility, which the unmodified client does not have either.
+
+### Corrections made along the way
+
+Two corrections were made to earlier sections during review and left in
+place rather than rewritten as if they had been right the first time;
+pointing here rather than repeating them:
+
+- **Candidate B's identity gate**
+  ([Identity gate](#identity-gate-the-more-reliable-signal-here)) originally
+  split its non-matching queries into two categories summing to 8 of 10; a
+  review round found a third category, corrected the count to cover all 27
+  non-matching queries, and separately rewrote the root-cause explanation
+  for the `"s"` request-count outlier after a direct probe showed the
+  original causal claim (same candidate groups, different read order) was
+  real but irrelevant — the two variants reach the query through
+  structurally different code paths, not the same path with a different
+  request shape. Marked inline as "**Correction (review round 1)**" in that
+  section.
+- **Task 14b's first fix attempt** is documented as shipped, measured, and
+  reverted within the same task, not edited away: gating the wait on "the
+  prefix search found nothing" alone regressed the non-address typo median
+  roughly 100× (24ms→2893ms stlouis, 51ms→4123ms bexar) before the
+  house-number-gated final version replaced it. The intermediate figures
+  stay in the text and in `out/prominent-baseline-<catalog>-fixed.jsonl` as
+  the evidence for the regression, not deleted. See
+  ["What waiting costs, and the regression the first attempt shipped"](#task-14-the-prominent-subset-baseline)
+  under Task 14.
+- **This task** fixes one ambiguous sentence in Task 16's bexar cost
+  paragraph, flagged in review: "`culbera rd` … flat 3" read as prominent
+  winning that query at 3 requests, when prominent actually misses it — at
+  a flat 9 requests, the same request count C1 spends correcting it. Fixed
+  in place; no other wording in that section changed, and no recorded
+  number anywhere else in this file was altered for this task.
+
+### Negative results, as findings
+
+A negative gate is not an absence of result. Three from this experiment are
+worth stating as findings in their own right, not only as "candidate X, no":
+
+- **Per-row-group aggregate bounds cannot fix ranking inside a truncated
+  candidate set, and the mechanism is structural, not a tuning miss.**
+  Candidate B's bounds saturate exactly on the short, high-fan-out prefixes
+  where truncation bites hardest: once a query is a single letter or digit,
+  nearly every ~6,000-row candidate group already contains *some* level-0,
+  high-population row somewhere in it, so "ascending minLevel, descending
+  maxPopulation" collapses to a no-op and the fill order falls through to
+  plain name order — provably, not by inspection, for Overture's `"m"` (all
+  39 candidate groups tied at `minLevel: 0` and `maxPopulation >
+  1,000,000`). A richer bounds signal (level + population + bbox,
+  `B-computed`) does not help, because the richer signal saturates
+  identically. See
+  [Candidate B](#candidate-b-rank-bounded-candidate-group-selection-under-truncation).
+- **A vocabulary sidecar's value is per-catalog, not a property of the
+  mechanism in the abstract.** C1 beats the prominent-subset baseline
+  outright on Bexar (14/18 vs 9/18 non-address typos) because it corrects
+  the mistyped token and re-runs the real search, where Bexar's resident
+  fuzzy scan misses several typo'd street names entirely — and loses on St.
+  Louis, where the prominent baseline is already at 16/16 and C1's
+  first-token-only rule gives back two of those. Neither number
+  generalizes to "vocabulary sidecars work" or "vocabulary sidecars don't";
+  the brief's own hypothesized shape (wins on address catalogs, fails on
+  global ones) was half right, and the other half — losing to an
+  already-near-perfect baseline on one of the two address catalogs — is the
+  more interesting finding of the two. See
+  [Task 16](#task-16-measuring-candidate-c1-the-vocabulary-sidecar-against-the-prominent-baseline).
+- **A published planning sidecar fails its own headline gates honestly,
+  and still delivers a real win those gates weren't measuring.** Candidate
+  A's sidecar is 2.1–4.3× smaller than the footer it replaces, not the
+  ≥10× the brief required, because covering every contract column across
+  hundreds of row groups is a flatter encoding of mostly the same
+  per-row-group facts, not an order of magnitude fewer of them — and cold
+  depth does not move at all, because the sidecar fetch occupies the same
+  position in the dependency chain Candidate D's HEAD-retirement already
+  shortened. Both are clean, checked failures. What the two headline gates
+  don't measure is bytes: 8.4–33.7% off every range-path query, with zero
+  behavior change (identity PASS) and a fallback that costs exactly one
+  extra request when the sidecar 404s, nothing more. See
+  [Candidate A](#candidate-a-a-published-planning-sidecar).
+
 ## How to reproduce
 
 ```bash
@@ -1531,9 +1674,9 @@ because each cold query opens a fresh instance. That harness artifact is
 visible directly: `'hamptno ave'` costs 7 requests under C1 against
 `control`'s 6 (a failed attempt), and every other corrected stlouis query
 shows the same +1; on `bexar`, correction costs typically +1 to +2 over the
-antecedent failure (`'culbera rd'` control 8 req / C1 9 req — same count
-where prominent scores the win at a flat 3; `'bandrea rd'` control 9 / C1
-10).
+antecedent failure (`'culbera rd'` control 8 req / C1 9 req — prominent
+misses this one too, at a flat 9 req, not the win its request count might
+suggest at a glance; `'bandrea rd'` control 9 / C1 10).
 
 Whole-corpus cold medians (requests / bytes / depth), same as the earlier
 "Eager bytes held" table's shape:
