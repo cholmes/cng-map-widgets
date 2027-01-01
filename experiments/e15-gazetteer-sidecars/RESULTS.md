@@ -1403,6 +1403,286 @@ they were taken in (tens of ms for a non-address typo, seconds for an
 address query), which Task 14b's review round showed is easy to destroy
 without changing a single hit count.
 
+## Task 16: measuring Candidate C1 (the vocabulary sidecar) against the prominent baseline
+
+Task 15 built `_fuzzyViaVocabulary` and the `cng-gazvocab/1.0` sidecar; this
+task measures it against the same typo corpus, the same live catalogs, and
+the same two comparators (`control-d`, no fallback at all; the Task 14b
+prominent-subset baseline) the brief requires, then decides whether a second
+candidate (C2, deletion-hash buckets) is worth building at all.
+
+### Step 1: vocabulary sizes (already built in Task 15; verified unchanged)
+
+`out/{stlouis,bexar,overture}.gazvocab.json` already existed from Task 15's
+`build.mjs --vocabulary` run. Re-checked on disk rather than rebuilt — the
+brief says regenerate only if missing:
+
+| catalog | raw bytes | MiB | budget (~2 MiB) |
+|---|---|---|---|
+| `stlouis` | 175,699 | 0.17 | pass, 10× under |
+| `bexar` | 246,569 | 0.24 | pass, 8× under |
+| `overture` | 63,077,055 | 60.15 | **fail, 30× over** |
+
+Unchanged from Task 15's report. The cause is structural (every level of a
+multilingual global gazetteer, 2.6M distinct first tokens), not a tuning
+problem — scoping C1 to address/local catalogs, not global ones, is the
+shape of the answer Step 3 below confirms.
+
+### Step 2: typo resolution, cold, against `out/<catalog>.vocab.collection.json`
+
+Served locally by `serve.mjs 8315` (real Range support). Command, same shape
+as Task 14b's:
+
+```
+node experiments/e15-gazetteer-sidecars/measure.mjs --catalog <c> --scenario typo \
+  --url http://localhost:8315/<c>.vocab.collection.json --runs 3 \
+  --label candidate-c --out out/candidate-c-<c>.jsonl
+```
+
+`control-d.jsonl` (Task 6, live catalog, no sidecar of any kind) is reused
+unchanged as the control column — nothing about the live catalogs changed
+since it was recorded, so a fresh control run would reproduce the same
+numbers. `out/prominent-baseline-<c>-14b.jsonl` is Task 14b's final column.
+New files only: `out/candidate-c-{stlouis,bexar,overture}.jsonl`,
+`out/candidate-c-{stlouis,bexar}-address.jsonl`. No protected file touched.
+
+Split by whether the expected answer is itself a street address (same rule
+Task 14 used: `, MO #####` / `, TX` in `expect`):
+
+| catalog | non-address typos | control-d | prominent (14b final) | **C1** | address typos | control-d | prominent | **C1** |
+|---|---|---|---|---|---|---|---|---|
+| `stlouis` | 16 | 8/16 (50.0%) | **16/16 (100%)** | 14/16 (87.5%) | 7 | 3/7 | 3/7 | 3/7 |
+| `bexar` | 18 | 6/18 (33.3%) | 9/18 (50.0%) | **14/18 (77.8%)** | 7 | 3/7 | 3/7 | 3/7 |
+
+Whole-corpus cold typo: `stlouis` control 11/23, prominent 19/23, **C1
+17/23**; `bexar` control 9/25, prominent 12/25, **C1 17/25**.
+
+**The split result the brief anticipated, realized exactly: it differs by
+catalog.** On `bexar`, C1 beats the prominent baseline outright (14/18
+against 9/18) — the prominent subset's resident Jaro-Winkler scan misses
+typo'd street names (`culbera rd` → Culebra Rd, `bandrea rd` → Bandera Rd,
+`austn hwy` → Austin Hwy, `broadwya` → Broadway, `nacogdohces rd` →
+Nacogdoches Rd) that C1's vocabulary-rewrite ladder answers correctly,
+because the vocabulary scores similarity against the single mistyped TOKEN
+rather than the whole resident row. On `stlouis` it is the other way:
+prominent is already perfect on this corpus (16/16) and C1 gives two of
+those back. The address-typo half is **identical across all three columns on
+both catalogs** — expected, since neither fallback touches the address
+ladder (`_addressLadder` never reaches `_fuzzyFallback` at all).
+
+Per-query detail (`control:hit/requests  prominent:hit/requests  C1:hit/requests`),
+the two stlouis queries C1 loses that prominent wins:
+
+```
+'lindel blvd'   control:False/6  prominent:True/3   C1:False/6
+'s grnad blvd'  control:False/4  prominent:True/3   C1:False/4
+```
+
+`s grnad blvd` needs a correction in the SECOND token (`grnad` → `grand`);
+C1 only ever fuzzes the first token (Task 15's decision #5, "`forest prak`
+stays unanswered" — the same limitation, a different example). `lindel
+blvd` is subtler and worth recording precisely: `control`'s raw answer for
+this query is `['Lindel', 'Lindell Park Subdivision Historic District',
+'LINDELL 66', 'Lindell Bank']` with an **exact** match on `'Lindel'` — a
+genuine, distinct place in the catalog. A non-empty prefix result
+(`rank.matchClass` carries `'exact'`/`'prefix'`, never `'fuzzy'`) is never
+reordered or augmented (AGENTS.md's documented rule, also governing the
+resident fuzzy fallback), so `_fuzzyFallback` — and therefore
+`_fuzzyViaVocabulary` — never runs for this query at all, on control or on
+C1, which read the real range index directly. The prominent baseline's
+RESIDENT search over its own in-memory rows apparently does not surface
+that same `'Lindel'` row for this query (empty first wave there, so its
+fuzzy scan runs and lands on `'Lindell Blvd'`) even though the row's level
+is within prominent's scope — a discrepancy between the resident prefix
+search and the real range prefix search that is outside this task's scope
+to chase further, flagged rather than fixed, per the brief's "report what
+you measure, attribute honestly" instruction. The practical consequence:
+**C1 cannot out-perform a correction mechanism that never even starts.**
+
+The one query where bexar's prominent baseline answers WRONG and C1
+answers right is the inverse of Task 14b's own `blanc rd` finding:
+`'blanc rd'` — `control:True/9  prominent:False/3  C1:True/9`. Prominent's
+resident scan substitutes the street row `Blanco Road` (documented in Task
+14b as the gate's accepted false-negative trade); C1 never substitutes
+anything — it rewrites the query's first token and re-runs the REAL range
+search, which finds the correct row.
+
+One bexar query neither beats: `'san antoino isd'` —
+`control:False/8  prominent:True/3  C1:False/9`. The typo is in the
+**second** token (`antoino` → `antonio`); C1's first-token-only rule cannot
+reach it, and happens to lose to prominent here for the same reason
+`lindel blvd` did going the other way on stlouis: different correction
+mechanisms, different blind spots, same documented limitation (decision 5).
+
+### Eager-vs-lazy bytes, and what "added rounds" means for each mechanism
+
+The brief's product is "resolution rate × bytes held in memory × added
+search rounds." The two candidates spend on completely different axes:
+
+| | bytes held | when paid | added network rounds at query time |
+|---|---|---|---|
+| **prominent** | 1.50 MiB (stlouis) / 1.28 MiB (bexar) | every `load()`, unconditionally | **zero** — answered from resident memory |
+| **C1** | 0.17 MiB (stlouis) / 0.24 MiB (bexar) | once per session, lazily, **only if a typo ever needs fuzzy correction** | **+1 request/+1 depth** over the antecedent failed prefix search, when the vocabulary fallback actually fires (≤ 1 vocab fetch + 1 rewritten range read; Task 15's `VOCABULARY_MAX_CANDIDATES` caps the worst case at 3 rewrites) |
+
+C1's bytes figure in this table is the SESSION cost — one fetch, reused for
+every subsequent typo in that `Geocoder` instance — not the cold, one-query-
+one-Geocoder harness cost below, which re-pays it on every triggering query
+because each cold query opens a fresh instance. That harness artifact is
+visible directly: `'hamptno ave'` costs 7 requests under C1 against
+`control`'s 6 (a failed attempt), and every other corrected stlouis query
+shows the same +1; on `bexar`, correction costs typically +1 to +2 over the
+antecedent failure (`'culbera rd'` control 8 req / C1 9 req — same count
+where prominent scores the win at a flat 3; `'bandrea rd'` control 9 / C1
+10).
+
+Whole-corpus cold medians (requests / bytes / depth), same as the earlier
+"Eager bytes held" table's shape:
+
+| catalog | control-d | prominent (14b) | **C1** |
+|---|---|---|---|
+| `stlouis` typo | 6 req / 996 KiB / depth 6 | 3 req / 1709 KiB / depth 2 | **6 req / 997 KiB / depth 6** |
+| `bexar` typo | 8 req / 901 KiB / depth 8 | 5 req / 1722 KiB / depth 4 | **9 req / 1142 KiB / depth 9** |
+
+C1's whole-corpus median is statistically indistinguishable from `control-d`
+on `stlouis` (the median query is an address query neither fallback
+touches) and slightly WORSE than control on `bexar` (the median there falls
+on a query C1's ladder runs on). **Prominent is cheaper in requests and
+depth on every measured median here** — its resident scan genuinely avoids
+network reads that a miss would otherwise cost, where C1's vocabulary
+rewrite only ever ADDS a round to a search that already failed. C1's
+advantage is not per-query latency; it is the session-amortized byte cost
+and the complete absence of a new failure surface (next paragraph).
+
+### C1 introduces no new race, unlike the eager prominent preload
+
+Task 14/14b's headline finding was a real regression: prominent's EAGER,
+unconditional fetch raced the main index's footer open, and the
+`_addressLadder`'s probes were briefly answered from a prominent subset with
+no address rows at all (0/7 cold, both catalogs, until Task 14b's fix).
+**C1 cannot reproduce that failure mode by construction** — the vocabulary
+is fetched lazily, only from inside `_fuzzyFallback`'s null-rows branch,
+which Task 15's design decision 3 already establishes is unreachable while
+a prominent index exists and is otherwise reached only after the main
+range index and the address ladder have both already had their turn.
+Measured directly: `address` scenario (correctly-spelled address lookups,
+not typos) under C1's amended collections, cold, 3 runs:
+
+```
+node experiments/e15-gazetteer-sidecars/measure.mjs --catalog <c> --scenario address \
+  --url http://localhost:8315/<c>.vocab.collection.json --runs 3 \
+  --label candidate-c --out out/candidate-c-<c>-address.jsonl
+```
+
+| catalog | C1 address scenario | control-d | prominent cold (pre-14b bug) |
+|---|---|---|---|
+| `stlouis` | **11/11** | 11/11 | 0/7 of the address-typo subset (the bug Task 14b fixed) |
+| `bexar` | **8/8** | 8/8 | 0/7 of the address-typo subset (same bug) |
+
+No new cold-open race to fix, because there is nothing eager to race.
+
+### Overture: the measurement the record needs, and why it is not really C1
+
+`out/overture.vocab.collection.json` declares the vocabulary AND keeps
+Overture's own live `prominent_index` (12.9 MiB, already in the live
+manifest) — `build.mjs --vocabulary`'s amendment is additive, not a
+replacement, for the legacy-manifest path. Per Task 15's design decision 3
+("a catalog declaring both a prominent index and a vocabulary never
+reaches the vocabulary path at all, even cold"), this means the measurement
+below is **not actually exercising C1** — it is re-measuring Overture's
+existing prominent-index behaviour, already recorded in Task 14:
+
+```
+node experiments/e15-gazetteer-sidecars/measure.mjs --catalog overture --scenario typo \
+  --url http://localhost:8315/overture.vocab.collection.json --runs 3 \
+  --label candidate-c --out out/candidate-c-overture.jsonl
+```
+
+Result: 18/26 hit, median 4 req / 15,747 KiB / depth 3 / 2704 ms — the exact
+same 18/26 Task 14's live-manifest prominent measurement already reported
+("Overture's number is unchanged... 18/26 here"), confirming by identity
+that the vocabulary asset sat there unused. This is the "token measurement
+for the record" the brief asked for rather than a hollow exercise: it
+confirms structurally, not just by byte-count, that C1 is a non-event for
+Overture as currently ordered — disqualified twice over, once by the 30×
+budget overage (Step 1) and once by never being reached at all while a
+prominent index exists. Building a prominent-free Overture variant to force
+the vocabulary path open was not attempted — the budget failure already
+settles Overture's case regardless of what such a variant would measure,
+and the brief is explicit that Overture does not merit an hour of
+measurement time.
+
+### Gate verdicts, per catalog
+
+- **`stlouis`: C1 does not ship.** Prominent already answers this catalog's
+  typo corpus at 100% (16/16 non-address) with zero added query-time network
+  rounds; C1 gives back two of those sixteen for a byte saving (0.17 MiB
+  lazy vs 1.50 MiB eager) that does not matter here because 1.50 MiB was
+  never close to a budget problem in the first place. Prominent wins on two
+  of the three axes and the third (bytes) is not the binding constraint for
+  this catalog.
+- **`bexar`: C1 ships.** It resolves 14/18 non-address typos against
+  prominent's 9/18 — a clear, repeatable win on the axis that matters most
+  — at a fifth of the session-amortized bytes (0.24 MiB lazy vs 1.28 MiB
+  eager), and at a per-query round cost (+1 to +2 over a failed search) that
+  is the same order of magnitude as what prominent's own misses already
+  cost on this catalog. The product favors C1 here even though its flat
+  per-query request count never beats prominent's successful-case 3.
+- **`overture`: C1 does not ship, and is not actually reachable today.**
+  Disqualified by the budget (60.15 MiB, 30× over) independent of
+  resolution, and masked by the existing prominent index's precedence even
+  if it were not.
+
+The brief's hypothesized shape — "C1 misses its budget on Overture but wins
+on address catalogs" — is half right: it does win on ONE address catalog
+(`bexar`) but loses outright on the other (`stlouis`), where prominent
+already had nothing left to improve on. **The per-catalog split itself is
+the finding**, exactly as the brief said it could be.
+
+### Step 3: the C2 decision
+
+**C2 not built: C1/prominent answered it.**
+
+The brief's condition for building C2 (deletion-hash buckets,
+`cng-gaztypo/1.0`) is narrow and explicit: only if C1 fails EVERYWHERE yet
+the prominent baseline ALSO fails somewhere. That conjunction does not hold:
+
+- `stlouis`: prominent does not fail — it is the best answer measured on
+  this catalog (16/16 non-address), so the "prominent also fails somewhere"
+  half of the condition is false here.
+- `bexar`: C1 does not fail — it is the best answer measured on this
+  catalog (14/18, well above prominent's 9/18), so the "C1 fails
+  everywhere" half of the condition is false here.
+- `overture`: structurally out of scope for either sidecar candidate at
+  its declared size (60.15 MiB vocabulary; the existing 12.9 MiB
+  prominent index is what the live catalog already ships and already
+  measured as the corpus's effective floor in Task 14). Building C2 here
+  would mean sizing a THIRD sidecar against the same 5.6M-row, 2.6M-token
+  vocabulary that already broke C1's budget by 30×; nothing about a
+  deletion-hash bucket format changes that the underlying problem is
+  Overture's own scope, not the sidecar's encoding.
+
+On every catalog measured, at least one of {prominent, C1} already gives
+the best answer found. There is no catalog where a third candidate would
+have something to add that this task's two comparators do not already
+cover, so Task 17–21's remaining work (the brief's later tasks) should
+treat C1 as catalog-scoped — a tool for an address/local gazetteer without
+(or instead of) a prominent index, not a universal replacement for one, and
+not a candidate worth a third sidecar format to improve on.
+
+### Files (Task 16 additions)
+
+```
+out/candidate-c-stlouis.jsonl          C1's cold typo matrix, stlouis (gitignored)
+out/candidate-c-bexar.jsonl            C1's cold typo matrix, bexar (gitignored)
+out/candidate-c-overture.jsonl         C1's cold typo matrix, overture -- NOT a real C1
+                                        exercise; see "Overture" above (gitignored)
+out/candidate-c-stlouis-address.jsonl  C1's cold address-scenario matrix, stlouis (gitignored)
+out/candidate-c-bexar-address.jsonl    C1's cold address-scenario matrix, bexar (gitignored)
+```
+
+No existing file (vocabulary, collection variant, or any `*.jsonl` Task
+14/14b/15 produced) was touched or overwritten.
+
 ## Files
 
 ```
