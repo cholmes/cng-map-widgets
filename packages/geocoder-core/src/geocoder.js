@@ -999,6 +999,22 @@ export class Geocoder {
    * several probes whose combined answer is the query -- so it must not
    * touch that side channel, and it wants the complete row set rather
    * than a first wave of it.
+   *
+   * **Never answered from the prominent index** (task 14b), unlike
+   * `_searchRows`, which falls back to it as the deliberate first wave of
+   * two-wave search. A prominent index is a *non-address subset by
+   * construction* -- the prominent places of a gazetteer, not its 786,159
+   * address rows -- so a rung probing it finds nothing, or finds the one
+   * accidental row the subset happens to carry, and either way the answer
+   * is about which subset a publisher chose rather than about the query.
+   * There is no second wave to correct a ladder answer with, either: the
+   * ladder is what runs *because* the first wave found nothing, and its
+   * output is what `search()` returns. `_runSearch` is where the real
+   * index is waited for before any of this runs; this `return []` is the
+   * backstop for the one case that wait cannot fix -- a main index that
+   * failed to load at all -- where no answer is the honest answer.
+   * (`_addressRowSource`, rung 2's seam, has always behaved this way:
+   * `null` rather than a prominent-backed source.)
    * @param {string} prefixNorm
    * @returns {Promise<object[]>}
    */
@@ -1013,10 +1029,6 @@ export class Geocoder {
         concurrency: RANGE_GROUP_CONCURRENCY,
         maxGroups: RANGE_MAX_CANDIDATE_GROUPS,
       });
-    }
-    if (this._prominentFull) {
-      const [start, end] = prefixRange(this._prominentFull.nameNorms, prefixNorm);
-      return this._prominentFull.rows.slice(start, end);
     }
     return [];
   }
@@ -1460,6 +1472,42 @@ export class Geocoder {
     // unreachable, and keeping it would have been three lines of
     // never-executed branch plus a merge order to get wrong.
     if (this._addressesEnabled && results.length === 0) {
+      // Task 14b, "address probes must not be answered from the prominent
+      // index". An empty result here, on a catalog that publishes both a
+      // prominent index and address rows, may mean nothing more than "the
+      // main index is still opening and the fast wave searched a subset
+      // that holds no addresses" -- 1-2s on a live catalog, and the whole
+      // window in which a user types an address. Everything below this
+      // point (the ladder, and the plain prefix search it is a retry of)
+      // needs the real index: the ladder has no second wave to be
+      // corrected by, because it only runs when the first wave came back
+      // empty, and its answer is what `search()` returns. So wait for the
+      // main index and start the query over against it.
+      //
+      // Re-running `_runSearch` rather than just the ladder is deliberate:
+      // a plain address hit ("4100 Delmar") is answered by the prefix
+      // search, not by any rung, and rung 1 deliberately skips
+      // `variants[0]` because "the caller already searched it" -- which,
+      // cold, the caller searched against the wrong index. The recursion
+      // is depth-1 by construction: `_mainReady` is true on re-entry
+      // (`_mainReadyPromise` never rejects, and resolving it is what sets
+      // the flag), so this branch cannot be taken twice. A main index that
+      // failed to load leaves the flag false and falls through to the
+      // ladder as before -- over a `_searchRowsPlain` that now refuses the
+      // prominent rows outright, which is why that case returns nothing
+      // rather than something accidental.
+      //
+      // Superseded-search semantics are unchanged across the wait:
+      // `search()`'s own generation check still turns a superseded call
+      // into `[]`, and nothing here introduces a rejection path
+      // (`_mainReadyPromise` settles, win or lose). `options.signal` is
+      // re-checked after the wait for the same reason every other rung
+      // checks it.
+      if (!this._mainReady && this._mainReadyPromise) {
+        await this._mainReadyPromise;
+        options.signal?.throwIfAborted();
+        if (this._mainReady) return this._runSearch(prefix, options);
+      }
       const extra = await this._addressLadder(queryNorm, options, limit);
       if (extra.length > 0) return extra;
     }
