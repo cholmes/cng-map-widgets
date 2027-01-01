@@ -1,4 +1,15 @@
 #!/usr/bin/env node
+// HISTORICAL (2027-01-01). Candidates A (the `cng-pqidx/1.0` planning
+// sidecar) and C1 (the `cng-gazvocab/1.0` vocabulary sidecar) were measured
+// and then REMOVED from the client by owner decision: `@cngeo/geocoder-core`
+// no longer discovers or reads either declaration. This script still runs --
+// it calls nothing that was removed, only `tools/make-parquet-index.mjs`
+// (which stays, and serves extract-core's pqidx consumers) -- but the
+// collections it writes now declare fields no client acts on, so a
+// `measure.mjs` run against one measures the plain footer path. Kept for
+// reproduction of the documents RESULTS.md's measurements were taken
+// against; not a live build step.
+//
 // Task 10 -- candidate A: build a real `cng-pqidx/1.0` planning sidecar for
 // each live catalog's gazetteer-index parquet, and an amended LOCAL copy of
 // that catalog's manifest/collection that declares it (the parquet href

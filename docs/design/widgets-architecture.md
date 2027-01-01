@@ -4494,41 +4494,6 @@ builder; this section is the interface it must satisfy. Two artifacts: a
 > tests); using it to fix truncated ranking does not. Treat it as an
 > internal seam, not a feature to turn on.
 >
-> **(7) `vocabulary`** — `{ url }` to a `cng-gazvocab/1.0` sidecar: the
-> distinct first tokens of the index's own `name_norm` column, each
-> carrying the row-group span it was first seen in. A STAC Collection
-> declares it with an asset tagged `roles: ['gazetteer-vocabulary']`; a
-> legacy manifest, directly on `vocabulary.url`. `geocoder-core` fetches it
-> lazily — at most once per `Geocoder`, only from the fuzzy fallback's
-> null-resident-rows branch, which is reachable only on a range-mode
-> catalog with **no** `prominent_index` (where one exists, its eager,
-> in-memory scan always gets first refusal, by construction). It exists to
-> give such a catalog a typo/fuzzy correction at all: the resident fuzzy
-> scan never range-reads, so with no `prominent_index` to scan there was
-> previously no fallback whatsoever. Only the query's **first** token is
-> corrected — the one the sort orders by, and therefore the one a
-> correction can turn back into a prefix search — and a failed fetch or
-> parse is one `VOCABULARY_FAILED` warning, permanent for that session,
-> after which every exact query still answers.
->
-> **The value is per-catalog, not a property of the mechanism.** Measured
-> against the same three live catalogs, compared to both a no-fallback
-> control and the Task 14 prominent-subset baseline: on Bexar (one row per
-> address, no prominent index) it resolves **14/18 non-address typos
-> against the prominent baseline's 9/18** — a street-name correction the
-> resident scan misses outright — at roughly **1/5 the session-amortized
-> bytes** (0.24 MiB lazy vs. 1.28 MiB eager) and zero new cold-start race
-> (the eager prominent preload's own address-ladder race, fixed separately
-> below, cannot recur here because nothing is fetched until a typo needs
-> it). On St. Louis it **loses** to an already-near-perfect prominent
-> baseline (14/16 vs. 16/16), because its first-token-only rule gives back
-> exactly the two queries whose typo sits in a later token. On Overture the
-> vocabulary itself is **60.15 MiB — 30× over** a sane budget, and masked
-> regardless by the catalog's own live `prominent_index`, which this
-> mechanism is defined to never reach while one exists. Ships scoped to an
-> address/local gazetteer without a prominent index; not shipped as a
-> universal replacement for one.
->
 > **A related behavioral fix, not a manifest field.** Adding a
 > `prominent_index` to an address catalog exposed a real race:
 > `_searchRowsPlain` — which only the address retry ladder calls — used to

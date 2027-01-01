@@ -1829,7 +1829,6 @@ manifest.attribution;      // [{ text, license, url, share_alike }]  <- snake_ca
 | `index.footer_metadata_bytes` | no | **The thrift footer alone — this is what a hyparquet client should ask for.** |
 | `index.footer_bytes` | no | Footer **+ page index**. Larger; hyparquet never reads page-index bodies, so asking for this over-fetches. Used only as a fallback. |
 | `prominent_index` | no | A small eager-loaded strict row subset, same schema and sort. Enables two-wave search. Absence is a complete no-op. |
-| `vocabulary` | no | `{ url }` to a `cng-gazvocab/1.0` sidecar: the index's distinct first `name_norm` tokens, each with the row-group span it occupies. Fetched lazily — once per `Geocoder`, only on the first query the fuzzy fallback cannot answer from memory — and used **only on a catalog with no `prominent_index`**: where one exists, its resident scan always gets first refusal. A fetch or parse failure is `VOCABULARY_FAILED`, emitted once, after which typo correction is simply unavailable for that session; every exact query is unaffected. Measured per-catalog, not universally: on Bexar-shaped address catalogs it resolves typos a resident prominent scan misses (14/18 vs. 9/18 non-address typos) at about 1/5 the session-amortized bytes (0.24 MiB lazy vs. 1.28 MiB eager); on St. Louis it loses to an already-near-perfect prominent baseline (14/16 vs. 16/16); on a global, multilingual index (Overture) the vocabulary itself is 60 MiB — 30× over a sane budget — so it does not ship there regardless. Absence is a complete no-op. |
 | `boundaries[].level`, `.geometry_column`, `.full.url` | yes | |
 | `boundaries[].display.url` | no | The pre-simplified variant. A level without one falls back to `'full'` for every resolution mode. |
 | `boundaries[].feature_id_column` | no | The boundary file's join column. **`null` is legal** — CGAZ ADM0 has no `shapeID` column at all. |
@@ -1860,7 +1859,6 @@ onto the shape above, so nothing downstream knows the difference. The mapping:
 | `gazetteer:levels` | `levels` |
 | assets with `roles: ['gazetteer-boundaries']`, grouped by `gazetteer:level` | `boundaries[]` |
 | `license` + `providers[]` + `sci:citation` | `attribution[]` |
-| an asset with `roles: ['gazetteer-vocabulary']` | `vocabulary` |
 
 Five more are read when present, all **proposed** for that extension's v1.1.0
 and declared by nothing yet (Recipe 1b): `gazetteer:range_encoding`,

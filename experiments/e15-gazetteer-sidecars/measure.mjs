@@ -15,6 +15,14 @@
 // Method, inherited from e14 (see this directory's README):
 //   - medians of >= 3 runs; counts are the finding, times are a range;
 //   - a HEAD request transfers 0 bytes, whatever its content-length says;
+// NOTE (2027-01-01): candidates A (the `cng-pqidx/1.0` planning sidecar) and
+// C1 (the `cng-gazvocab/1.0` vocabulary sidecar) were measured with this
+// harness and then REMOVED from the client by owner decision -- the client no
+// longer reads either declaration, and this script no longer records
+// `planningSource`. The measurements stand in RESULTS.md and out/*.jsonl; a
+// re-run against a sidecar-declaring collection now measures the plain footer
+// path. Everything else here is unchanged and still live.
+//
 //   - `depth` is the longest chain of sequentially dependent requests, which
 //     is the latency a user feels on a range-read path: request A is treated
 //     as a dependency of B when A's body-end precedes B's start, and `depth`
@@ -184,12 +192,6 @@ const round = (n) => Math.round(n);
 const num = (v) => (typeof v === 'bigint' ? Number(v) : v);
 
 // --- The client --------------------------------------------------------------
-// Task 10 (candidate A): record which planning path a load actually used
-// (`geocoder.info.planningSource`, task 9) and any `PLANNING_INDEX_FAILED`
-// warning it emitted -- so a run against a sidecar-declaring document can be
-// told apart from one that silently fell back to the footer, and the
-// fallback-demo scenario (a 404'd sidecar) has something to assert on beyond
-// "it still answered".
 function makeGeocoder() {
   const g = new Geocoder({
     indexUrl,
@@ -204,10 +206,6 @@ function makeGeocoder() {
         return openBoundaryFile(url, ...rest);
       },
     },
-  });
-  g.__planningWarnings = [];
-  g.on('warning', (w) => {
-    if (w?.code === 'PLANNING_INDEX_FAILED') g.__planningWarnings.push({ reason: w.reason, message: w.message });
   });
   return g;
 }
@@ -287,8 +285,6 @@ async function measureQuery(q, searchOptions, how = {}) {
       loadMs,
       searchMs,
       strategy,
-      planningSource: geocoder.info?.planningSource ?? null,
-      planningWarnings: [...(geocoder.__planningWarnings ?? [])],
       rowsReturned: results.length,
       topIds: results.map((r) => r.featureId ?? null),
       names: results.map((r) => r.name),
@@ -296,7 +292,7 @@ async function measureQuery(q, searchOptions, how = {}) {
       // Task 13: which rows are an EXACT match (`rank.matchClass === 'exact'`)
       // -- `selectCandidateGroups` rule (b) keeps every exact-match group
       // unconditionally, however many, so the "no lost exact match" gate
-      // checks this set survives truncation/the sidecar unchanged.
+      // checks this set survives truncation unchanged.
       matchClasses: results.map((r) => r.rank?.matchClass ?? null),
       truncated,
       groundTruthTop5,
@@ -497,12 +493,6 @@ for (let i = 0; i < queries.length; i++) {
     // sequence. A warm session total must add these, not drop them.
     opened: ok.every((s) => s.opened),
     strategy: first.strategy,
-    // Task 10 (candidate A): which path the load actually used, and any
-    // `PLANNING_INDEX_FAILED` warning along the way -- `first`'s, since a
-    // handle's planning path is fixed for the life of the load, not
-    // re-decided per run.
-    planningSource: first.planningSource,
-    planningWarnings: first.planningWarnings,
     // Task 13 (candidate B): did this query's candidate row groups exceed
     // the range path's cap -- and, only when it did and `--ground-truth`
     // was passed, the uncapped top-5 that cap left out of consideration.
@@ -532,7 +522,6 @@ const summary = {
   hits: scored.filter((l) => l.hit).length,
   identityVaried: scored.filter((l) => l.identity === 'varied').length,
   strategy: scored[0]?.strategy ?? null,
-  planningSource: scored[0]?.planningSource ?? null,
   medianRequests: scored.length ? median(scored.map((l) => l.requests)) : null,
   medianBytes: scored.length ? median(scored.map((l) => l.bytes)) : null,
   medianDepth: scored.length ? median(scored.map((l) => l.depth)) : null,

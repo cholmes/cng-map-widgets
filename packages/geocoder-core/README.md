@@ -249,10 +249,8 @@ measured — see the design doc's 2026-11-13 amendment for the
 target/noise table); survivors order by similarity then the normal
 comparator, so the population promotion still puts Brooklyn-the-borough
 above closer-spelled hamlets. In range mode the scan covers the
-**prominent index only — the fallback never issues range reads directly** —
-and an index without a `prominent_index` falls back to the vocabulary
-sidecar below, when the catalog declares one; otherwise it skips the
-fallback entirely. The scan chunks and
+**prominent index only — the fallback never issues range reads** — and an
+index without a `prominent_index` skips it entirely. The scan chunks and
 yields every ~16K rows (52K-row geoBoundaries: 11–23 ms total, off the
 critical path by definition — it only runs when there was nothing to
 show). Adapted from [Development Seed's
