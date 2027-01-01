@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { setHyparquetModules, Geocoder } from '../../packages/geocoder-core/src/index.js';
 import { openBoundaryFile } from '../../packages/geocoder-core/src/geometry-resolver.js';
+import { depthOf } from './depth.mjs';
 
 setHyparquetModules({ hyparquet, compressors });
 
@@ -58,6 +59,12 @@ if (!catalog || !scenario) {
 }
 if (!SCENARIOS.includes(scenario)) {
   console.error(`--scenario must be one of ${SCENARIOS.join(', ')}`);
+  process.exit(2);
+}
+// A harness that measures nothing must not exit 0: `--runs 0` ran the loop
+// zero times and reported every query as `{ error: 'no samples' }`.
+if (!Number.isInteger(runs) || runs < 1) {
+  console.error(`--runs must be an integer >= 1 (got ${JSON.stringify(flag('runs'))})`);
   process.exit(2);
 }
 const corpus = JSON.parse(readFileSync(join(HERE, 'corpora', `${catalog}.json`), 'utf8'));
@@ -102,24 +109,6 @@ globalThis.fetch = async (input, init) => {
   return response;
 };
 
-/**
- * Longest chain of sequentially dependent requests. A is a dependency of B
- * when A's body finished before B started; `depth` is the longest such chain,
- * so N requests issued in parallel are depth 1 and a manifest -> footer ->
- * row-group ladder is depth 3.
- * @param {typeof log} entries
- */
-function depthOf(entries) {
-  const sorted = [...entries].sort((a, b) => a.start - b.start);
-  const best = sorted.map(() => 1);
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = 0; j < i; j++) {
-      if (sorted[j].end <= sorted[i].start) best[i] = Math.max(best[i], best[j] + 1);
-    }
-  }
-  return best.length ? Math.max(...best) : 0;
-}
-
 /** @param {typeof log} entries */
 const wire = (entries) => ({
   requests: entries.length,
@@ -138,19 +127,34 @@ const wire = (entries) => ({
 const boundaryUrls = new Set();
 const isBoundary = (e) => boundaryUrls.has(e.url);
 const answerPath = (p) => log.filter((e) => e.phase === p && !isBoundary(e));
+// A request that is NOT a boundary read and arrived after `search()` resolved:
+// the main index's own background load continuing after `load()` resolved on
+// the prominent wave is the one that happens in practice -- the same
+// mechanism behind the identity finding. It is work the query caused but did
+// not wait for, so it is neither answer path nor prefetch, and it gets a
+// bucket of its own rather than vanishing.
+const trailingOther = () => log.filter((e) => e.phase === 'trailing' && !isBoundary(e));
 
 // The prefetch outlives the 250 ms drain below (its ranged footer read follows
 // a HEAD that takes longer than that), so a per-QUERY prefetch figure is only
-// what was observed inside that query's window. The run TOTAL is exact --
-// nothing leaves the run -- so the summary reports it per query instead.
+// what was observed inside that query's window; the summary reports a
+// per-query average over the run instead. That average is NEAR-exact, not
+// exact, and it UNDERCOUNTS: `log = []` at the top of the next query orphans
+// any entry still in flight (it is summed as the 0 bytes it had at the time),
+// and whatever the last query's prefetch starts after the final drain is
+// never logged at all. The measured spread across scenarios of the same
+// catalog -- 6.25 / 6.08 / 6.64 MiB on Overture -- is that undercount, not
+// a per-load constant that moves.
 let boundaryTotal = { requests: 0, bytes: 0 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Wait until nothing new has been requested for `quietMs`, so a closed
- * geocoder's trailing prefetch cannot be charged to the NEXT query. Anything
- * it issues in the meantime is tagged `'trailing'` and still counted against
- * the query that scheduled it.
+ * geocoder's trailing prefetch is not charged to the NEXT query. Anything it
+ * issues in the meantime is tagged `'trailing'` and counted against the query
+ * that scheduled it -- as `prefetch` if it is a boundary read, as
+ * `trailingOther` if it is not. What starts AFTER the drain gives up is not
+ * logged at all (see `boundaryTotal` above).
  */
 async function drain(quietMs = 250, maxMs = 5000) {
   const until = now() + maxMs;
@@ -188,22 +192,35 @@ function makeGeocoder() {
 }
 
 /**
- * One query, measured. `geocoder` null means cold: a fresh instance, whose
- * `load()` is part of what the query cost. Otherwise warm: the instance is
- * already loaded and only `search()` is on the clock.
+ * One query, measured.
+ *
+ * `existing` null means this query opens its own `Geocoder`, and that
+ * `load()` runs INSIDE the measured window -- which is true of every cold
+ * query and of the FIRST keystroke of a `--warm` sequence. A warm sequence's
+ * load is therefore charged to its first keystroke rather than excluded: a
+ * session total that hides the load it needed is not a session total.
+ * `keepOpen` is what tells a warm sequence's instance not to be closed after.
+ *
+ * @param {string} q
+ * @param {object} searchOptions
+ * @param {{ existing?: Geocoder|null, keepOpen?: boolean, onOpen?: (g: Geocoder) => void }} [how]
  */
-async function measureQuery(q, searchOptions, geocoder) {
+async function measureQuery(q, searchOptions, how = {}) {
+  const { existing = null, keepOpen = false, onOpen } = how;
   log = [];
   logging = true;
-  const cold = !geocoder;
+  let geocoder = existing;
+  const opened = !existing;
+  const closeAfter = opened && !keepOpen;
   let loadMs = 0;
   const t0 = now();
   try {
-    if (cold) {
+    if (opened) {
       geocoder = makeGeocoder();
       phase = 'load';
       await geocoder.load();
       loadMs = now() - t0;
+      onOpen?.(geocoder);
     }
     phase = 'search';
     const tSearch = now();
@@ -213,7 +230,7 @@ async function measureQuery(q, searchOptions, geocoder) {
     const strategy = geocoder.info?.strategy ?? null;
     // Close first, then drain: the trailing prefetch belongs to this query.
     phase = 'trailing';
-    if (cold) geocoder.close();
+    if (closeAfter) geocoder.close();
     await drain();
     const answer = [...answerPath('load'), ...answerPath('search')];
     const boundary = log.filter(isBoundary);
@@ -233,11 +250,13 @@ async function measureQuery(q, searchOptions, geocoder) {
       total: wire(answer),
       phases: { load: wire(answerPath('load')), search: wire(answerPath('search')) },
       prefetch: wire(boundary),
+      trailingOther: wire(trailingOther()),
+      opened,
     };
   } finally {
     phase = 'idle';
     logging = false;
-    if (cold && geocoder && geocoder.state !== 'idle') geocoder.close();
+    if (closeAfter && geocoder && geocoder.state !== 'idle') geocoder.close();
   }
 }
 
@@ -303,23 +322,23 @@ for (let run = 0; run < runs; run++) {
     for (let i = 0; i < queries.length; i++) {
       const spec = queries[i];
       // `--warm` reuses one loaded instance per session sequence; every other
-      // scenario, and the default, is a fresh instance per query.
-      let geocoder = null;
+      // scenario, and the default, is a fresh instance per query. The
+      // instance is NOT pre-loaded here: `measureQuery` opens it inside the
+      // measured window, so a warm sequence's `load()` is charged to its
+      // first keystroke instead of disappearing from the session total.
+      /** @type {Parameters<typeof measureQuery>[2]} */
+      let how = {};
       if (warm) {
         if (scenario === 'session' && spec.session !== sharedSession) {
           shared?.close();
           shared = null;
           sharedSession = spec.session;
         }
-        if (!shared) {
-          shared = makeGeocoder();
-          await shared.load();
-        }
-        geocoder = shared;
+        how = { existing: shared, keepOpen: true, onOpen: (g) => { shared = g; } };
       }
       let sample;
       try {
-        sample = await measureQuery(spec.q, spec.options, geocoder);
+        sample = await measureQuery(spec.q, spec.options, how);
         sample.hit = spec.score(sample);
       } catch (err) {
         // A harness error is not a miss. Record it as itself.
@@ -372,12 +391,20 @@ for (let i = 0; i < queries.length; i++) {
     identity: ok.every((s) => idsOf(s) === idsOf(first)) ? 'stable' : 'varied',
     // Only when it varied: every distinct answer seen, so a later identity
     // assertion compares against the SET today's client returns rather than
-    // against one run of it.
+    // against one run of it. ONE array of PAIRED answers -- ids and names
+    // deduped together, never as two independent lists, because two distinct
+    // id lists can share a name list (Overture publishes eight places called
+    // San Francisco) and reading them as parallel arrays would silently
+    // mismatch them.
     ...(ok.every((s) => idsOf(s) === idsOf(first))
       ? {}
       : {
-          variants: [...new Set(ok.map(idsOf))].map((s) => JSON.parse(s)),
-          variantNames: [...new Set(ok.map((s) => JSON.stringify(s.names)))].map((s) => JSON.parse(s)),
+          variants: [...new Map(
+            ok.map((s) => [
+              `${idsOf(s)}\u0000${JSON.stringify(s.names)}`,
+              { ids: s.topIds.map(num), names: s.names },
+            ]),
+          ).values()],
         }),
     // Times are a RANGE, never a point.
     ms: round(median(ok.map((s) => s.ms))),
@@ -403,6 +430,18 @@ for (let i = 0; i < queries.length; i++) {
       requests: median(ok.map((s) => s.prefetch.requests)),
       bytes: median(ok.map((s) => s.prefetch.bytes)),
     },
+    // Work this query caused and did not wait for, that is NOT a boundary
+    // read -- the main index's background load continuing past a `load()`
+    // that resolved on the prominent wave. Its own bucket so it appears
+    // somewhere rather than in no total at all.
+    trailingOther: {
+      requests: median(ok.map((s) => s.trailingOther.requests)),
+      bytes: median(ok.map((s) => s.trailingOther.bytes)),
+    },
+    // True when THIS query opened the Geocoder, i.e. its `phases.load` is a
+    // real load: every cold query, and the first keystroke of a warm
+    // sequence. A warm session total must add these, not drop them.
+    opened: ok.every((s) => s.opened),
     strategy: first.strategy,
     runs: ok.length,
     ...(spec.session !== undefined ? { session: spec.session, step: spec.step, last: spec.last } : {}),
@@ -432,14 +471,21 @@ const summary = {
   medianBytes: scored.length ? median(scored.map((l) => l.bytes)) : null,
   medianDepth: scored.length ? median(scored.map((l) => l.depth)) : null,
   medianMs: scored.length ? round(median(scored.map((l) => l.ms))) : null,
-  // Exact over the whole run (nothing leaves it), reported per query because
-  // a background prefetch cannot be pinned to the query it overlapped.
-  boundaryPrefetchPerQuery: {
+  // NEAR-exact and an UNDERCOUNT, not exact: a read still in flight when the
+  // next query resets the log is summed at the bytes it had then, and what
+  // the last query's prefetch starts after the final drain is never logged.
+  // Reported per query because a background prefetch cannot be pinned to the
+  // query it overlapped.
+  boundaryPrefetchPerQueryApprox: {
     requests: round((boundaryTotal.requests / Math.max(1, queries.length * runs)) * 10) / 10,
     bytes: round(boundaryTotal.bytes / Math.max(1, queries.length * runs)),
   },
+  // How many of these queries opened a Geocoder, so a reader of the totals
+  // below can see whether they include loads and how many.
+  openedQueries: scored.filter((l) => l.opened).length,
   totalRequests: scored.reduce((n, l) => n + l.requests, 0),
   totalBytes: scored.reduce((n, l) => n + l.bytes, 0),
+  totalMs: scored.reduce((n, l) => n + l.ms, 0),
 };
 console.log(JSON.stringify(summary));
 console.error(
@@ -450,4 +496,12 @@ console.error(
 
 if (outFile) {
   appendFileSync(outFile, [...lines, summary].map((l) => JSON.stringify(l)).join('\n') + '\n');
+}
+
+// An instrument that measured nothing must say so in its exit code -- an
+// unreachable catalog is caught per query, so without this the whole run
+// reports `{ error: … }` on every line and still exits 0.
+if (summary.errors && summary.errors === summary.queries) {
+  console.error(`every query failed (${summary.errors}); nothing was measured`);
+  process.exit(1);
 }

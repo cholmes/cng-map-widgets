@@ -65,9 +65,30 @@ they have none; Overture pays ~20 requests and ~6.2 MiB per cold load for it,
 geoBoundaries ~12 requests and ~0.9 MiB. Any later comparison must keep the
 same split.
 
+Those two columns are **near-exact and an undercount**, not exact
+(`boundaryPrefetchPerQueryApprox` in the output says so). A prefetch read
+still in flight when the next query resets the log is summed at the bytes it
+had reached, and whatever the final query's prefetch starts after the last
+drain is never logged at all. The 6.25 / 6.08 / 6.64 MiB spread across three
+Overture scenarios is that undercount moving, not a per-load constant that
+varies by scenario.
+
+A third bucket, `trailingOther`, holds requests that are **not** boundary
+reads and arrived after `search()` resolved — in practice the main index's
+own background load continuing past a `load()` that resolved on the prominent
+wave, which is the same mechanism behind the identity finding below. It is
+work a query caused but did not wait for. Measured on the warm session
+re-run: Overture 46 requests / 13.62 MiB across 36 keystrokes, St. Louis 12 /
+0.47 MiB, Bexar 8 / 0.20 MiB, geoBoundaries none. **The cold matrix predates
+this bucket**, so for the cold rows that traffic is simply unaccounted rather
+than attributed anywhere; it is not inside their `requests`/`bytes`.
+
 ## Baseline (unmodified client)
 
-Medians of 3 runs over every query in the scenario. `hit` is scored against
+Medians of 3 runs over every query in the scenario. `hit` is the **conjunction
+over all three runs** — a query counts as a hit only if every run found the
+expected row — which is why a threshold-straddling fuzzy case can score a miss
+here and a hit in a single-run check. `hit` is scored against
 what Task 1 verified: an `expectTopIds` that comes back (`prefix`), the
 expected name inside `withinTop` (`truncation`), the expected name anywhere in
 the top 8 (`typo`, `address`), a non-empty answer (`session`, and the
@@ -79,21 +100,21 @@ the top 8 (`typo`, `address`), a non-empty answer (`session`, and the
 | `overture` | truncation | cold | 20 | 9/20 | 5 | 15.45 | 4 | 3258 | 1429–5376 | range | 19.9 | 6.08 |
 | `overture` | typo | cold | 26 | 19/26 | 5 | 15.44 | 4 | 2765 | 1438–5384 | range | 19.9 | 6.64 |
 | `overture` | session | cold | 36 | 36/36 | 5 | 15.44 | 4 | 2876 | 1447–5717 | range | 19.9 | 6.19 |
-| `overture` | session | **warm** | 36 | 36/36 | 1 | 0.46 | 1 | 880 | 13–1911 | range | 2.8 | 1.05 |
+| `overture` | session | **warm** | 36 | 36/36 | 1 | 0.48 | 1 | 1286 | 13–6116 | range | 2.8 | 1.05 |
 | `stlouis` | prefix | cold | 16 | 16/16 | 4 | 0.38 | 4 | 2561 | 1030–4230 | range | 0 | 0.00 |
 | `stlouis` | typo | cold | 23 | 11/23 | 13 | 2.20 | **13** | 12264 | 1101–31880 | range | 0 | 0.00 |
 | `stlouis` | address | cold | 11 | 11/11 | 4 | 0.37 | 4 | 3742 | 2576–9429 | range | 0 | 0.00 |
 | `stlouis` | session | cold | 32 | 32/32 | 4 | 0.38 | 4 | 2969 | 1082–4166 | range | 0 | 0.00 |
-| `stlouis` | session | **warm** | 32 | 32/32 | 1 | 0.21 | 1 | 1143 | 227–1938 | range | 0 | 0.00 |
+| `stlouis` | session | **warm** | 32 | 32/32 | 1 | 0.21 | 1 | 1129 | 224–4434 | range | 0 | 0.00 |
 | `bexar` | prefix | cold | 18 | 18/18 | 4 | 0.33 | 4 | 3334 | 1404–4440 | range | 0 | 0.00 |
 | `bexar` | typo | cold | 25 | 9/25 | 23 | 2.54 | **23** | 14945 | 1881–42089 | range | 0 | 0.00 |
 | `bexar` | address | cold | 8 | 8/8 | 4 | 0.31 | 4 | 3302 | 2376–4444 | range | 0 | 0.00 |
 | `bexar` | session | cold | 33 | 33/33 | 4 | 0.33 | 4 | 3220 | 1737–4750 | range | 0 | 0.00 |
-| `bexar` | session | **warm** | 33 | 33/33 | 1 | 0.12 | 1 | 950 | 218–1411 | range | 0 | 0.00 |
+| `bexar` | session | **warm** | 33 | 33/33 | 1 | 0.12 | 1 | 998 | 226–4266 | range | 0 | 0.00 |
 | `geoboundaries` | prefix | cold | 38 | 38/38 | 2 | 3.73 | 2 | 2283 | 863–3206 | full | 12 | 0.86 |
 | `geoboundaries` | typo | cold | 30 | 28/30 | 2 | 3.73 | 2 | 2209 | 791–3500 | full | 11.9 | 0.91 |
 | `geoboundaries` | session | cold | 27 | 27/27 | 2 | 3.73 | 2 | 2323 | 837–3461 | full | 12 | 0.91 |
-| `geoboundaries` | session | **warm** | 27 | 27/27 | 0 | 0.00 | 0 | 0 | 0–20 | full | 1.8 | 0.06 |
+| `geoboundaries` | session | **warm** | 27 | 27/27 | 0 | 0.00 | 0 | 0 | 0–3272 | full | 1.8 | 0.05 |
 
 Both sanity expectations hold: Overture's cold prefix query is **depth 3–4**
 (3 at the median, 4 once a range read is needed), and geoBoundaries reports
@@ -161,30 +182,52 @@ All 8 Bexar addresses answer on the plain prefix at 4 requests / depth 4 /
 2550–4097 ms — the expected consequence of one row per address rather than a
 range to interpolate inside.
 
-### A warm instance is 3–12× cheaper, and nothing today reuses one
+### A warm instance is 1.4–6.8× cheaper, and nothing today reuses one
 
 The `session` scenario typed one search box one keystroke at a time. Cold is
-a fresh `Geocoder` per keystroke (the harness default); warm reuses one per
-sequence, which is what a real search box does.
+a fresh `Geocoder` per keystroke (the harness default, and a defined
+baseline rather than a realistic one); warm reuses one instance per sequence,
+which is what a real search box does.
 
-| catalog | mode | keystrokes | requests | bytes (MiB) | depth/keystroke | total ms |
-|---|---|---|---|---|---|---|
-| `overture` | cold | 36 | 229 | 577.69 | 4 | 108 208 |
-| `overture` | warm | 36 | 134 | **60.95** | 1 | 30 279 |
-| `stlouis` | cold | 32 | 174 | 19.10 | 4 | 94 052 |
-| `stlouis` | warm | 32 | 71 | 12.38 | 1 | 29 111 |
-| `bexar` | cold | 33 | 173 | 14.32 | 4 | 105 966 |
-| `bexar` | warm | 33 | 64 | 6.78 | 1 | 23 618 |
-| `geoboundaries` | cold | 27 | 54 | 100.71 | 2 | 60 450 |
-| `geoboundaries` | warm | 27 | **0** | **0.00** | 0 | **59** |
+**These are whole-session totals, loads included.** An earlier draft of this
+file reported the warm rows without the shared `load()` each sequence needs —
+it ran outside the measured window — which understated Overture's warm
+session by ~76 MiB and claimed geoBoundaries' 27 warm keystrokes "cost
+nothing at all" when they cost four loads. `measureQuery` now opens a warm
+sequence's instance *inside* the window and charges it to that sequence's
+first keystroke, and the warm rows below are a re-measurement (2027-01-01
+01:56–02:05, `out/today-warm.jsonl`). The cold rows are unchanged — a cold
+query always logged its own load — and come from the original matrix.
+`opened` on each line, and `openedQueries` on each summary, say how many
+loads a total contains.
 
-geoBoundaries warm is the cleanest statement of the shape: once the 3.73 MiB
-is in memory, 27 keystrokes cost **nothing at all** — zero requests, 59 ms for
-the lot. Read the cold column as "what a page pays if it builds a `Geocoder`
-per query", not as a realistic session; the warm column is the realistic one,
-and the gap between them is not something a sidecar can close.
+| catalog | mode | keystrokes | loads | requests | bytes (MiB) | depth/keystroke | total ms |
+|---|---|---|---|---|---|---|---|
+| `overture` | cold | 36 | 36 | 229 | 577.69 | 4 | 108 208 |
+| `overture` | warm | 36 | **5** | 165 | **136.96** | 1 | 52 323 |
+| `stlouis` | cold | 32 | 32 | 174 | 19.10 | 4 | 94 052 |
+| `stlouis` | warm | 32 | **4** | 85 | 12.35 | 1 | 39 391 |
+| `bexar` | cold | 33 | 33 | 173 | 14.32 | 4 | 105 966 |
+| `bexar` | warm | 33 | **4** | 79 | 7.41 | 1 | 33 802 |
+| `geoboundaries` | cold | 27 | 27 | 54 | 100.71 | 2 | 60 450 |
+| `geoboundaries` | warm | 27 | **4** | 8 | 14.92 | 0 | 10 501 |
 
-One number in the warm column is not what it looks like: a 2-character
+So reuse is worth **1.5–6.8× on bytes** (Overture 4.2×, St. Louis 1.5×,
+Bexar 1.9×, geoBoundaries 6.8×) and 1.4–6.8× on requests (1.4×, 2.0×, 2.2×,
+6.8× in the same order) — real, and a good deal less than the 3–12× the
+uncorrected numbers implied. The honest reading
+of geoBoundaries' warm row is the clearest: 27 keystrokes over four
+sequences cost **four loads and nothing else** — 8 requests, 14.92 MiB, and
+every keystroke *between* loads free (0 requests, 0 ms at the median). That
+is the shape a sidecar cannot improve, because the cost is one whole-file
+download per session, not per query.
+
+The per-keystroke warm rows in the baseline table above are *search-phase*
+figures for the 32 of 36 keystrokes that did not open anything — which is why
+their medians are 1 request and their `ms` range now reaches 6 s: the one
+keystroke carrying its sequence's load is in that range too.
+
+One number in the warm column is still not what it looks like: a 2-character
 keystroke is expensive even warm. Overture's `ca` cost **26 requests, 25.4
 MiB and depth 8** — a short prefix misses the prominent subset and falls
 through to range reads of many candidate row groups, where a finished name
@@ -251,8 +294,13 @@ what varies is the *rest* of the list and its order, not the answer.
 
 A focused 3-run re-measurement of the two worst scenarios (Overture `prefix`
 and St. Louis `session`, 57 queries, `out/identity.jsonl`, with
-`measure.mjs` now recording `variants`/`variantNames` — every distinct
-answer seen — on any query whose identity varied) says how deep it reaches.
+`measure.mjs` now recording `variants` — every distinct answer seen, as one
+array of PAIRED `{ ids, names }` rather than two independently deduped lists,
+because Overture publishes eight places called San Francisco and two distinct
+id lists can share a name list) says how deep it reaches. (`out/identity.jsonl`
+itself was recorded just before that shape change, with the two independently
+deduped arrays; the counts below were read off it and are unaffected — the
+pairing fix changes how the answers are written down, not which were seen.)
 18 of those 57 varied, and:
 
 - **rank 1 was identical across runs in 13 of 18** — so usually it is the
@@ -278,6 +326,9 @@ run of every `prefix` query.
 ```
 measure.mjs          the harness
 RESULTS.md           this
-out/today.jsonl      515 lines: the matrix above (gitignored, regenerate to re-check)
+depth.mjs            `depthOf`, the request-chain metric, on its own so it can be tested
+depth.test.mjs       its offline unit tests (`npm test` runs them; 10 cases)
+out/today.jsonl      515 lines: the cold matrix above (gitignored, regenerate to re-check)
+out/today-warm.jsonl the corrected warm session re-run (gitignored)
 out/identity.jsonl   the identity re-measurement (gitignored)
 ```
