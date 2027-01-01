@@ -356,3 +356,72 @@ test('no prominent index: a range-mode address query is unchanged (no wait, no n
   const [hit] = await geocoder.search('2108 Blair Ave');
   assert.equal(hit.name, '2108 Blair Ave, St. Louis, MO 63106');
 });
+
+test('review finding I1: keystrokes superseded during the open window do not each re-run the whole query when the gate opens', async () => {
+  // `search()` does not cancel a superseded call -- it bumps
+  // `_searchGeneration` and discards the result -- which is free only while
+  // a superseded call is cheap. The cold-address wait makes them expensive
+  // AND synchronises them: every keystroke typed inside the 1-2s open
+  // window parks on the same `_mainReadyPromise`, so without a generation
+  // check every one of them recurses into a full range search at the
+  // instant the gate opens. This pins that only the LIVE generation does.
+  //
+  // The re-entry count is what is asserted, not the read count: these
+  // fixtures have a single row group, and the handle\'s own `groupCache`
+  // makes the 2nd..12th re-run of the SAME prefix family read nothing
+  // again. That is exactly the partial absorption the finding describes
+  // ("the first keystrokes\' candidate groups barely overlap the last\'s"),
+  // so counting reads here would measure the fixture\'s narrowness rather
+  // than the fix.
+  const addressRows = [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')];
+  const { gate, release } = makeGate();
+  const geocoder = makeGeocoder({
+    addressRows,
+    prominentRows: [rowFor('St. Louis', { level: 1, class: 'city', feature_id: 'STL' })],
+    gate,
+  });
+
+  await geocoder.load();
+  assert.equal(geocoder._mainReady, false, 'the main index must still be loading -- that is the window under test');
+
+  // Count every entry into the query path, the recursion included.
+  let runs = 0;
+  const realRunSearch = geocoder._runSearch.bind(geocoder);
+  geocoder._runSearch = (prefix, options) => {
+    runs++;
+    return realRunSearch(prefix, options);
+  };
+
+  // Eleven keystrokes of `2108 Blair Ave`, every one a numbered address
+  // query (so the house-number gate sends each straight to the wait with no
+  // fuzzy pre-empt), all issued inside the window. Only the last is still
+  // current when the gate opens.
+  //
+  // They are spaced by a tick, because that is what typing is: issued in
+  // one synchronous burst, `search()`'s own post-`load()` generation check
+  // turns all but the last into `[]` before any of them reaches
+  // `_runSearch`, and there is no herd to gather. A keystroke that gets as
+  // far as the wait and is superseded THERE is the case this fix is for.
+  const typed = '2108 Blair Ave';
+  const pending = [];
+  for (let n = 4; n <= typed.length; n++) {
+    pending.push(geocoder.search(typed.slice(0, n)));
+    await delay(1);
+  }
+  assert.equal(pending.length, 11);
+  assert.equal(runs, 11, 'each keystroke enters the query path exactly once before the gate opens');
+
+  release();
+  const settled = await Promise.all(pending);
+
+  // Every superseded query resolved to `[]` -- never a rejection, which is
+  // the documented contract the generation check must not break.
+  for (let i = 0; i < settled.length - 1; i++) {
+    assert.deepEqual(settled[i], [], `superseded query ${i} did not resolve to []`);
+  }
+  assert.equal(settled.at(-1)[0].name, '2108 Blair Ave, St. Louis, MO 63106', 'the live query still answers');
+  assert.equal(settled.at(-1)[0].rank.matchStage, 'interpolated');
+
+  // ONE re-run, by the live generation. Without the check it is eleven.
+  assert.equal(runs, 12, `${runs - 11} of 11 superseded queries re-ran the whole search after the gate opened`);
+});

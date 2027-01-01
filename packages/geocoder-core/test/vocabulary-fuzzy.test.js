@@ -352,6 +352,8 @@ function makeGatedVocabGeocoder(tokens = ['brooklyn']) {
   let fetches = 0;
   let started = 0;
   let signalled = 0;
+  /** Every `init.signal` the fake fetch was handed, for identity assertions. */
+  const signals = [];
   const vocabGate = new Promise((resolve) => {
     releaseVocab = resolve;
   });
@@ -364,7 +366,10 @@ function makeGatedVocabGeocoder(tokens = ['brooklyn']) {
     // shape. A fake that ignored the signal would pass either way.
     fetch: async (url, init) => {
       fetches++;
-      if (init?.signal) signalled++;
+      if (init?.signal) {
+        signalled++;
+        signals.push(init.signal);
+      }
       started++;
       const aborted = init?.signal
         ? new Promise((_, reject) => {
@@ -397,7 +402,7 @@ function makeGatedVocabGeocoder(tokens = ['brooklyn']) {
       openRangeIndex: async () => handle,
     },
   });
-  return { geocoder, release: () => releaseVocab(), counts: () => ({ fetches, started, signalled }) };
+  return { geocoder, release: () => releaseVocab(), counts: () => ({ fetches, started, signalled, signals }) };
 }
 
 test('concurrent fuzzy queries share ONE vocabulary fetch', async () => {
@@ -425,8 +430,9 @@ test("one caller's abort during the shared fetch does not reject another caller'
   // the FIRST caller's `AbortSignal` baked in, so one keystroke's
   // controller could reject a different, live keystroke's search --
   // reachable from ordinary one-controller-per-keystroke typeahead. The
-  // fetch now carries no signal at all; each caller's own
-  // `throwIfAborted()` is what makes an abort its own business.
+  // fetch carries the GEOCODER's own signal instead (review finding I4 --
+  // `close()` has to be able to abort it); each caller's own
+  // `throwIfAborted()` is still what makes an abort its own business.
   const { geocoder, release, counts } = makeGatedVocabGeocoder();
   await geocoder.load();
 
@@ -434,11 +440,18 @@ test("one caller's abort during the shared fetch does not reject another caller'
   const a = geocoder.search('brookln', { signal: controllerA.signal });
   await delay(5);
   assert.equal(counts().fetches, 1, 'the first caller never started the shared fetch');
-  assert.equal(counts().signalled, 0, 'the shared vocabulary fetch must carry no caller AbortSignal');
+  assert.ok(
+    counts().signals.every((signal) => signal !== controllerA.signal),
+    "the shared vocabulary fetch must not carry a CALLER's AbortSignal",
+  );
 
   const controllerB = new AbortController();
   const b = geocoder.search('brooklnn', { signal: controllerB.signal });
   await delay(5);
+  assert.ok(
+    counts().signals.every((signal) => signal !== controllerA.signal && signal !== controllerB.signal),
+    "the shared vocabulary fetch must not carry a CALLER's AbortSignal",
+  );
 
   controllerA.abort();
   release();
@@ -554,4 +567,62 @@ test('a STAC Collection declares the vocabulary as an asset role', async () => {
     'https://example.org/cat/collection.json',
   );
   assert.deepEqual(manifest.vocabulary, { url: 'https://example.org/cat/names.gazvocab.json' });
+});
+
+test('review finding I4: close() during an in-flight vocabulary fetch aborts it and clears the vocabulary state', async () => {
+  // `close()` is documented as "drops the in-memory index", and a
+  // vocabulary is in-memory index-derived state (0.24 MiB on Bexar, 1.5 MiB
+  // on St. Louis). Round 1 correctly removed the CALLER's signal from the
+  // shared fetch and put nothing in its place, which left it uncancellable
+  // by anything, `close()` included, resolving into `_vocab` afterwards.
+  const { geocoder, release, counts } = makeGatedVocabGeocoder();
+  await geocoder.load();
+
+  const pending = geocoder.search('brookln');
+  await delay(5);
+  assert.equal(counts().fetches, 1, 'the vocabulary fetch never started, so there is nothing to abort');
+  const [signal] = counts().signals;
+  assert.ok(signal, 'the shared vocabulary fetch carries no signal at all, so close() cannot abort it');
+  assert.equal(signal.aborted, false);
+
+  geocoder.close();
+  assert.equal(signal.aborted, true, 'close() did not abort the in-flight vocabulary fetch');
+
+  // The fields are cleared, and the abort is not a rejection anyone sees:
+  // the shared promise resolves `null` (the `AbortError` branch), so the
+  // search in flight settles to `[]` rather than rejecting.
+  assert.equal(geocoder._vocab, null);
+  assert.equal(geocoder._vocabUrl, null);
+  assert.equal(geocoder._vocabState, 'absent');
+  assert.equal(geocoder._vocabPromise, null);
+
+  release();
+  await assert.doesNotReject(async () => {
+    assert.deepEqual(await pending, []);
+  });
+
+  // And nothing the aborted load settled into wrote back over what
+  // `close()` set -- a `'unloaded'` state here with a null URL would send
+  // the next fuzzy query to fetch `null`.
+  await delay(5);
+  assert.equal(geocoder._vocabState, 'absent');
+  assert.equal(geocoder._vocab, null);
+  assert.equal(geocoder._vocabUrl, null);
+});
+
+test('review finding I4: close() after a vocabulary has loaded clears it', async () => {
+  const { geocoder, release } = makeGatedVocabGeocoder();
+  await geocoder.load();
+  const pending = geocoder.search('brookln');
+  release();
+  const results = await pending;
+  assert.equal(results[0].name, 'Brooklyn', 'the vocabulary path did not answer, so there is nothing resident to clear');
+  assert.equal(geocoder._vocabState, 'ready');
+  assert.ok(geocoder._vocab?.tokens.length > 0);
+
+  geocoder.close();
+  assert.equal(geocoder._vocab, null, 'close() left the vocabulary resident');
+  assert.equal(geocoder._vocabState, 'absent');
+  assert.equal(geocoder._vocabUrl, null);
+  assert.equal(geocoder._vocabAbort, null);
 });

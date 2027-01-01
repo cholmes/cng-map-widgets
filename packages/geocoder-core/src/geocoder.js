@@ -462,6 +462,11 @@ export class Geocoder {
     this._vocabState = 'absent';
     this._vocab = null;
     this._vocabPromise = null;
+    // The Geocoder's OWN abort handle for the shared vocabulary fetch --
+    // never a caller's (see `_loadVocabulary`). `close()` is the only
+    // thing that aborts it.
+    /** @type {AbortController | null} */
+    this._vocabAbort = null;
     this._fullLoadMaxBytes = options.fullLoadMaxBytes ?? 5_242_880;
     this._onVersionSkew = options.onVersionSkew ?? 'error';
 
@@ -1614,11 +1619,26 @@ export class Geocoder {
     // `[]`, and nothing here introduces a rejection path
     // (`_mainReadyPromise` settles, win or lose). `options.signal` is
     // re-checked after the wait for the same reason every rung checks it.
+    //
+    // **And the generation is re-checked before the re-run** (review
+    // finding I1). `search()` does not cancel a superseded call -- it
+    // bumps `_searchGeneration` and discards the result -- which is free
+    // while each superseded call is cheap. This wait makes them expensive
+    // AND synchronises them: every keystroke typed inside the 1-2s open
+    // window parks on the same `_mainReadyPromise`, so without this check
+    // all of them recurse into a full range search at the instant it
+    // resolves (`2108 Blair Ave` is ~12 of them, the short prefixes among
+    // them each up to the 24-group cap). Bailing returns the empty
+    // `results`, which `search()`'s own check turns into `[]` -- the
+    // documented "a superseded search resolves to `[]`, never rejects",
+    // unchanged -- and costs the still-current query nothing.
     if (this._addressesEnabled && results.length === 0 && !this._mainReady && this._mainReadyPromise) {
+      const generation = this._searchGeneration;
       const numbered = parseAddressQuery(queryNorm) !== null;
       const fast = numbered ? null : await this._fuzzyFallback(queryNorm, options, limit);
       if (fast?.length) return fast;
       await this._mainReadyPromise;
+      if (generation !== this._searchGeneration) return results; // superseded mid-wait: do not re-run
       options.signal?.throwIfAborted();
       if (this._mainReady) return this._runSearch(prefix, options);
       // The main index failed to load outright. Nothing below could read a
@@ -1699,9 +1719,13 @@ export class Geocoder {
    *
    * Concurrent callers share one in-flight fetch (`_vocabPromise`), so
    * "≤ 1 vocab fetch, amortized" holds across a burst of keystrokes as
-   * well as across a session. **It takes no `AbortSignal` for that exact
-   * reason** -- see the comment on the fetch itself -- and it never
-   * rejects, so no caller can be failed by another caller's cancellation.
+   * well as across a session. **It takes no CALLER's `AbortSignal` for
+   * that exact reason** -- see the comment on the fetch itself -- and it
+   * never rejects, so no caller can be failed by another caller's
+   * cancellation. It carries the Geocoder's own `AbortController`
+   * instead, which only `close()` aborts: the lifecycle of what this
+   * loads is the instance's, not any one query's, so the instance is the
+   * only thing entitled to cancel it.
    * @returns {Promise<{ tokens: readonly { name_norm: string, firstGroup: number, lastGroup: number }[] } | null>}
    */
   async _loadVocabulary() {
@@ -1710,6 +1734,14 @@ export class Geocoder {
     if (this._vocabPromise) return this._vocabPromise;
     const url = this._vocabUrl;
     this._vocabState = 'loading';
+    const abort = new AbortController();
+    this._vocabAbort = abort;
+    // "Is this load still the instance's current one?" `close()` clears
+    // `_vocabAbort`, so every state write below is skipped for a load that
+    // settles after a close -- without this, the `AbortError` branch would
+    // write `'unloaded'` back over the `'absent'` `close()` just set, and
+    // the next fuzzy query would try to fetch the `null` URL it cleared.
+    const current = () => this._vocabAbort === abort;
     this._vocabPromise = (async () => {
       try {
         // **Deliberately unsignalled** (review round 1, Important). This
@@ -1722,26 +1754,39 @@ export class Geocoder {
         // so no one caller gets to cancel it; each caller's own
         // `options.signal?.throwIfAborted()` right after the await is what
         // makes an abort that caller's business and nobody else's.
-        const res = await this._fetch(url, { cache: 'no-store' });
+        //
+        // The signal below is the GEOCODER's (review finding I4): round 1
+        // removed the caller's signal and put nothing in its place, which
+        // left the fetch uncancellable by anything, `close()` included.
+        // `close()` aborting its own controller lands in the `AbortError`
+        // branch below -- not latched, no warning, no cross-caller
+        // rejection -- which is exactly the semantics that branch was
+        // already written for.
+        const res = await this._fetch(url, { cache: 'no-store', signal: abort.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const doc = await res.json();
         const vocab = parseVocabulary(doc, this._manifest);
+        if (!current()) return null;
         this._vocab = vocab;
         this._vocabState = 'ready';
         return vocab;
       } catch (err) {
         if (err?.name === 'AbortError') {
-          // No signal of ours can produce this any more, but a
-          // host-supplied `fetch` with an abort of its own still can.
+          // `close()`'s abort produces this, and so can a host-supplied
+          // `fetch` with an abort of its own.
           // Not a failure of the sidecar, so it is not latched: leave the
           // state `'unloaded'` (the cleared `_vocabPromise` lets the next
           // query try again) and emit no warning. Resolved `null` rather
           // than re-thrown, for this method's whole reason to exist --
           // nothing awaiting a shared promise should be rejected by
-          // something that happened to another caller.
-          this._vocabState = 'unloaded';
+          // something that happened to another caller. `close()`'s own
+          // abort arrives here too, and wants exactly this treatment --
+          // except that it has already set the fields, so `current()` is
+          // false and the state write is skipped.
+          if (current()) this._vocabState = 'unloaded';
           return null;
         }
+        if (!current()) return null;
         this._vocab = null;
         this._vocabState = 'absent'; // permanent: one warning, never retried
         this._emitter.emit('warning', {
@@ -1753,6 +1798,7 @@ export class Geocoder {
         return null;
       } finally {
         this._vocabPromise = null;
+        if (this._vocabAbort === abort) this._vocabAbort = null;
       }
     })();
     return this._vocabPromise;
@@ -2743,6 +2789,22 @@ export class Geocoder {
     this._planningSource = undefined;
     this._planningStale = false;
     this._replanPromise = null;
+    // Candidate C's vocabulary is in-memory index-derived state -- 0.24 MiB
+    // on Bexar, 1.5 MiB on St. Louis, tens of MiB on an Overture-shaped
+    // catalog -- so `close()`'s documented "drops the in-memory index"
+    // covers it (review finding I4). Aborting first means an in-flight
+    // fetch cannot resolve into the fields this clears: the shared
+    // promise lands in `_loadVocabulary`'s `AbortError` branch, which
+    // resolves `null` without latching `'absent'` and without warning, so
+    // a later `load()` is free to try again. `_vocabState` goes back to
+    // `'absent'` rather than `'unloaded'` because `_doLoad` rewrites it
+    // from the next manifest, and until then there is no URL to load.
+    this._vocabAbort?.abort();
+    this._vocabAbort = null;
+    this._vocabPromise = null;
+    this._vocabUrl = null;
+    this._vocabState = 'absent';
+    this._vocab = null;
     this._setState('idle');
   }
 }
