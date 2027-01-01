@@ -20,6 +20,11 @@
     { "q": "forest park southeast", "expectTopIds": ["histdist-36"] },
     { "q": "washington avenue", "expectTopIds": ["histdist-28"] }
   ],
+  "truncation": [
+    { "q": "1", "expect": [] },
+    { "q": "2", "expect": [] },
+    { "q": "3", "expect": [] }
+  ],
   "typo": [
     { "q": "forst park", "expect": "Forest Park" },
     { "q": "foerst park", "expect": "Forest Park" },

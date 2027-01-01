@@ -25,7 +25,7 @@ import { compressors } from 'hyparquet-compressors';
 import { readFileSync, appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { setHyparquetModules, Geocoder } from '../../packages/geocoder-core/src/index.js';
+import { setHyparquetModules, Geocoder, searchRangeIndex } from '../../packages/geocoder-core/src/index.js';
 import { openBoundaryFile } from '../../packages/geocoder-core/src/geometry-resolver.js';
 import { depthOf } from './depth.mjs';
 
@@ -52,6 +52,16 @@ const runs = Number(flag('runs', 3));
 const label = flag('label', 'today');
 const outFile = flag('out');
 const warm = process.argv.includes('--warm');
+// Task 13 (candidate B measurement): for a query whose candidate row groups
+// exceeded the range path's cap (`results.truncated === true`), also compute
+// the UNCAPPED top-5 -- the ground truth a capped recall@5 is measured
+// against. Reuses the real loaded `Geocoder`'s own private `_rankAndFilter`
+// (same ranking code `search()` itself uses) fed an uncapped row set from
+// the public `searchRangeIndex` export (`maxGroups: Number.MAX_SAFE_INTEGER`,
+// so nothing is sliced) -- the only thing bypassed is the candidate-group
+// cap, never the ranking. Off by default: it issues extra, unlogged network
+// reads only a correctness oracle needs, never a cost measurement.
+const groundTruth = process.argv.includes('--ground-truth');
 
 if (!catalog || !scenario) {
   console.error('usage: measure.mjs --catalog <key> --scenario <name> [--url U] [--runs 3] [--label today] [--out F] [--warm]');
@@ -239,6 +249,29 @@ async function measureQuery(q, searchOptions, how = {}) {
     const searchMs = now() - tSearch;
     const ms = now() - t0; // before the drain below, which is the harness's own wait
     const strategy = geocoder.info?.strategy ?? null;
+    const truncated = results.truncated === true;
+    // Ground truth, BEFORE the geocoder might be closed below: the handle
+    // (`geocoder._range`) has to still be open. Computed with logging off,
+    // so its own reads never land in this query's `requests`/`bytes`/`depth`.
+    let groundTruthTop5 = null;
+    if (groundTruth && truncated && geocoder._range) {
+      const wasLogging = logging;
+      logging = false;
+      try {
+        const queryNorm = geocoder._normalize(q);
+        const allRows = await searchRangeIndex(geocoder._range, queryNorm, {
+          concurrency: 12,
+          maxGroups: Number.MAX_SAFE_INTEGER,
+        });
+        const gtLimit = geocoder._options.limit ?? 10;
+        const gtResults = geocoder._rankAndFilter(allRows, queryNorm, searchOptions, gtLimit);
+        groundTruthTop5 = gtResults.slice(0, 5).map((r) => r.featureId ?? null);
+      } catch (err) {
+        groundTruthTop5 = { error: `${err?.code ?? err?.name}: ${err?.message}` };
+      } finally {
+        logging = wasLogging;
+      }
+    }
     // Close first, then drain: the trailing prefetch belongs to this query.
     phase = 'trailing';
     if (closeAfter) geocoder.close();
@@ -260,6 +293,13 @@ async function measureQuery(q, searchOptions, how = {}) {
       topIds: results.map((r) => r.featureId ?? null),
       names: results.map((r) => r.name),
       matchStages: results.map((r) => r.rank?.matchStage ?? null),
+      // Task 13: which rows are an EXACT match (`rank.matchClass === 'exact'`)
+      // -- `selectCandidateGroups` rule (b) keeps every exact-match group
+      // unconditionally, however many, so the "no lost exact match" gate
+      // checks this set survives truncation/the sidecar unchanged.
+      matchClasses: results.map((r) => r.rank?.matchClass ?? null),
+      truncated,
+      groundTruthTop5,
       total: wire(answer),
       phases: { load: wire(answerPath('load')), search: wire(answerPath('search')) },
       prefetch: wire(boundary),
@@ -398,6 +438,7 @@ for (let i = 0; i < queries.length; i++) {
     rowsReturned: median(ok.map((s) => s.rowsReturned)),
     topIds: first.topIds.map(num),
     names: first.names,
+    matchClasses: first.matchClasses,
     hit: ok.every((s) => s.hit),
     // `topIds` identical across every run: the identity assertion later runs
     // compare against.
@@ -462,6 +503,11 @@ for (let i = 0; i < queries.length; i++) {
     // re-decided per run.
     planningSource: first.planningSource,
     planningWarnings: first.planningWarnings,
+    // Task 13 (candidate B): did this query's candidate row groups exceed
+    // the range path's cap -- and, only when it did and `--ground-truth`
+    // was passed, the uncapped top-5 that cap left out of consideration.
+    truncated: ok.some((s) => s.truncated),
+    ...(ok.some((s) => s.truncated) ? { groundTruthTop5: first.groundTruthTop5 ?? null } : {}),
     runs: ok.length,
     ...(spec.session !== undefined ? { session: spec.session, step: spec.step, last: spec.last } : {}),
     ...(scenario === 'address' ? { matchStage: first.matchStages[0] ?? null } : {}),

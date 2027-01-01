@@ -82,6 +82,22 @@ const CATALOGS = {
   },
 };
 
+// Task 13 (candidate B measurement): `--computed-stats`/`--computed-bbox`
+// (pqidx 1.1, task 12) per catalog. Overture's index has a `population`
+// column; St. Louis and Bexar do not (confirmed against each catalog's own
+// contract ∩ schema column list above) -- so only Overture gets a
+// `maxPopulation` bound, and all three get a `minLevel` (data-derived,
+// preferred over the footer's own `level` stats) and a `bbox` covering
+// (`derived: 'data'`) from the `bbox` struct column every manifest/STAC
+// gazetteer index already carries (the manifest contract's required `bbox`
+// column, read in `geocoder.js` as `row.bbox.xmin`/etc -- a plain struct,
+// not a list, so `--computed-bbox bbox` applies cleanly).
+const COMPUTED_STATS = {
+  overture: { stats: ['level', 'population'], bbox: 'bbox' },
+  stlouis: { stats: ['level'], bbox: 'bbox' },
+  bexar: { stats: ['level'], bbox: 'bbox' },
+};
+
 /**
  * `schema[0]` is the synthetic root; every real top-level column is a
  * subtree starting right after it. A struct (`bbox`, `geometry_ref`)
@@ -136,8 +152,8 @@ function resolveHref(docUrl, href) {
   return new URL(href, docUrl).href;
 }
 
-function runMakeIndex(parquetUrl, columns, outPath) {
-  const args = [MAKE_INDEX, parquetUrl, '--columns', columns.join(','), '--stats', 'name_norm,level', '--out', outPath];
+function runMakeIndex(parquetUrl, columns, outPath, extraArgs = []) {
+  const args = [MAKE_INDEX, parquetUrl, '--columns', columns.join(','), '--stats', 'name_norm,level', '--out', outPath, ...extraArgs];
   console.log(`$ node ${args.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ')}`);
   const output = execFileSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' });
   process.stdout.write(output);
@@ -158,33 +174,47 @@ function stringStatsWeight(sidecarPath) {
   return { totalBytes, minBytes, maxBytes, fraction: totalBytes ? (minBytes + maxBytes) / totalBytes : 0 };
 }
 
-async function buildOverture(cfg) {
+/**
+ * @param {object} cfg
+ * @param {{ suffix: string, extraArgs: string[] } | null} [variant] Task 13's
+ *   `--computed` mode: a different output filename stem (so candidate A's own
+ *   `overture.pqidx.json`/`overture.collection.json` are never touched) and
+ *   the two pqidx-1.1 flags (`COMPUTED_STATS`, above) appended to the
+ *   generator invocation. `null` (the default) is candidate A, byte-for-byte
+ *   as Task 10 left it.
+ */
+async function buildOverture(cfg, variant = null) {
+  const suffix = variant?.suffix ?? '';
   const manifest = JSON.parse(await (await fetch(cfg.liveUrl)).text());
   const parquetUrl = resolveHref(cfg.liveUrl, manifest.index.url);
   const footerMetadataBytes = manifest.index.footer_metadata_bytes;
   const schemaColumns = await readTopLevelColumns(parquetUrl, manifest.index.size);
   const columns = contractColumns(schemaColumns);
-  console.log(`\n== overture ==\nparquet: ${parquetUrl}\ncolumns (contract ∩ schema, ${columns.length}): ${columns.join(', ')}`);
+  console.log(`\n== overture${suffix} ==\nparquet: ${parquetUrl}\ncolumns (contract ∩ schema, ${columns.length}): ${columns.join(', ')}`);
 
-  const sidecarPath = join(OUT_DIR, 'overture.pqidx.json');
-  runMakeIndex(parquetUrl, columns, sidecarPath);
+  const sidecarPath = join(OUT_DIR, `overture${suffix}.pqidx.json`);
+  runMakeIndex(parquetUrl, columns, sidecarPath, variant?.extraArgs ?? []);
   const sidecarBytes = statSync(sidecarPath).size;
-  console.log(`overture: sidecar ${sidecarBytes} bytes vs footer_metadata_bytes ${footerMetadataBytes} bytes (${(footerMetadataBytes / sidecarBytes).toFixed(1)}x smaller)`);
+  console.log(`overture${suffix}: sidecar ${sidecarBytes} bytes vs footer_metadata_bytes ${footerMetadataBytes} bytes (${(footerMetadataBytes / sidecarBytes).toFixed(1)}x smaller)`);
 
   const amended = JSON.parse(JSON.stringify(manifest));
   amended.index.url = parquetUrl; // absolute, live -- was relative against the live manifest's own URL
   if (amended.prominent_index?.url) amended.prominent_index.url = resolveHref(cfg.liveUrl, amended.prominent_index.url);
-  amended.index.planning_index = { url: `${LOCAL_ORIGIN}/overture.pqidx.json`, spec: PLANNING_SPEC };
-  writeFileSync(join(OUT_DIR, 'overture.collection.json'), JSON.stringify(amended, null, 2));
+  amended.index.planning_index = { url: `${LOCAL_ORIGIN}/overture${suffix}.pqidx.json`, spec: PLANNING_SPEC };
+  writeFileSync(join(OUT_DIR, `overture${suffix}.collection.json`), JSON.stringify(amended, null, 2));
 
-  const broken = JSON.parse(JSON.stringify(amended));
-  broken.index.planning_index = { url: `${LOCAL_ORIGIN}/overture-missing.pqidx.json`, spec: PLANNING_SPEC };
-  writeFileSync(join(OUT_DIR, 'overture-broken.collection.json'), JSON.stringify(broken, null, 2));
+  if (!variant) {
+    const broken = JSON.parse(JSON.stringify(amended));
+    broken.index.planning_index = { url: `${LOCAL_ORIGIN}/overture-missing.pqidx.json`, spec: PLANNING_SPEC };
+    writeFileSync(join(OUT_DIR, 'overture-broken.collection.json'), JSON.stringify(broken, null, 2));
+  }
 
   return { catalog: 'overture', sidecarBytes, footerMetadataBytes, sidecarPath, columns };
 }
 
-async function buildStac(catalog, cfg) {
+/** @param {string} catalog @param {object} cfg @param {{ suffix: string, extraArgs: string[] } | null} [variant] */
+async function buildStac(catalog, cfg, variant = null) {
+  const suffix = variant?.suffix ?? '';
   const collection = JSON.parse(await (await fetch(cfg.liveUrl)).text());
   const entries = Object.entries(collection.assets ?? {});
   const [dataKey, dataAsset] = entries.find(([, a]) => Array.isArray(a.roles) && a.roles.includes('gazetteer-index'));
@@ -192,34 +222,53 @@ async function buildStac(catalog, cfg) {
   const footerMetadataBytes = dataAsset['gazetteer:footer_metadata_bytes'];
   const schemaColumns = await readTopLevelColumns(parquetUrl, dataAsset['file:size']);
   const columns = contractColumns(schemaColumns);
-  console.log(`\n== ${catalog} ==\nparquet: ${parquetUrl} (asset "${dataKey}")\ncolumns (contract ∩ schema, ${columns.length}): ${columns.join(', ')}`);
+  console.log(`\n== ${catalog}${suffix} ==\nparquet: ${parquetUrl} (asset "${dataKey}")\ncolumns (contract ∩ schema, ${columns.length}): ${columns.join(', ')}`);
 
-  const sidecarPath = join(OUT_DIR, `${catalog}.pqidx.json`);
-  runMakeIndex(parquetUrl, columns, sidecarPath);
+  const sidecarPath = join(OUT_DIR, `${catalog}${suffix}.pqidx.json`);
+  runMakeIndex(parquetUrl, columns, sidecarPath, variant?.extraArgs ?? []);
   const sidecarBytes = statSync(sidecarPath).size;
-  console.log(`${catalog}: sidecar ${sidecarBytes} bytes vs footer_metadata_bytes ${footerMetadataBytes} bytes (${(footerMetadataBytes / sidecarBytes).toFixed(1)}x smaller)`);
+  console.log(`${catalog}${suffix}: sidecar ${sidecarBytes} bytes vs footer_metadata_bytes ${footerMetadataBytes} bytes (${(footerMetadataBytes / sidecarBytes).toFixed(1)}x smaller)`);
 
   const amended = JSON.parse(JSON.stringify(collection));
   amended.assets[dataKey].href = parquetUrl; // absolute, live
   amended.assets[`${dataKey}-pqidx`] = {
-    href: `${LOCAL_ORIGIN}/${catalog}.pqidx.json`,
+    href: `${LOCAL_ORIGIN}/${catalog}${suffix}.pqidx.json`,
     type: 'application/json',
-    title: `${dataAsset.title ?? dataKey} -- cng-pqidx/1.0 planning sidecar`,
+    title: `${dataAsset.title ?? dataKey} -- cng-pqidx/1.0 planning sidecar${variant ? ' (computed statistics, task 13)' : ''}`,
     roles: ['index'],
     'cng:indexes': dataKey,
     'cng:index_spec': PLANNING_SPEC,
   };
-  writeFileSync(join(OUT_DIR, `${catalog}.collection.json`), JSON.stringify(amended, null, 2));
+  writeFileSync(join(OUT_DIR, `${catalog}${suffix}.collection.json`), JSON.stringify(amended, null, 2));
 
-  const broken = JSON.parse(JSON.stringify(amended));
-  broken.assets[`${dataKey}-pqidx`].href = `${LOCAL_ORIGIN}/${catalog}-missing.pqidx.json`;
-  writeFileSync(join(OUT_DIR, `${catalog}-broken.collection.json`), JSON.stringify(broken, null, 2));
+  if (!variant) {
+    const broken = JSON.parse(JSON.stringify(amended));
+    broken.assets[`${dataKey}-pqidx`].href = `${LOCAL_ORIGIN}/${catalog}-missing.pqidx.json`;
+    writeFileSync(join(OUT_DIR, `${catalog}-broken.collection.json`), JSON.stringify(broken, null, 2));
+  }
 
   return { catalog, sidecarBytes, footerMetadataBytes, sidecarPath, columns };
 }
 
+/** `--computed-stats a,b[,...]` / `--computed-bbox <col>` CLI args for one catalog's `COMPUTED_STATS` entry. */
+function computedExtraArgs(catalog) {
+  const spec = COMPUTED_STATS[catalog];
+  const args = [];
+  if (spec.stats?.length) args.push('--computed-stats', spec.stats.join(','));
+  if (spec.bbox) args.push('--computed-bbox', spec.bbox);
+  return args;
+}
+
 async function main() {
-  const requested = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  // Task 13: `--computed` builds the B-computed variant instead of
+  // candidate A's (Task 10) -- different filenames (`<catalog>.bcomputed.*`),
+  // `--computed-stats`/`--computed-bbox` added to the generator call.
+  // Candidate A's own `out/<catalog>.pqidx.json`/`.collection.json` are
+  // never touched by this mode (or vice versa): each writes only its own
+  // suffixed files.
+  const computed = argv.includes('--computed');
+  const requested = argv.filter((a) => a !== '--computed');
   const keys = requested.length ? requested : Object.keys(CATALOGS);
   const results = [];
   for (const key of keys) {
@@ -228,7 +277,8 @@ async function main() {
       console.error(`unknown catalog "${key}" (known: ${Object.keys(CATALOGS).join(', ')}; geoboundaries is deliberately not here -- see header comment)`);
       process.exit(1);
     }
-    const result = cfg.kind === 'manifest' ? await buildOverture(cfg) : await buildStac(key, cfg);
+    const variant = computed ? { suffix: '.bcomputed', extraArgs: computedExtraArgs(key) } : null;
+    const result = cfg.kind === 'manifest' ? await buildOverture(cfg, variant) : await buildStac(key, cfg, variant);
     results.push(result);
   }
 

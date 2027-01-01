@@ -22,6 +22,10 @@
     { "q": "helotes el", "expectTopIds": ["school-796"] },
     { "q": "leon valley el", "expectTopIds": ["school-799"] }
   ],
+  "truncation": [
+    { "q": "1", "expect": [] },
+    { "q": "2", "expect": [] }
+  ],
   "typo": [
     { "q": "fredricksburg rd", "expect": "Fredericksburg Rd, San Antonio" },
     { "q": "blanc rd", "expect": "Blanco Rd, San Antonio" },

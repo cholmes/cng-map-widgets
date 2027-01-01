@@ -49,7 +49,10 @@
     { "q": "bog", "expect": [{ "name": "Bogotá", "withinTop": 5 }] },
     { "q": "por", "expect": [{ "name": "Porto", "withinTop": 5 }] },
     { "q": "nair", "expect": [{ "name": "Nairobi", "withinTop": 5 }] },
-    { "q": "gda", "expect": [{ "name": "Gdańsk", "withinTop": 5 }] }
+    { "q": "gda", "expect": [{ "name": "Gdańsk", "withinTop": 5 }] },
+    { "q": "a", "expect": [] },
+    { "q": "m", "expect": [] },
+    { "q": "s", "expect": [] }
   ],
   "typo": [
     { "q": "san francsico", "expect": "San Francisco" },

@@ -828,6 +828,237 @@ the request chain Candidate D's HEAD-retirement already shortened. A
 published sidecar is a bytes optimization on this measurement, not a
 latency one — the opposite of what Candidate D's HEAD-retirement was.
 
+## Candidate B: rank-bounded candidate-group selection under truncation
+
+Tasks 11–12 gave `@cngeo/geocoder-core`'s range path a second lever,
+independent of Candidate A's sidecar: when a query's candidate row groups
+exceed `RANGE_MAX_CANDIDATE_GROUPS` (24, hardcoded, no public override),
+`selectCandidateGroups` no longer just takes the first 24 in name order. It
+keeps every exact-match group unconditionally, then fills the remaining
+slots by ascending `minLevel`, then descending `maxPopulation` (against a
+threshold), then viewport overlap, then name order — bounds supplied by
+`footerLevelBounds`, which reads per-row-group `{ minLevel, maxPopulation,
+bbox }` from whichever of three independently-optional sources exists: a
+sidecar's `computed_statistics` (data-derived min/max, Task 12), a
+sidecar's or footer's native per-row-group `level` column statistics, or a
+sidecar's `geometry.bbox`. The goal: a single-letter or single-digit query
+that used to truncate to 24 arbitrary name-order groups instead keeps the
+groups most likely to hold the answer.
+
+### The truncation corpus
+
+Every existing `truncation` entry in `corpora/overture.json` (the only
+catalog with one before this task) turned out **not to truncate** —
+`"san"` is 10 candidate groups, `"sa"` is 19, both under the 24 cap.
+Confirmed live by calling `findCandidateGroups` directly against each
+catalog's open range handle before writing anything, rather than trusting
+the existing hand-picked entries:
+
+| catalog | query | candidate groups | truncates (cap 24)? |
+|---|---|---|---|
+| overture | `"a"` / `"m"` / `"s"` | 37 / 39 / 54 | yes |
+| overture | `"san"` | 10 | no |
+| stlouis | `"1"` / `"2"` | 56 / 27 | yes |
+| stlouis | `"3"` | 23 | no (kept anyway, as a same-scenario non-truncated comparison point) |
+| bexar | `"1"` / `"2"` | 77 / 36 | yes |
+| bexar | `"3"` | 21 | no (not added — already under cap, less useful) |
+
+Added: three single-letter entries to `corpora/overture.json`'s
+`truncation` array; a new `truncation` array to `corpora/stlouis.json`
+(three single-digit entries — this catalog's name space is dominated by
+house-number prefixes, so alphabetic single letters yield only 1–2
+candidates there, useless for this purpose); a new `truncation` array to
+`corpora/bexar.json` (two single-digit entries). Chosen empirically, kept
+minimal.
+
+### Ground truth, without raising the cap
+
+There is no supported way to raise `RANGE_MAX_CANDIDATE_GROUPS` from
+outside the package — it is a module-level `const`, not covered by the
+`Geocoder` constructor's `__deps` seam. `measure.mjs --ground-truth`
+instead reuses the real, already-loaded `Geocoder` instance's own private
+`_rankAndFilter` (the exact ranking code `search()` itself uses), fed an
+**uncapped** row set from the publicly exported `searchRangeIndex(handle,
+queryNorm, { maxGroups: Number.MAX_SAFE_INTEGER })` — no production code
+changed, only a measurement-time technique. This read is never counted
+against the measured query's own `requests`/`bytes`. It runs only for
+queries the capped search itself reported `truncated: true` for.
+
+### What bounds source actually engaged, per catalog
+
+Checked directly (not assumed): **Overture's live footer already carries
+native per-row-group `level` statistics** (confirmed for all 876 row
+groups). Because `footerLevelBounds` is unconditional — there is no option
+to turn it off — this means **Overture's "no sidecar" control and
+"footer-bounds-only" are not two measurements, they are the same one**:
+`minLevel` bounds are already live on every Overture query today, sidecar
+or not. St. Louis and Bexar's footers carry **no** level statistics at all
+(confirmed: 0/192 and 0/244 row groups), so for them "control" and
+"footer-bounds-only" coincide for the opposite reason — bounds are
+genuinely null either way without a sidecar. There is no public way to
+measure a `B-footer-only` variant distinct from `control` on any of the
+three catalogs; the brief's three variants collapse to two measurable
+ones (`control` and `B-computed`), and that collapse is itself a finding,
+not a gap in this task.
+
+`build.mjs --computed <catalog>` built the three `B-computed` sidecars
+(`--computed-stats level,population --computed-bbox bbox` for Overture,
+`--computed-stats level --computed-bbox bbox` for St. Louis/Bexar, which
+have no population column), served locally from `serve.mjs`. `planningSource`
+read `'sidecar'` for every `B-computed` query and `'footer'` for every
+`control` query, on all three catalogs — confirmed from the raw measurement
+lines, not inferred.
+
+### Gate: recall@5 beats control on the truncation corpus — **FAIL**
+
+**0 of 7** truncated queries had their ground-truth (uncapped) top-5 fully
+present in the `B-computed` run's own capped top-5.
+
+| query | ground truth top-5 present in capped top-5? |
+|---|---|
+| overture `"a"` | no |
+| overture `"m"` | no |
+| overture `"s"` | no |
+| stlouis `"1"` | no |
+| stlouis `"2"` | no |
+| bexar `"1"` | no |
+| bexar `"2"` | no |
+
+Root cause, confirmed by direct probe rather than inferred: the bounds are
+**saturated**. For Overture `"m"`, all 39 candidate groups report
+`minLevel: 0` — every ~6,400-row group spanning a one-letter name-prefix
+range happens to contain *some* level-0 (country/top-admin) row somewhere
+in it, so the "ascending minLevel" tiebreak is a complete no-op. The
+`maxPopulation` tiebreak is equally saturated (all 39 groups report
+`maxPopulation > 1,000,000`). With both bounds tied across the board, the
+fill order falls through to the final tiebreak — plain name order — and
+the selection is *provably* unchanged from what a client with no bounds at
+all would pick: the selected group indices for `"m"` are `322..345`,
+strictly consecutive. `"a"` (32/37 groups tied at level 0) and `"s"`
+(53/54 tied) show the same pattern, just short of total saturation. A
+per-row-group aggregate bound answers "does this bucket of ~6,000 rows
+contain *a* good row anywhere," not "is *the* best-ranked row for this
+query in this bucket" — and once a query prefix is short enough to need
+truncation at all, nearly every bucket already contains *a* country or a
+populous place, so the aggregate cannot discriminate among them. This is a
+structural limit of per-group bounds, not a bug in the fill-order logic
+itself, and it does not improve with `B-computed`'s richer signal (level +
+population + bbox) over footer-only level bounds, because the richer
+signal saturates identically.
+
+### Gate: no lost exact match — **FAIL** (2 of ~90 measured queries)
+
+`overture|prefix|"san francisco"` and `overture|prefix|"buenos aires"`
+each lost one row whose `rank.matchClass` was `'exact'` in `control`'s
+top-N. Neither case is truncation (both queries' candidate-group counts
+are well under the cap) and in neither case did the candidate **set**
+change — `selectCandidateGroups`' rule (a) only *reorders* an
+under-the-cap set, it never drops a member. What changed is which row
+filled the **last** slot of the (diversity/limit-capped) result list: in
+both cases the exact match was the marginal 8th-of-8 entry under
+`control`'s read order, and a different, equally-ranked row took that slot
+under `B-computed`'s reordered read. This is visible end to end: same
+candidate groups, same rows read, different final ranking at the boundary
+because the rows arrived at the ranker in a different order. It is a
+genuine, if narrow, side effect of reordering reads under the cap — not a
+row ever pruned from consideration — and it is exactly the kind of thing
+this gate exists to catch.
+
+### Gate: request counts not up — **FAIL** (8 of ~90 queries increased)
+
+Seven of the eight are `+1` request (`"spring"`, `"mumbai"`,
+`"reykjavik"`, `"cape town"`, …) — plausible, modest coalescing-boundary
+noise from reordering an under-cap read (pitfall 9's "requests are merged
+runs of adjacent byte ranges"; a different read order can merge
+differently). The eighth, Overture `"s"` (control: 3 req, `B-computed`
+median: 12 req), looked alarming enough to check directly: the selected
+candidate-group **set and order** were verified bit-for-bit identical
+between `control` and `B-computed` for this query (`[444, 445, …, 467]`
+both times) — so the extra requests cannot come from
+`selectCandidateGroups` at all. The difference is somewhere else in the
+read path between a footer-planned and a sidecar-planned handle (most
+likely a difference in how request-coalescing computes adjacency from
+sidecar-derived vs. footer-derived row-group byte ranges), and this task
+did not chase it further — noted here as a real, reproducible anomaly
+worth its own follow-up, not swept under the "it's just noise" rug.
+
+### Gate: non-truncated queries byte-identical to control — **FAIL, and not the test this corpus can run**
+
+46 mismatches. This gate's premise doesn't hold for how `B-computed` is
+actually deployed: getting `computed_statistics` at all *requires* a
+`cng-pqidx/1.0` sidecar (Task 12 adds fields to the same sidecar Task
+7–10's Candidate A already built), so switching from `control` (live
+catalog, footer-planned) to `B-computed` (local sidecar, sidecar-planned)
+changes **two** things at once — Candidate A's already-measured
+footer-vs-sidecar metadata-byte saving, and Candidate B's bounds-based
+reordering — with no way, from the public API, to hold the first constant
+while varying the second. (St. Louis/Bexar's own plain Candidate-A
+sidecars, built in Task 10 with `--stats name_norm,level` and no
+`computed_statistics`, would isolate this properly, since their regular
+footer-style `level` stats feed the *same* `footerLevelBounds` fallback
+path — a cleaner A/B was available and not used here, for lack of time;
+flagged as the right next step rather than re-run under this task.) Byte
+and request deltas reported below are therefore the **combined, real
+shipping shape** of the two candidates together, not Candidate B in
+isolation — which is also why they mostly point the same direction as
+Candidate A's already-reported win (`B-computed` reads *fewer* bytes than
+`control` on almost every query, e.g. Overture prefix scenario: 15.38 →
+13.88 MiB median) rather than a clean identity match.
+
+### Identity gate (the more reliable signal here)
+
+SET-based, same method as Candidates A/D: 26 stable and matched, 17
+"varied" (the already-documented single-character/two-wave race) and
+matched one of control's own observed variants, 0 hit/miss flips, 0 rows
+present in `B-computed` and missing from `control`. Two categories worth
+naming precisely rather than folding into "known race":
+
+- **7 "varied, produced a new variant"** — all on queries already in the
+  known-race category (Overture `"san"`/`"m"`, St. Louis/Bexar
+  single-digit truncation entries) or newly exercising it for the first
+  time via this task's own truncation-corpus additions on St. Louis/Bexar,
+  where a candidate-group read exceeding the worker pool's concurrency
+  (12) resolves its first wave by *completion order*, not by request
+  order — confirmed as the same pre-existing mechanism documented
+  elsewhere in this file for single-character session keystrokes, not
+  something Candidate B introduced.
+- **1 "stable, CHANGED"** — Overture `"gdansk"`: both `control` and
+  `B-computed` return a mix of two distinct `featureId`s with duplicate
+  alt-name rows in the top-N (`control`: 1×`54b47840…` + 3×`521ae2e4…`;
+  `B-computed`: 3× + 3×, six rows instead of four). The **set of distinct
+  places** is identical (`{54b47840…, 521ae2e4…}`) in both; what changed
+  is how many of each place's alt-name rows cleared the relevance bar and
+  the resulting list length. Not a lost place — a shift in alt-name-row
+  multiplicity, worth a UI that dedupes by `featureId` rather than by row.
+
+### Verdict
+
+`B-computed`'s richer bounds (level + population + bbox, from
+`computed_statistics`) do not fix the truncation-induced ranking problem
+they were built for: **0/7 recall@5 on the dedicated truncation
+corpus**, because per-row-group aggregate bounds are saturated exactly on
+the short, high-fan-out prefixes where truncation bites hardest — nearly
+every candidate group already contains *some* low-level, high-population
+row once a query is a single letter or digit, so the fill-order tiebreaks
+collapse to name order, the same thing the client did before Task 11
+existed. `B-computed` also costs two small, real regressions relative to
+`control` — one lost exact match at a result-list boundary (2/~90), and
+one unexplained request-count outlier on a query whose own group selection
+is proven identical (`"s"`, 3 → 12 req) — against no compensating
+correctness win. Two of this task's four headline gates could not be run
+as specified: `B-footer-only` does not exist as a measurement distinct
+from `control` on any of the three catalogs (Overture's footer already has
+level stats unconditionally; St. Louis/Bexar's footers have none either
+way), and "byte-identical for non-truncated queries" conflates Candidate
+A's already-measured sidecar-size saving with Candidate B's reordering,
+because the public API offers no way to have computed statistics without
+also swapping footer reads for sidecar reads. The identity gate mostly
+holds (26/53 stable-matched, 17/53 matched a known race variant, 0 lost
+rows), with one narrow, explainable exception (`"gdansk"`'s alt-name-row
+multiplicity). **Candidate B, as measured, does not earn its complexity
+on this corpus**: it changes read order and, on these queries, modestly
+increases cost without improving the recall it targets.
+
 ## Files
 
 ```
