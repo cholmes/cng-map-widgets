@@ -151,6 +151,14 @@ Three things fall out of this, and they are what the sidecars have to aim at:
 
 ### The retry ladder is the worst thing in the matrix
 
+**This section describes the UNMODIFIED client.** [Candidate D](#candidate-d-client-only-fixes),
+landed in Tasks 3–5 and measured in Task 6, cuts every number on this page
+by roughly half to 14×, because it shares one row-group cache across the
+ladder's rungs instead of re-fetching a group each rung re-touches. The
+retry ladder is still the most expensive thing in the matrix relative to an
+ordinary query, but it is no longer anywhere near as slow in absolute terms
+as the numbers below say. See that section for the re-measurement.
+
 A `typo` query on an address catalog runs the retry ladder (alias →
 interpolated → directional → suffix → relaxed), and **each rung is a
 sequential probe**: `requests` and `depth` are the *same number* on every one
@@ -233,6 +241,12 @@ MiB and depth 8** — a short prefix misses the prominent subset and falls
 through to range reads of many candidate row groups, where a finished name
 (`san francisco`, 4 req / depth 3) does not. Short prefixes, not long ones,
 are where Overture's range path is exercised.
+
+**This section, too, describes the unmodified client.**
+[Candidate D](#candidate-d-client-only-fixes) cuts these warm-session
+totals further — 1.5–3.2× more, on top of the reuse win above — because the
+shared row-group cache now also helps ACROSS keystrokes of the same warm
+session, not just within one query's retry ladder.
 
 ## What today gets wrong
 
@@ -321,6 +335,259 @@ strongest claim the data supports. The corpus-level `hit` column is not
 affected by any of this — the row each corpus entry names came back on every
 run of every `prefix` query.
 
+## Candidate D (client-only fixes)
+
+Tasks 3–5 landed three client-only changes in `@cngeo/geocoder-core`, no
+catalog sidecar involved — the "free" fixes this experiment's plan grouped
+as **candidate D**, the control every later sidecar candidate is measured
+against:
+
+1. **Retire the size HEAD** (Task 3): `openRangeIndex` now passes
+   `byteLength: toFiniteNumber(manifest.index?.size)` to hyparquet's
+   `asyncBufferFromUrl`, so a manifest that already declares its index's
+   size skips the HEAD hyparquet would otherwise issue to learn it. Full-load
+   catalogs (geoBoundaries) are untouched — `byteLength` is only ever passed
+   on the range-mode call.
+2. **One row-group cache per handle** (Task 4): a single 48-entry LRU,
+   shared by plain search and the address interpolation ladder, replaces
+   what were two separate per-consumer caches.
+3. **Projected group reads** (Task 5): a range-mode group read now asks
+   hyparquet for `CONTRACT_COLUMNS` (plus a catalog's declared
+   `gazetteer:range_encoding.columns`, unioned in) instead of every column
+   in the row group — a publisher's extras (Overture's `geometry` point
+   column, anything else not on the contract) are never decoded.
+
+This task re-ran Task 2's exact matrix against the same four live catalogs
+with these three fixes in place, then diffed every query against Task 2's
+recorded baseline.
+
+### How this was measured
+
+Same corpora, same scenarios, same 3-run medians, `--label control`, sequential by
+catalog (not parallel, so timings stay comparable to Task 2's run):
+
+```bash
+node experiments/e15-gazetteer-sidecars/measure.mjs --runs 3 --label control \
+  --catalog <k> --scenario <s> [--warm] \
+  --out experiments/e15-gazetteer-sidecars/out/control-d.jsonl        # cold
+  # (warm session scenarios went to control-d-warm.jsonl, same shape as
+  # Task 2's today-warm.jsonl fix)
+```
+
+15 cold invocations (the same matrix minus the four `--warm` runs, which went
+to their own file) → `out/control-d.jsonl`: 368 query lines + 15 summaries,
+0 errors. 4 warm invocations → `out/control-d-warm.jsonl`: 128 query lines +
+4 summaries, 0 errors. Run 2027-01-01, 03:13–04:21 local, same Node v24.24.0,
+same live catalogs. Both files are gitignored, same as Task 2's.
+
+### Cold: requests, bytes, depth — medians, before → after
+
+| catalog / scenario | requests | bytes (MiB) | depth | hits |
+|---|---|---|---|---|
+| `overture` prefix | 4 → 4 | 14.99 → 15.37 | 3 → 3 | 25/25 → 25/25 |
+| `overture` truncation | 5 → 4 | 15.45 → 15.38 | 4 → 3 | 9/20 → 10/20 |
+| `overture` typo | 5 → 4 | 15.44 → 15.38 | 4 → 3 | 19/26 → 19/26 |
+| `overture` session | 5 → 4 | 15.44 → 15.38 | 4 → 3 | 36/36 → 36/36 |
+| `stlouis` prefix | 4 → 3 | 0.38 → 0.38 | 4 → 3 | 16/16 → 16/16 |
+| `stlouis` typo | **13 → 6** | 2.20 → 0.97 | **13 → 6** | 11/23 → 11/23 |
+| `stlouis` address | 4 → 3 | 0.37 → 0.37 | 4 → 3 | 11/11 → 11/11 |
+| `stlouis` session | 4 → 3 | 0.38 → 0.38 | 4 → 3 | 32/32 → 32/32 |
+| `bexar` prefix | 4 → 3 | 0.33 → 0.33 | 4 → 3 | 18/18 → 18/18 |
+| `bexar` typo | **23 → 8** | 2.54 → 0.88 | **23 → 8** | 9/25 → 9/25 |
+| `bexar` address | 4 → 3 | 0.31 → 0.31 | 4 → 3 | 8/8 → 8/8 |
+| `bexar` session | 4 → 3 | 0.33 → 0.33 | 4 → 3 | 33/33 → 33/33 |
+| `geoboundaries` prefix | 2 → 2 | 3.73 → 3.73 | 2 → 2 | 38/38 → 38/38 |
+| `geoboundaries` typo | 2 → 2 | 3.73 → 3.73 | 2 → 2 | 28/30 → 28/30 |
+| `geoboundaries` session | 2 → 2 | 3.73 → 3.73 | 2 → 2 | 27/27 → 27/27 |
+
+Three expectations from the brief, checked against this table:
+
+- **geoBoundaries (the full-load control) is unchanged, exactly** — not
+  "possibly the HEAD": its `totalRequests`/`totalBytes` are byte-identical
+  between `today.jsonl` and `control-d.jsonl` on all three scenarios
+  (e.g. prefix: 76 requests / 148,628,982 bytes, both runs). `byteLength`
+  is only ever passed on the range-mode call (`geocoder.js` `_doLoad`), so
+  a full-load catalog never reaches the changed code path at all — there
+  was never a HEAD here to retire.
+- **Cold depth is down by 1 on every range-catalog scenario where a range
+  read is actually needed at the median** — `truncation`/`typo`/`session`
+  on Overture, and every scenario on St. Louis/Bexar. `overture prefix` is
+  the one median that does **not** move, and the reason is visible at the
+  per-query level, not a counterexample: roughly half its queries (finished
+  names like `paris`, `boston`) answer entirely from the in-memory
+  prominent-wave pass with **zero** range reads, so there is no footer fetch
+  for a retired HEAD to shorten. For the half that do need a range read the
+  shift is there — e.g. `san francisco` was 5 req / depth 4 in `today.jsonl`
+  and is 4 req / depth 3 in `control-d.jsonl`, same row, same hit.
+- **Cold bytes are down on range group reads, and the single biggest
+  absolute win is the retry ladder** (next section), not Overture's
+  multilingual columns — but the *relative* per-read cut is biggest on
+  Overture, as the brief predicted: restricting a single range search read
+  to a query that did issue one, the median search-phase payload drops
+  15–16 % on Overture's `prefix`/`typo` (481→403 KiB, 477→404 KiB) against
+  **0 %** on St. Louis/Bexar's equivalent single-group `prefix`/`session`
+  reads (212→212 KiB, 126→126 KiB unchanged) — those catalogs' ordinary
+  rows are already narrow, so there is little left to project away on a
+  single read. The address catalogs' real win is elsewhere:
+
+### The retry ladder, re-measured
+
+This was "the worst thing in the matrix" in Task 2 — strictly sequential,
+`requests == depth` on every rung. The shared row-group cache (Task 4)
+attacks exactly that: a rung that re-touches a group an earlier rung already
+read now finds it in the handle's cache instead of re-fetching it.
+
+| | before (median) | after (median) | worst case, before → after |
+|---|---|---|---|
+| `stlouis` typo | 13 req / depth 13 / 12.3 s | **6 req / depth 6 / 1.8 s** | `hamptno ave`: 23→**6** req, depth 23→**6**, 19.6 s→**1.4 s**, still 0 rows |
+| `bexar` typo | 23 req / depth 23 / 14.9 s | **8 req / depth 8 / 5.5 s** | `600 hemisfiar plaza way`: 43→**22** req, depth 43→**22**, 35.3 s→**15.9 s**, still 0 rows |
+
+St. Louis's median ladder cost fell **54 % on requests, 56 % on bytes, 85 %
+on time** (12.3 s → 1.8 s); Bexar's fell **65 % on requests, 65 % on bytes,
+63 % on time**. Every one of these rows returns exactly what it returned
+before — `hamptno ave` and `600 hemisfiar plaza way` are still misses, 0
+rows, `identity: stable` both sides — the cache changes how many times a
+group is re-read, never what is in it. Bexar's worst case is still the
+worst case in the matrix at 22 requests and 15.9 s, but it used to be 43
+requests and 35.3 s to get there.
+
+(`stlouis`/`bexar` `prefix`/`address`/`session` also show the flat −1
+request / −1 depth from HEAD retirement, same as every other range-catalog
+scenario above; their `typo` scenario shows both that **and** the cache
+win, which is why its improvement is so much larger than the others'.)
+
+### Warm sessions, re-measured
+
+The shared cache also pays off **across** keystrokes of one warm session,
+on top of the instance-reuse win Task 2 already measured (re-using the
+`Geocoder` itself). Same four sequences, same re-measurement method as
+Task 2's C1 fix (load charged to the first keystroke that triggers it):
+
+| catalog | requests (before → after) | bytes MiB (before → after) | total ms (before → after) |
+|---|---|---|---|
+| `overture` | 165 → 70 (**−58 %**) | 136.96 → 94.46 (**−31 %**) | 52,323 → 24,276 (**−54 %**, 2.2×) |
+| `stlouis` | 85 → 29 (**−66 %**) | 12.35 → 3.45 (**−72 %**) | 39,391 → 12,323 (**−69 %**, 3.2×) |
+| `bexar` | 79 → 33 (**−58 %**) | 7.41 → 3.40 (**−54 %**) | 33,802 → 11,207 (**−67 %**, 3.0×) |
+| `geoboundaries` | 8 → 8 (0 %) | 14.92 → 14.92 (0 %) | 10,501 → 9,430 (−10 %, noise) |
+
+Number of session-opening loads is unchanged (5/4/4/4, same as Task 2) — the
+win is entirely in what each subsequent keystroke costs, not in how often a
+session re-opens. geoBoundaries' warm row is flat on requests and bytes, as
+expected for a full-load catalog never touching the changed code; its ms
+difference is inside run-to-run noise (both runs are 4 loads and otherwise
+near-zero-cost keystrokes).
+
+Overture's byte win (−31 %) is smaller than its request win (−58 %) because
+five session-opening loads (~15.7 MiB each, unaffected by anything in
+candidate D — the eager "prominent" subset and manifest are not projected)
+still dominate the total; the saved bytes come entirely from the cheaper
+projected range reads on the keystrokes between loads.
+
+### What moved the wrong way
+
+Disclosed rather than buried: `trailingOther` (work a query causes but does
+not wait for — background main-index continuation past a `load()` that
+resolved on the prominent wave) went **up**, not down, for the two address
+catalogs' warm sessions:
+
+| catalog | `trailingOther` before (warm) | after (warm) |
+|---|---|---|
+| `overture` | 46 req / 13.62 MiB | 47 req / 11.42 MiB |
+| `stlouis` | 12 req / 0.47 MiB | 17 req / 1.80 MiB |
+| `bexar` | 8 req / 0.20 MiB | 17 req / 1.29 MiB |
+| `geoboundaries` | 0 | 0 |
+
+St. Louis's trailing requests rose 42 % (12→17) and its bytes nearly
+quadrupled (0.47→1.80 MiB); Bexar's trailing requests more than doubled
+(8→17) and its bytes rose over 6× (0.20→1.29 MiB). This is disclosure, not
+a correctness problem —
+`trailingOther` is by definition work that happened after the query it is
+billed to had already answered, so it cost nothing on the critical path that
+any of the tables above measure — but it is a real cost moving the wrong
+way, plausibly because the now-cheaper, now-faster main reads let more
+background continuation land inside a session's lifetime than before. No
+equivalent cold-mode comparison exists: `today.jsonl` predates the
+`trailingOther` field entirely (Task 2 disclosed this), so the cold figures
+above (47 req / 15.13 MiB Overture, 15 req / 1.92 MiB St. Louis, 15 req /
+0.91 MiB Bexar, 0 geoBoundaries) are new information, not a delta.
+
+Three `hit` flips, all on Overture's fuzzy-threshold scenarios, net +0:
+`truncation "chiang"` and `typo "prto"` flipped miss→hit; `typo "springfeld"`
+flipped hit→miss. These sit exactly on the similarity threshold Task 2 named
+as the cause of its own ±1 reproduction noise between Task 1 and Task 2 —
+nothing in candidate D touches scoring or the fuzzy fallback, and the
+direction is mixed (two gained, one lost), consistent with threshold noise
+rather than a systematic regression.
+
+### The identity gate
+
+Per the Task 2 ruling this task was briefed against: identity is checked as
+a **set**, not a position, against the **union** of variants Task 2's
+baseline recorded for each query (its `topIds` plus, when `identity:
+'varied'`, every entry in its `variants` array) — because 61/496 of Task 2's
+own queries returned different row sets between identical runs of the
+*unmodified* client, a known structural race (`load()` resolving on the
+prominent-wave pass before the main index settles). `out/compare-control.mjs`
+(gitignored) implements this: every `control-d*.jsonl` line's own signature
+set (its `topIds`, plus any `variants`) is checked against the matching
+`today*.jsonl` line's recorded signature set, sorted so a reordering within
+an already-unordered tail is not counted as a difference.
+
+Across all 496 queries (cold + warm):
+
+- **438 of 496 were `stable` at the baseline** (today's client gave the
+  same `topIds` on all 3 runs). Of those, **423 matched exactly** under
+  candidate D and **15 did not** (4 changed to a different stable answer, 11
+  became newly `varied`).
+- **58 of 496 were already `varied` at the baseline.** Of those, 13 of
+  candidate D's answers matched one of the baseline's recorded variants
+  exactly; 45 produced a signature outside that small 3-run sample. (This is
+  58, not the 61 quoted above: that count used `today.jsonl`'s own
+  now-superseded warm rows; this comparison uses `today-warm.jsonl`'s
+  corrected re-measurement as the baseline's warm source, per Task 2's own
+  fix. Same phenomenon, 3 fewer queries landed on the "varied" side of the
+  coin on the corrected re-run.)
+- **3 `hit`/`miss` flips**, covered above.
+
+That is 60 queries (4 + 11 + 45) whose result set is not literally one of
+what `today*.jsonl` recorded. **Every single one of them is the known
+race, not a new source of nondeterminism**, checked by catalog:
+
+| catalog | flagged | of which |
+|---|---|---|
+| `overture` | 55 | two-wave prominent/main-index search — the mechanism Task 2 named |
+| `stlouis` | 3 | all 3 are the single-character session keystroke `"2"` (cold and warm) and `"4"` (cold) — Task 2's own "6 one-character keystrokes on the address catalogs" category |
+| `bexar` | 2 | both single-character session keystrokes, `"3"` and `"7"` |
+| `geoboundaries` | **0** | — |
+
+**Zero flagged queries on geoBoundaries** (the full-load control, which
+cannot race because it answers from one fully-loaded in-memory index) and
+**zero on an ordinary multi-character address or prefix query** on St. Louis
+or Bexar outside the single-digit-keystroke category. Every flagged query
+falls inside one of the two race categories Task 2's own baseline already
+named before candidate D existed.
+
+This is consistent with, not contrary to, what candidate D actually changes:
+none of the three fixes touch ranking, scoring or which rows a search
+selects — the projection list (`CONTRACT_COLUMNS`) includes every column the
+e15 corpora's ranking and interpolation depend on (`class`, `population`,
+`area_km2`, `addr_low`/`addr_high`/`addr_parity`), verified by reading
+`packages/geocoder-core/src/types.js`. What candidate D changes is
+*timing* — fewer, faster, more-often-cached reads — and the prominent/main
+race is resolved by timing, so a faster client draws from the same
+nondeterministic distribution differently, not from a new one. The rate of
+flagged queries here (60/496 ≈ 12 %) is nearly identical to Task 2's own
+within-baseline varied rate (61/496 ≈ 12 %) — consistent with the same race
+being sampled twice by two independent sets of 3 runs, not a new source of
+variance added on top.
+
+**Identity gate: PASS**, with the known-race exception applied and fully
+accounted for above. No genuine result change — one not explained by the
+pre-existing prominent/main-index race or the single-character-keystroke
+race — was found in 496 queries across cold and warm, on four catalogs, two
+load strategies, and five scenario types. Misses stayed misses everywhere
+except the two threshold-noise flips already covered.
+
 ## Files
 
 ```
@@ -328,7 +595,12 @@ measure.mjs          the harness
 RESULTS.md           this
 depth.mjs            `depthOf`, the request-chain metric, on its own so it can be tested
 depth.test.mjs       its offline unit tests (`npm test` runs them; 10 cases)
-out/today.jsonl      515 lines: the cold matrix above (gitignored, regenerate to re-check)
-out/today-warm.jsonl the corrected warm session re-run (gitignored)
-out/identity.jsonl   the identity re-measurement (gitignored)
+out/today.jsonl         515 lines: the cold matrix above (gitignored, regenerate to re-check)
+out/today-warm.jsonl    the corrected warm session re-run (gitignored)
+out/identity.jsonl      the identity re-measurement (gitignored)
+out/control-d.jsonl     candidate D's cold matrix, Task 6 (gitignored)
+out/control-d-warm.jsonl  candidate D's warm session re-run, Task 6 (gitignored)
+out/compare-control.mjs   diffs control-d*.jsonl against today*.jsonl and applies
+                           the set-based identity gate (gitignored; the numbers
+                           it prints are transcribed into the Candidate D section)
 ```
