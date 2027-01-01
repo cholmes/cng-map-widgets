@@ -396,6 +396,24 @@ Hard rules:
   median; an interpolated one ~390 ms (p90 ~800 ms), because finding the
   range row means probing the plausible `low` values and reading 2–9 row
   groups. Capped at 24 row groups per query.
+- **On a catalog that declares both addresses and a `prominent_index`, a
+  cold query that the prominent wave cannot answer at all waits for the main
+  range index rather than guessing from it.** The prominent subset never
+  carries address rows (`class: 'address'` is excluded by construction), so
+  before this rule a cold address probe — issued in the window between
+  `load()` resolving on the prominent wave and the main index actually
+  opening, live-measured at 1–2+ seconds — was answered from whatever
+  street/place rows happened to be resident, or answered nothing at all.
+  **A query that opens with a house number always waits**, since a leading
+  number is the one unambiguous signal that a person means an address; a
+  numberless one (`'blanc rd'`) is given to the fast prefix-then-fuzzy wave
+  first and reads as a place name if that wave can answer it, corrected by
+  the usual second `'results'` event (`wave: 'final'`) once the main index
+  lands. The trade is deliberate, not free: making every cold miss wait
+  regressed a non-address typo's median 24 ms → 2,893 ms on St. Louis before
+  this gate was narrowed to house-number queries only. See "Two-wave search"
+  in [`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#searchprefix-options--promisesearchresult)
+  for the mechanism.
 - `addresses` also takes `{ enabled, maxGroups, maxVariants, interpolate,
   directional, suffix, relax, suggest, locale, aliases }` — turn individual
   rungs off, or hand in a folding table before a catalog declares one:

@@ -4456,6 +4456,63 @@ builder; this section is the interface it must satisfy. Two artifacts: a
 > `search()` behaves exactly as it did before this existed, with exactly
 > one answer per query).
 
+> **Amendment (2027-01-01, from the e15 experiment's measured candidates).**
+> Two candidates this experiment built and measured —
+> [`experiments/e15-gazetteer-sidecars/RESULTS.md`](../../experiments/e15-gazetteer-sidecars/RESULTS.md)
+> is the measurement — proposed new optional manifest fields: a published
+> **planning index** (`cng-pqidx/1.0`, candidate A) that the range path
+> would plan its row-group layout from instead of reading the parquet's own
+> footer, and a published **vocabulary** (`cng-gazvocab/1.0`, candidate C1)
+> that would give a range-mode catalog with no `prominent_index` a typo
+> fallback. Both were measured, and **neither ships**: the client code for
+> them was written, reviewed and then removed by owner decision, the
+> complexity outweighing the measured win (A: no depth change and 2.1–4.3×
+> rather than the 10× its gate asked for, for an 8.4–33.7% cold-bytes cut;
+> C1: a win on Bexar only, a loss on St. Louis, disqualified on Overture).
+> The evidence stays in RESULTS.md; the manifest contract is unchanged.
+>
+> What *did* come out of the same experiment and does ship is recorded
+> below and in AGENTS.md: candidate D's client-only fixes, the
+> `prominent_index` baseline's own race fix (next paragraph), and a
+> `computed_statistics` block in
+> [`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)
+> §6.9, which serves `@cngeo/extract-core`'s pqidx consumers independently
+> of any gazetteer.
+>
+> **Candidate B, the one piece of selection machinery that stayed.**
+> `searchRangeIndex` takes an `order` option, computed by
+> `selectCandidateGroups` from `footerLevelBounds` — per-row-group bounds
+> read off already-fetched footer metadata — deciding which candidate
+> groups survive when a query exceeds the 24-group cap. Measured (same
+> RESULTS.md, "Candidate B"): **0 of 7 recall@5** on a dedicated truncation
+> corpus, because a per-row-group aggregate bound saturates exactly on the
+> short, high-fan-out prefixes where truncation bites — nearly every
+> ~6,000-row group already contains *some* country-level, high-population
+> row once a query is a single letter or digit, so the ordering collapses
+> to the name order it started from. The selection code and the `order`
+> option it is reached through ship (the API exists and is exercised by
+> tests); using it to fix truncated ranking does not. Treat it as an
+> internal seam, not a feature to turn on.
+>
+> **A related behavioral fix, not a manifest field.** Adding a
+> `prominent_index` to an address catalog exposed a real race:
+> `_searchRowsPlain` — which only the address retry ladder calls — used to
+> fall back to the resident prominent rows while the main range index was
+> still opening, and the prominent subset never carries address rows at
+> all, so a cold address probe in that 1–2+ second window answered wrong or
+> empty (measured: cold address-ladder hit rate 0/7 on both St. Louis and
+> Bexar, against 3/7 warm and on the no-prominent control). Fixed by having
+> the address path wait for the main index rather than guess from the
+> subset — gated to fire only on a query that opens with a house number, so
+> an ordinary typo'd place name still answers from the fast wave in tens of
+> milliseconds rather than paying the wait on every cold miss (an earlier,
+> broader gate regressed that case by roughly 100×, 24 ms → 2,893 ms median
+> on St. Louis, before being narrowed). See AGENTS.md's Recipe 1b and the
+> README's "Two-wave search" for the user-facing shape of this, including
+> the one accepted false negative it admits (a numberless address query,
+> `'blanc rd'`, is read as a place name on the fast wave and corrected by
+> the usual second `'results'` event rather than by the ladder).
+
 ### 6.1 Format
 
 **Plain Parquet, not GeoParquet.** The index carries no geometry column, so

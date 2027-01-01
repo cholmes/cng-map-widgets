@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Generator for cng-pqidx/1.0 (spec-draft/parquet-sidecar.md section 11): a
+// Generator for cng-pqidx/1.0 -- and 1.1, which it stamps itself whenever
+// the document ends up carrying a §6.9 feature (spec-draft/parquet-sidecar.md
+// section 11, and §6.8 rule 1 for what a minor bump means): a
 // small JSON index of a parquet footer's column-chunk byte ranges and
 // per-row-group statistics, published beside a (usually large) parquet
 // file so a client can plan a read without fetching its whole footer.
@@ -21,17 +23,60 @@
 //                            degrades is est.outputBytes's model, which falls
 //                            back to a format's generic per-row constant
 //                            instead of the real per-row geometry figure).
+//     --computed-stats a,b   Top-level columns to carry DATA-DERIVED min/max
+//                            for, as the top-level "computed_statistics"
+//                            block (spec-draft/parquet-sidecar.md §6.9,
+//                            pqidx 1.1, additive). Unlike --stats (which
+//                            only ever re-encodes the footer's OWN
+//                            statistics), this reads every row of every
+//                            named column, group by group, and computes the
+//                            min/max itself -- for a column whose footer
+//                            statistics are absent, coarse, or simply not
+//                            trusted. Each name need not be one of
+//                            --columns: it is read and summarized
+//                            independently of the main covered-column list.
+//                            A named column that produces NO bound in ANY
+//                            row group is refused, not published: an
+//                            all-null block is a claim with nothing in it,
+//                            and --check would re-derive the same nulls and
+//                            bless it.
+//     --computed-bbox <col>  A struct column ({xmin,ymin,xmax,ymax}) to
+//                            compute a per-row-group ENCLOSING bbox for, by
+//                            reading the column's own rows rather than
+//                            relying on native footer GeospatialStatistics
+//                            (which a plain numeric struct never has). Sets
+//                            geometry.{column,bbox} with derived:"data", so
+//                            a 1.1-aware reader can tell this bbox apart
+//                            from a footer-native one. The column MUST also
+//                            be named in --columns (or the default "every
+//                            column"), because geometry.column must be a
+//                            covered column (§6.7). Refused when it would
+//                            overwrite a footer-native geometry bbox of a
+//                            DIFFERENT column, and when no row group
+//                            produces a box at all.
 //     --out <path>           Default: <stem>.pqidx.json beside the input, or
 //                            in $PWD for a URL. Requires exactly one input.
 //     --indent               Pretty-print (for inspection; never for publication).
 //     --check <path>         Validate an existing index against the real
 //                            footer of the given source, instead of writing
 //                            one. Exit 1 on failure. Requires exactly one input.
+//     --check-sample N       Bound --check's computed_statistics audit to N
+//                            evenly spaced row groups. WITHOUT it, that
+//                            audit re-reads EVERY row group of every
+//                            computed column -- i.e. a full projected
+//                            download of those columns, which on a
+//                            multi-GB file is the dominant cost of
+//                            --check by orders of magnitude (the footer
+//                            itself is still two range requests). With it,
+//                            --check is a spot check, not a proof.
 //     --help, -h
 //
 // Against a URL this reads only the tail and the footer (two range
 // requests) -- it never downloads the file. Against a local path it reads
-// the whole file (cheap: disk, not network).
+// the whole file (cheap: disk, not network). EXCEPT for --computed-stats /
+// --computed-bbox (and --check on a document carrying either), which read
+// the named columns' real rows, every group, unless --check-sample bounds
+// it: that is a projected download, and is the point of those flags.
 //
 // What is validated before writing (or before reporting --check as a pass),
 // exiting non-zero on any failure:
@@ -49,7 +94,14 @@
 //      coverage.statistics (Date vs ISO-string compared by epoch ms, as
 //      prune.js's toEpochMs does), AND the same geometry.bbox per row
 //      group as the footer's own GeospatialStatistics, when geometry is
-//      carried.
+//      carried. AND, when the index carries computed_statistics or a
+//      data-derived geometry (derived:"data"), the SAME min/max/bbox a
+//      fresh read of the real column data produces -- this half is NOT a
+//      re-encoding of the footer (there is no footer statistic to compare
+//      against), so it is re-derived from the DATA and compared instead
+//      (spec-draft/parquet-sidecar.md §6.9): a value hand-edited after the
+//      fact fails this check exactly as a corrupted footer-derived
+//      statistic fails #4 above.
 //   5. No chunk carries file_path (hyparquet refuses those outright) --
 //      enforced by indexFromMetadata() itself.
 //   6. file.byte_length matches the source's real size, and -- for a URL --
@@ -63,9 +115,10 @@
 
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, basename, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
-import { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata } from '../packages/extract-core/src/parquet-index.js';
+import { INDEX_SPEC, INDEX_SPEC_1_1, parseParquetIndex, metadataFromIndex, indexFromMetadata, specVersionFor, widenedBound } from '../packages/extract-core/src/parquet-index.js';
 import { remoteByteLength } from '../packages/extract-core/src/parquet-io.js';
 import { toEpochMs } from '../packages/extract-core/src/prune.js';
 
@@ -74,6 +127,40 @@ const GENERATOR = 'cng-make-parquet-index/0.1.0';
 function usage() {
   console.error('Usage: node tools/make-parquet-index.mjs <parquet file or https URL>... [options]');
   console.error('See the header of this file, or spec-draft/parquet-sidecar.md section 11, for the full option list.');
+}
+
+/**
+ * Finding 11: an option whose value is missing (the flag ended argv) used to
+ * throw a raw `TypeError: Cannot read properties of undefined` out of
+ * `.split(',')`. Only the flags this task added are guarded; the
+ * pre-existing ones keep their behaviour.
+ * @param {string} flag @param {string|undefined} value
+ */
+function requireValue(flag, value) {
+  if (value === undefined) {
+    console.error(`${flag} requires a value.`);
+    usage();
+    process.exit(1);
+  }
+  return value;
+}
+
+/** @param {string} raw */
+function parseSampleCount(raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) {
+    console.error(`--check-sample requires a positive integer, got ${JSON.stringify(raw)}.`);
+    process.exit(1);
+  }
+  return n;
+}
+
+/** Up to `count` row-group indices, evenly spaced across `total` (always including the first and last). @param {number} total @param {number} count */
+function sampleGroupIndices(total, count) {
+  if (count >= total) return Array.from({ length: total }, (_, i) => i);
+  if (count === 1) return [0];
+  const step = (total - 1) / (count - 1);
+  return [...new Set(Array.from({ length: count }, (_, k) => Math.round(k * step)))];
 }
 
 /** @param {string[]} argv */
@@ -86,6 +173,9 @@ function parseArgs(argv) {
     else if (arg === '--columns-from') options.columns = readFileSync(argv[++i], 'utf8').split('\n').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--stats') options.stats = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (arg === '--geometry') options.geometryColumn = argv[++i];
+    else if (arg === '--computed-stats') options.computedStats = requireValue(arg, argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
+    else if (arg === '--computed-bbox') options.computedBbox = requireValue(arg, argv[++i]);
+    else if (arg === '--check-sample') options.checkSample = parseSampleCount(requireValue(arg, argv[++i]));
     else if (arg === '--no-uncompressed') options.uncompressed = false;
     else if (arg === '--out') options.out = argv[++i];
     else if (arg === '--indent') options.indent = true;
@@ -147,10 +237,13 @@ function outputPathFor(input, options) {
  * Validations 2-4 of the header comment: schema consistency, parallel-array
  * lengths + row-count sum, and the byte-exact round-trip against the real
  * metadata just read. Throws (never warns) on any failure.
+ * Exported (task 18) so `tools/gazetteer-conformance.mjs` can run the exact
+ * same round-trip comparison against a PUBLISHER's declared sidecar,
+ * rather than a second, possibly-diverging reimplementation of it.
  * @param {ReturnType<typeof import('../packages/extract-core/src/parquet-index.js').indexFromMetadata>} index
  * @param {any} realMetadata
  */
-function verifyRoundTrip(index, realMetadata) {
+export function verifyRoundTrip(index, realMetadata) {
   // #2: the pruned schema is internally consistent -- hyparquet's own
   // parquetSchema() walks num_children and throws if it is not.
   hyparquet.parquetSchema({ schema: index.schema });
@@ -227,8 +320,13 @@ function verifyRoundTrip(index, realMetadata) {
   }
 
   // #4c (finding 6): `geometry.bbox` against the real footer's native
-  // GeospatialStatistics, per row group.
-  if (index.geometry) {
+  // GeospatialStatistics, per row group. Skipped for a task-12
+  // data-derived geometry (`derived: "data"`): that bbox was never meant
+  // to match the footer's native statistics (the whole reason
+  // `--computed-bbox` exists is for a column -- a plain numeric struct --
+  // that has none at all). `verifyComputedStatistics` is the audit for
+  // that case, re-reading the real DATA instead; see the caller.
+  if (index.geometry && index.geometry.derived !== 'data') {
     for (let g = 0; g < n; g++) {
       const real = new Map(realMetadata.row_groups[g].columns.map((c) => [c.meta_data.path_in_schema.join('.'), c.meta_data]));
       const realGeo = real.get(index.geometry.column)?.geospatial_statistics?.bbox;
@@ -245,6 +343,214 @@ function verifyRoundTrip(index, realMetadata) {
 }
 
 /**
+ * Task 12: read `statsColumns` (and, if given, `bboxColumn`) from the REAL
+ * file, group by group, and compute the per-row-group min/max (and, for
+ * `bboxColumn`, the per-row-group enclosing box) directly from the row
+ * DATA -- never from footer statistics, which is the whole point of
+ * `computed_statistics` (spec-draft/parquet-sidecar.md §6.9: this block is
+ * the one part of a pqidx document that is NOT a re-encoding of the
+ * footer, and is instead audited against the data by `--check`). Projected
+ * per group (only the named columns, only that group's rows), so this
+ * costs one extra read per row group, not a second pass over the whole
+ * file -- the same shape `openSource`'s caller already reads the footer
+ * with.
+ *
+ * Values come back RAW -- a `bigint` from an INT64 column stays a `bigint`
+ * (pitfall 5). Coercion to a JSON number happens once, at publication,
+ * through `@cngeo/spec`'s `widenedBound`, which widens OUTWARD past the
+ * safe-integer range: `Number(9007199254740993n)` rounds DOWN, and
+ * publishing that as a `max` would claim a bound below the true maximum.
+ * `--check` re-derives through the same function, so an honest file still
+ * passes and a doctored one still fails.
+ *
+ * @param {import('hyparquet').AsyncBuffer} file
+ * @param {any} metadata a REAL hyparquet `FileMetaData` (not an index-rebuilt one)
+ * @param {{ statsColumns: string[], bboxColumn: string|null, groupIndices?: number[] }} opts
+ *   `groupIndices` (task 18), when given, computes only those ABSOLUTE row
+ *   groups instead of every one -- `tools/gazetteer-conformance.mjs`'s "sample
+ *   <= 10 groups" check, which has no business re-reading a 5.6M-row
+ *   catalog's every group just to spot-check a publisher's declaration.
+ *   Omitted (the default), this reads every group, exactly as before this
+ *   parameter existed -- `generate()`/`check()` never pass it.
+ * @returns {Promise<{ statistics: Record<string, { min: (number|bigint|null)[], max: (number|bigint|null)[] }>, bbox: ((number|bigint)[]|null)[], groupIndices: number[] }>}
+ *   `statistics[col].min/max` and `bbox` are PARALLEL to the returned
+ *   `groupIndices`, not to the file's absolute group numbering, whenever a
+ *   sample narrower than "every group" was requested: position `pos`
+ *   describes absolute group `groupIndices[pos]`.
+ */
+async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColumn, groupIndices }) {
+  const n = metadata.row_groups.length;
+  const indices = groupIndices ?? Array.from({ length: n }, (_, i) => i);
+  // Cumulative row offsets, computed regardless of which groups are
+  // actually sampled -- a row group's start depends on every group before
+  // it, not just the ones this call was asked to read.
+  const groupStarts = [0];
+  for (const rg of metadata.row_groups) groupStarts.push(groupStarts[groupStarts.length - 1] + Number(rg.num_rows));
+
+  /** @type {Record<string, { min: (number|bigint|null)[], max: (number|bigint|null)[] }>} */
+  const statistics = {};
+  for (const col of statsColumns) statistics[col] = { min: [], max: [] };
+  /** @type {((number|bigint)[]|null)[]} */
+  const bbox = [];
+
+  const columnsToRead = [...new Set([...statsColumns, ...(bboxColumn ? [bboxColumn] : [])])];
+  // Values are compared RAW -- `bigint` included. JS relational operators
+  // are exact across a bigint/number mix (it is arithmetic that throws), so
+  // scanning never loses a bit; the one-way `bigint -> number` coercion
+  // happens once, at publication, through `widenedBound` (finding 2).
+  const numeric = (v) => typeof v === 'bigint' || (typeof v === 'number' && !Number.isNaN(v));
+  const infinite = (v) => typeof v === 'number' && !Number.isFinite(v) && !Number.isNaN(v);
+
+  for (const g of indices) {
+    const rowStart = groupStarts[g];
+    const rowEnd = groupStarts[g + 1];
+    const rows = columnsToRead.length
+      ? await hyparquet.parquetReadObjects({ file, metadata, columns: columnsToRead, rowStart, rowEnd, compressors, utf8: false })
+      : [];
+
+    for (const col of statsColumns) {
+      let min = null;
+      let max = null;
+      let sawInfinity = false;
+      for (const row of rows) {
+        const v = row[col];
+        // Finding 8: a ±Infinity row cannot be carried by JSON, and
+        // SKIPPING it would silently tighten the group's bound (a row at
+        // +Infinity excluded from the max is a row the pruner then drops).
+        // The whole group goes to "no claim" instead.
+        if (infinite(v)) {
+          sawInfinity = true;
+          break;
+        }
+        if (!numeric(v)) continue; // absent, null, NaN, or not a number: contributes nothing
+        if (min === null || v < min) min = v;
+        if (max === null || v > max) max = v;
+      }
+      statistics[col].min.push(sawInfinity ? null : min);
+      statistics[col].max.push(sawInfinity ? null : max);
+    }
+
+    if (bboxColumn) {
+      let xmin = null;
+      let ymin = null;
+      let xmax = null;
+      let ymax = null;
+      let sawInfinity = false;
+      for (const row of rows) {
+        const b = row[bboxColumn];
+        if (!b) continue;
+        const corners = [b.xmin, b.ymin, b.xmax, b.ymax];
+        if (corners.some(infinite)) {
+          sawInfinity = true; // finding 8, same reasoning as the min/max scan
+          break;
+        }
+        if (!corners.every(numeric)) continue;
+        const [vx0, vy0, vx1, vy1] = corners;
+        xmin = xmin === null || vx0 < xmin ? vx0 : xmin;
+        ymin = ymin === null || vy0 < ymin ? vy0 : ymin;
+        xmax = xmax === null || vx1 > xmax ? vx1 : xmax;
+        ymax = ymax === null || vy1 > ymax ? vy1 : ymax;
+      }
+      bbox.push(sawInfinity || xmin === null ? null : [xmin, ymin, xmax, ymax]);
+    }
+  }
+  return { statistics, bbox, groupIndices: indices };
+}
+
+/**
+ * #4d (task 12): when the index carries `computed_statistics` and/or a
+ * data-derived `geometry` (`geometry.derived === 'data'`), re-read the
+ * named column(s) from the real file, recompute what `generate()` would
+ * have written, and compare. This is the one audit the footer-only
+ * round-trip in `verifyRoundTrip` above cannot do: a computed statistic
+ * has no footer counterpart to check against, so it is checked against
+ * the DATA instead -- which is also what makes a doctored value (a max
+ * quietly hand-edited after the fact) impossible to publish silently.
+ *
+ * Re-parses `index` first so this works identically whether it is called
+ * with the snake_case document `generate()` just built (`computed_statistics`)
+ * or the camelCase `index.computedStatistics` `parseParquetIndex` already
+ * produced for `check()` -- both carry the original snake_case key, so a
+ * fresh parse always finds it.
+ * Exported (task 18), with an added `options.sampleGroups`, so
+ * `tools/gazetteer-conformance.mjs` can run this same data-vs-claim audit
+ * against a PUBLISHER's declaration, bounded to a small sample rather than
+ * the full re-read `--check`/`generate()` do (sensible for a build step
+ * that already has the real bytes in hand; not sensible for a conformance
+ * tool spot-checking someone else's multi-hundred-MB catalog).
+ * @param {any} index
+ * @param {import('hyparquet').AsyncBuffer} file
+ * @param {any} realMetadata
+ * @param {{ sampleGroups?: number[] }} [options] `sampleGroups`, when given, limits the
+ *   re-derivation (and so the comparison) to those ABSOLUTE row-group indices instead of
+ *   every group. Omitted (the default, what `generate()`/`check()` pass), every group is
+ *   checked -- unchanged from before this parameter existed.
+ */
+export async function verifyComputedStatistics(index, file, realMetadata, options = {}) {
+  const parsed = parseParquetIndex(JSON.parse(JSON.stringify(index)));
+  // The reader DROPS a `computed_statistics` block it cannot use rather than
+  // refusing the document (finding 4, §6.8 rule 1) -- which would otherwise
+  // let `--check` pass a malformed block by finding nothing to check. Here,
+  // where the question is "is this document publishable", it is a failure.
+  if (index.computed_statistics !== undefined && parsed.computedStatistics === undefined) {
+    throw new Error('computed_statistics is present but unusable -- a 1.1-aware reader drops it, so it would be published as a claim nothing can read');
+  }
+  const statsColumns = parsed.computedStatistics ? Object.keys(parsed.computedStatistics) : [];
+  const bboxColumn = parsed.geometry?.derived === 'data' ? parsed.geometry.column : null;
+  if (statsColumns.length === 0 && !bboxColumn) return;
+
+  const fresh = await computeDataDerivedStats(file, realMetadata, { statsColumns, bboxColumn, groupIndices: options.sampleGroups });
+  const indices = fresh.groupIndices; // position -> absolute row-group index (identity when no sample was requested)
+
+  for (const col of statsColumns) {
+    const claimed = parsed.computedStatistics[col];
+    // A one-sided block (§6.9's own `"level": { "min": [...] }` example)
+    // claims nothing on the absent side, and the reader filled it with
+    // nulls -- so there is nothing to compare there. Presence is read off
+    // the RAW document, which `parseParquetIndex` carries through verbatim.
+    const rawBlock = index.computed_statistics?.[col] ?? {};
+    const got = fresh.statistics[col];
+    for (let pos = 0; pos < got.min.length; pos++) {
+      const g = indices[pos];
+      for (const side of /** @type {const} */ (['min', 'max'])) {
+        if (rawBlock[side] === undefined) continue;
+        const want = widenedBound(got[side][pos], side);
+        if ((claimed[side][g] ?? null) !== (want ?? null)) {
+          throw new Error(`computed_statistics["${col}"].${side}[${g}] is ${JSON.stringify(claimed[side][g])}, but the real data gives ${JSON.stringify(want)}`);
+        }
+      }
+    }
+  }
+
+  if (bboxColumn) {
+    for (let pos = 0; pos < fresh.bbox.length; pos++) {
+      const g = indices[pos];
+      const claimed = parsed.geometry.bbox[g] ?? null;
+      const got = widenedBbox(fresh.bbox[pos]);
+      const equal =
+        (claimed === null && got === null) ||
+        (Array.isArray(claimed) && Array.isArray(got) && claimed.length === 4 && claimed.every((v, i) => v === got[i]));
+      if (!equal) {
+        throw new Error(`geometry.bbox[${g}] (derived:"data") is ${JSON.stringify(claimed)}, but the real data gives ${JSON.stringify(got)}`);
+      }
+    }
+  }
+}
+
+/**
+ * A raw per-row-group bbox as JSON can carry it: the two lower corners
+ * widened DOWN and the two upper ones UP (`widenedBound`), so an enclosing
+ * box can only ever grow, never shrink, through the coercion. `null` if any
+ * corner has no sound claim.
+ * @param {(number|bigint)[]|null|undefined} b
+ */
+function widenedBbox(b) {
+  if (!b) return null;
+  const out = [widenedBound(b[0], 'min'), widenedBound(b[1], 'min'), widenedBound(b[2], 'max'), widenedBound(b[3], 'max')];
+  return out.some((v) => v === null) ? null : out;
+}
+
+/**
  * Warnings that do not fail the build. `footerLength` is the real
  * parquet footer's byte length (thrift metadata + the 8-byte trailer) --
  * NOT the parquet file's own byte length, which is three to four orders
@@ -254,7 +560,12 @@ function verifyRoundTrip(index, realMetadata) {
  */
 function warningsFor(index, footerLength) {
   const warnings = [];
-  if (!index.geometry) warnings.push('no geometry bbox available: every area query against this file will be a full scan');
+  // Finding 3: "has a geometry block" is not "has a bbox". A block whose
+  // every group is null prunes nothing, so the full-scan warning is exactly
+  // as true there as with no block at all.
+  if (!index.geometry || !index.geometry.bbox.some((b) => Array.isArray(b))) {
+    warnings.push('no geometry bbox available: every area query against this file will be a full scan');
+  }
   const rawLength = JSON.stringify(index).length;
   if (rawLength > footerLength * 0.05) {
     warnings.push(`the index is ${rawLength} bytes, more than 5% of the real footer (${footerLength}) it replaces -- the column list may be wide enough that the footer is the better deal`);
@@ -278,7 +589,74 @@ async function generate(input, options) {
     generator: GENERATOR,
   });
 
+  // Task 12: computed_statistics / a data-derived geometry bbox -- read
+  // directly from the column data, never from footer statistics (§6.9).
+  if (options.computedStats?.length || options.computedBbox) {
+    const requested = [...(options.computedStats ?? []), ...(options.computedBbox ? [options.computedBbox] : [])];
+    const notInFooter = requested.filter((name) => !index.coverage.file_columns.includes(name));
+    if (notInFooter.length) {
+      throw new Error(`--computed-stats/--computed-bbox column(s) not in the footer's schema: ${notInFooter.join(', ')}`);
+    }
+    if (options.computedBbox && !index.coverage.columns.includes(options.computedBbox)) {
+      throw new Error(`--computed-bbox ${options.computedBbox} must also be named in --columns (geometry.column must be a covered column, §6.7)`);
+    }
+    // Finding 10: `--computed-bbox` used to silently overwrite a geometry
+    // block that came from the footer's own GeospatialStatistics -- throwing
+    // away the file's real, free, authoritative bounds in favour of a
+    // computed box over a different column. The publisher picks one.
+    if (options.computedBbox && index.geometry && index.geometry.column !== options.computedBbox) {
+      throw new Error(
+        `--computed-bbox ${options.computedBbox} would overwrite the footer-native geometry bbox of "${index.geometry.column}": pick one (pass --geometry '' to drop the native bbox, or drop --computed-bbox)`,
+      );
+    }
+
+    const computed = await computeDataDerivedStats(source.file, realMetadata, {
+      statsColumns: options.computedStats ?? [],
+      bboxColumn: options.computedBbox ?? null,
+    });
+
+    if (options.computedStats?.length) {
+      const statistics = Object.fromEntries(
+        Object.entries(computed.statistics).map(([col, { min, max }]) => [
+          col,
+          { min: min.map((v) => widenedBound(v, 'min')), max: max.map((v) => widenedBound(v, 'max')) },
+        ]),
+      );
+      // Finding 1: a column that produced NO bound in ANY group is not a
+      // numeric column (or holds nothing but nulls/NaN/±Infinity) -- the
+      // all-null block that would otherwise be published is a claim with
+      // nothing in it, and `--check` re-derives the same all-nulls and
+      // blesses it. Refuse instead. SOME null groups is legitimate (sparse
+      // data) and stays.
+      const empty = Object.entries(statistics)
+        .filter(([, { min, max }]) => min.every((v) => v === null) && max.every((v) => v === null))
+        .map(([col]) => col);
+      if (empty.length) {
+        throw new Error(`--computed-stats column(s) produced no finite bounds -- not a numeric column? ${empty.join(', ')}`);
+      }
+      index.computed_statistics = statistics;
+    }
+    if (options.computedBbox) {
+      const bbox = computed.bbox.map(widenedBbox);
+      // Finding 3: same rule for the bbox. An all-null `geometry.bbox`
+      // published with `coverage.geometry_statistics` set told a client
+      // "area queries can be pruned here" about a column that is not an
+      // {xmin,ymin,xmax,ymax} struct at all -- and suppressed the
+      // "full scan" warning on the way out.
+      if (bbox.every((b) => b === null)) {
+        throw new Error(
+          `--computed-bbox ${options.computedBbox} produced no finite bounds in any row group -- not an {xmin,ymin,xmax,ymax} struct of numbers?`,
+        );
+      }
+      index.geometry = { column: options.computedBbox, bbox, derived: 'data' };
+      index.coverage.geometry_statistics = [options.computedBbox];
+    }
+    // Finding 6: the document now carries a §6.9 feature, so it is 1.1.
+    index.spec = specVersionFor(index);
+  }
+
   verifyRoundTrip(index, realMetadata);
+  await verifyComputedStatistics(index, source.file, realMetadata);
 
   const json = options.indent ? JSON.stringify(index, null, 2) : JSON.stringify(index);
   const outPath = outputPathFor(input, options);
@@ -290,15 +668,22 @@ async function generate(input, options) {
   console.log(`  footer requests: ${source.requests}, footer read in ${elapsedMs} ms`);
   console.log(`  index: ${json.length} bytes raw, covering ${index.coverage.columns.length}/${index.coverage.file_columns.length} columns, ${index.row_groups.num_rows.length} row groups, ${index.num_rows} rows`);
   if (index.coverage.statistics.length) console.log(`  statistics carried for: ${index.coverage.statistics.join(', ')}`);
-  if (index.geometry) console.log(`  geometry bbox carried for: ${index.geometry.column}`);
+  if (index.geometry) console.log(`  geometry bbox carried for: ${index.geometry.column}${index.geometry.derived === 'data' ? ' (computed from data)' : ''}`);
+  if (index.computed_statistics) console.log(`  computed_statistics carried for: ${Object.keys(index.computed_statistics).join(', ')}`);
   return outPath;
 }
 
 async function check(input, options) {
   const indexPath = resolve(options.check);
   const doc = JSON.parse(readFileSync(indexPath, 'utf8'));
-  const index = parseParquetIndex(doc); // throws on anything structurally wrong (§9.4)
-  if (index.spec !== INDEX_SPEC) throw new Error(`unexpected spec ${index.spec}`); // parseParquetIndex already enforces this; stated for clarity
+  const index = parseParquetIndex(doc); // throws on anything structurally wrong (§9.4), including a non-1.x spec
+  // Finding 6: any `cng-pqidx/1.<minor>` is accepted (§6.8 rule 1) -- this
+  // used to insist on the literal 1.0 and so refused the 1.1 documents the
+  // generator itself now writes. What IS checked is that the declared minor
+  // is not below what the document's own contents need.
+  if (specVersionFor(doc) === INDEX_SPEC_1_1 && index.spec === INDEX_SPEC) {
+    throw new Error(`spec is ${JSON.stringify(index.spec)}, but this document carries a §6.9 feature, which needs ${JSON.stringify(INDEX_SPEC_1_1)}`);
+  }
 
   const source = await openSource(input);
   const realMetadata = await hyparquet.parquetMetadataAsync(source.file, { initialFetchSize: 65_536, geoparquet: false });
@@ -313,9 +698,16 @@ async function check(input, options) {
   }
 
   verifyRoundTrip(index, realMetadata);
+  // Finding 9: without `--check-sample`, re-deriving `computed_statistics`
+  // reads EVERY row group of every computed column -- a full projected
+  // download of those columns. `--check-sample N` bounds it to N evenly
+  // spaced groups, which is a spot check, not a proof.
+  const sampleGroups = options.checkSample ? sampleGroupIndices(realMetadata.row_groups.length, options.checkSample) : undefined;
+  await verifyComputedStatistics(index, source.file, realMetadata, { sampleGroups });
 
   const footerLength = index.file.footer_length ?? Number(realMetadata.metadata_length) + 8;
   for (const w of warningsFor(index, footerLength)) console.warn(`[warn] ${indexPath}: ${w}`);
+  if (sampleGroups) console.log(`  computed_statistics checked on ${sampleGroups.length}/${realMetadata.row_groups.length} row groups (--check-sample): a spot check, not a proof`);
   console.log(`${indexPath} checks out against ${input}`);
   return true;
 }
@@ -342,4 +734,11 @@ async function main() {
   }
 }
 
-main();
+// Task 18: `verifyRoundTrip`/`verifyComputedStatistics` are now exported
+// for `tools/gazetteer-conformance.mjs` to import and reuse -- which means
+// this file can be `import`ed without running as a CLI. Only run `main()`
+// when this file is the one actually invoked (`node tools/make-parquet-index.mjs …`),
+// never when another script imports it.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main();
+}

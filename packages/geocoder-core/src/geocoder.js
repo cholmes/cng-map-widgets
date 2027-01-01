@@ -18,9 +18,12 @@ import {
   searchRangeIndex,
   readRangeGroup,
   findCandidateGroups,
+  selectCandidateGroups,
+  footerLevelBounds,
   prefixRange,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
+  DEFAULT_GROUP_CACHE_SIZE,
 } from './index-loader.js';
 import {
   resolveAliasTable,
@@ -408,11 +411,21 @@ export class Geocoder {
     this._rangeEncoding = null;
     this._postalPattern = null;
     this._labels = null;
-    /** LRU of decoded row groups, for the address ladder's repeated probes
-     *  into the same neighbourhood of the index. Keyed by group index;
-     *  insertion order is the recency order (re-set on hit). */
-    this._addressGroupCache = new Map();
-    this._addressGroupCacheMax = options.addresses?.groupCacheSize ?? 24;
+    /** Size of the row-group LRU `_doLoad` asks `openRangeIndex` to attach
+     *  to `this._range` (`handle.groupCache`, see index-loader.js's
+     *  `createGroupCache`) -- shared by the address ladder's repeated
+     *  probes into the same neighbourhood of the index (see
+     *  `_readAddressRangeGroup`) AND plain search's overlapping
+     *  keystroke-to-keystroke row groups (`searchRangeIndex`). One cache
+     *  per handle, not two -- so this is NOT an address-only setting
+     *  despite where it used to live. `GeocoderOptions.groupCacheSize` is
+     *  the top-level field; `addresses.groupCacheSize` is kept working as
+     *  an alias (the top-level field wins when both are given), since
+     *  that's where published code and the README already point it.
+     *  Falls back to `DEFAULT_GROUP_CACHE_SIZE`, not either consumer's
+     *  own per-query cap -- see that constant's doc comment (index-loader.js)
+     *  for why the two must differ. */
+    this._groupCacheSize = options.groupCacheSize ?? options.addresses?.groupCacheSize ?? DEFAULT_GROUP_CACHE_SIZE;
 
     /** @type {'idle'|'loading'|'ready'|'error'} */
     this._state = 'idle';
@@ -547,7 +560,6 @@ export class Geocoder {
     signal?.throwIfAborted();
     await this._resolveAddressMetadata(manifest, signal);
     signal?.throwIfAborted();
-
     const declaredBytes = manifest.index?.size ?? 0;
     let strategy = this._loadStrategyOption;
     if (strategy === 'auto') strategy = declaredBytes <= this._fullLoadMaxBytes ? 'full' : 'range';
@@ -570,9 +582,34 @@ export class Geocoder {
     // see `initialFetchSizeOf`. Absent on an older manifest -> `undefined`
     // -> `openRangeIndex`'s own default (unchanged).
     const footerBytes = initialFetchSizeOf(manifest.index);
+    // Task 3 ("retire the HEAD"): the manifest already declares the
+    // index's own byte length (`index.size`, used just above to pick
+    // full-vs-range); hand it to `openRangeIndex` too, so hyparquet's
+    // `asyncBufferFromUrl` skips the HEAD request it would otherwise issue
+    // just to learn what this manifest field already answers.
+    // `toFiniteNumber` makes a non-numeric or absent `size` come out
+    // `undefined` -- `openRangeIndex`'s own default, today's behavior,
+    // unchanged.
+    const rangeOptions = {
+          ...indexProjection,
+          byteLength: toFiniteNumber(manifest.index?.size),
+          // Follow-up "plain-search row-group cache": ONE cache per handle
+          // (`handle.groupCache`), shared by the address ladder and plain
+          // search alike -- see `_groupCacheSize`'s own comment.
+          groupCacheSize: this._groupCacheSize,
+          // Task 5, "projected group reads": `_resolveAddressMetadata`
+          // (above, in `_doLoad`) already resolved `manifest.range_encoding`
+          // onto `this._rangeEncoding` -- its `columns`, when a catalog
+          // renamed `addr_low`/`addr_high`/`addr_parity` away from the
+          // contract's own names, is what a range-mode group read must ask
+          // for under those real names instead (`index-loader.js`'s
+          // `rangeProjectionColumns`). Absent declaration -> `columns`
+          // absent -> `[]` -> no-op, same projection as the contract alone.
+          rangeEncodingColumns: Object.values(this._rangeEncoding?.columns ?? {}),
+    };
     const mainIndexRaw = strategy === 'full'
       ? this._deps.loadFullIndex(parquetUrl, this._fetch, indexProjection)
-      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, indexProjection);
+      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, rangeOptions);
 
     const applyMainIndex = (handle) => {
       if (strategy === 'full') this._full = handle;
@@ -783,26 +820,17 @@ export class Geocoder {
    * groups again on the next keystroke. With it, a widening stage usually
    * costs nothing: its extra candidates land in groups the first stage
    * already read.
+   *
+   * Follow-up "plain-search row-group cache": the LRU itself moved to
+   * `index-loader.js`'s `createGroupCache`, attached by `openRangeIndex`
+   * as `this._range.groupCache` -- the SAME cache `searchRangeIndex` now
+   * consults for plain search's own overlapping keystrokes. This method
+   * is now just `readRangeGroup`'s cache-consulting behavior, named for
+   * where the ladder calls it from.
    * @param {number} index
    */
   _readAddressRangeGroup(index) {
-    const cached = this._addressGroupCache.get(index);
-    if (cached) {
-      this._addressGroupCache.delete(index);
-      this._addressGroupCache.set(index, cached);
-      return cached;
-    }
-    const promise = readRangeGroup(this._range, index).catch((err) => {
-      // A failed read must not poison the cache: the next keystroke should
-      // try again, not replay the failure.
-      this._addressGroupCache.delete(index);
-      throw err;
-    });
-    if (this._addressGroupCache.size >= this._addressGroupCacheMax) {
-      this._addressGroupCache.delete(this._addressGroupCache.keys().next().value);
-    }
-    this._addressGroupCache.set(index, promise);
-    return promise;
+    return readRangeGroup(this._range, index);
   }
 
   /**
@@ -814,6 +842,22 @@ export class Geocoder {
    * several probes whose combined answer is the query -- so it must not
    * touch that side channel, and it wants the complete row set rather
    * than a first wave of it.
+   *
+   * **Never answered from the prominent index** (task 14b), unlike
+   * `_searchRows`, which falls back to it as the deliberate first wave of
+   * two-wave search. A prominent index is a *non-address subset by
+   * construction* -- the prominent places of a gazetteer, not its 786,159
+   * address rows -- so a rung probing it finds nothing, or finds the one
+   * accidental row the subset happens to carry, and either way the answer
+   * is about which subset a publisher chose rather than about the query.
+   * There is no second wave to correct a ladder answer with, either: the
+   * ladder is what runs *because* the first wave found nothing, and its
+   * output is what `search()` returns. `_runSearch` is where the real
+   * index is waited for before any of this runs; this `return []` is the
+   * backstop for the one case that wait cannot fix -- a main index that
+   * failed to load at all -- where no answer is the honest answer.
+   * (`_addressRowSource`, rung 2's seam, has always behaved this way:
+   * `null` rather than a prominent-backed source.)
    * @param {string} prefixNorm
    * @returns {Promise<object[]>}
    */
@@ -828,10 +872,6 @@ export class Geocoder {
         concurrency: RANGE_GROUP_CONCURRENCY,
         maxGroups: RANGE_MAX_CANDIDATE_GROUPS,
       });
-    }
-    if (this._prominentFull) {
-      const [start, end] = prefixRange(this._prominentFull.nameNorms, prefixNorm);
-      return this._prominentFull.rows.slice(start, end);
     }
     return [];
   }
@@ -1162,7 +1202,26 @@ export class Geocoder {
     if (generation !== this._searchGeneration) return []; // superseded: resolve to [], never reject
 
     const t0 = performance.now();
-    const results = await this._runSearch(prefix, options);
+    let results;
+    try {
+      results = await this._runSearch(prefix, options, generation);
+    } catch (err) {
+      // The same treatment `load()` gets four lines up, and for the same
+      // documented promise: "a superseded search resolves to `[]`, never
+      // rejects" (AGENTS.md recipe 1, this package's README). Range mode
+      // made this reachable: `_searchRangeRowsFirstWave` now rejects when
+      // its first group read fails, where it used to hang -- so a query
+      // whose read 502s while a later keystroke supersedes it would
+      // otherwise reject a promise nobody is still interested in.
+      // A failed query's parked completion promise belongs to nothing: left
+      // on the instance, the next query that answers from the full or
+      // prominent index would hand this dead query's promise to
+      // `_scheduleRangeCompletionWave` and re-rank the wrong rows under its
+      // own generation.
+      this._rangeCompletionPromise = null;
+      if (generation !== this._searchGeneration) return [];
+      throw err;
+    }
     // Read and clear immediately: nothing else can run between
     // `_runSearch` returning and this line (no `await`), so a
     // same-instance call already in flight for a *different* query can
@@ -1202,7 +1261,7 @@ export class Geocoder {
         if (handle === null) return; // the main index itself failed to load; no final wave to offer
         if (generation !== this._searchGeneration) return; // superseded by a later search() call
         options.signal?.throwIfAborted();
-        const wave2Results = await this._runSearch(prefix, options);
+        const wave2Results = await this._runSearch(prefix, options, generation);
         // A re-run that itself lands in range mode's own first-wave/
         // completion-wave split schedules its own completion wave via
         // the same side channel `search()` reads -- but nobody is awaiting
@@ -1255,13 +1314,126 @@ export class Geocoder {
       .catch(() => {}); // AbortError (user signal) or an abandoned generation: silently dropped, same as _scheduleSecondWave
   }
 
-  async _runSearch(prefix, options) {
+  /**
+   * @param {string} prefix
+   * @param {import('./types.js').SearchOptions} options
+   * @param {number} [generation] the `search()` call's own generation, so the
+   *   mid-wait supersession check below tests the generation this query
+   *   STARTED under rather than whatever the field says once the wait is over.
+   */
+  async _runSearch(prefix, options, generation = this._searchGeneration) {
     const minPrefixLength = this._options.minPrefixLength ?? 1;
     if (prefix.length < minPrefixLength) return [];
     const queryNorm = this._normalize(prefix);
     const limit = options.limit ?? this._options.limit ?? 10;
-    const rows = await this._searchRows(queryNorm);
+    const rows = await this._searchRows(queryNorm, options);
     const results = this._rankAndFilter(rows, queryNorm, options, limit);
+
+    // Address matching (0.5.1): the retry ladder, when this gazetteer
+    // publishes addresses.
+    //
+    // **Only when the prefix search found nothing**, exactly like the
+    // fuzzy fallback below it and for the same reason: a non-empty result
+    // list is never reordered or augmented, so no rung of the ladder can
+    // demote an answer the plain search already got right. An earlier
+    // draft also ran it when the results carried no row for the house
+    // number asked for -- but a prefix match on an address query always
+    // begins with that number, by construction, so that condition is
+    // unreachable, and keeping it would have been three lines of
+    // never-executed branch plus a merge order to get wrong.
+    // Task 14b, "address probes must not be answered from the prominent
+    // index". An empty result here, on a catalog that publishes both a
+    // prominent index and address rows, may mean nothing more than "the
+    // main index is still opening and the fast wave searched a subset that
+    // holds no addresses" -- 1-2s on a live catalog, and the whole window
+    // in which a user types an address. Cold, the ladder below is
+    // *provably* a no-op: `_searchRowsPlain` and `_addressRowSource` both
+    // refuse the prominent rows (see `_searchRowsPlain`), and with neither
+    // `_full` nor `_range` set there is nothing else for a rung to read.
+    // So the only way to answer an address query inside that window is to
+    // wait for the main index and start the query over against it.
+    //
+    // **But waiting is the expensive answer, and most queries do not need
+    // it.** Fix round 1 (review finding): gated on `results.length === 0`
+    // alone, this made EVERY cold first-wave miss pay the main footer open
+    // -- measured 24ms -> 2893ms median on St. Louis's non-address typos,
+    // about 100x, for the same hit rate. Those are exactly the queries the
+    // prominent index exists to answer: the prefix search missed, but the
+    // Jaro-Winkler fuzzy fallback scanning the prominent rows answers 15 of
+    // 16 of them in tens of milliseconds. So the fast wave is given its
+    // FULL turn first -- prefix search, then the fuzzy fallback over the
+    // prominent rows -- and only a query the prominent subset cannot
+    // answer *at all* pays the wait.
+    //
+    // With one exception, which is the gate below: **a query that opens
+    // with a house number never lets the fuzzy scan pre-empt the wait.**
+    // `parseAddressQuery` is the test -- the same parse rung 2 runs on --
+    // and a leading number is the one unambiguous thing a person types
+    // when they mean an address. Without this, "1 Memorial Dr" cold is
+    // answered by the prominent street row "S Memorial Dr" at fuzzy
+    // similarity rather than by the directional rung's "1 S Memorial Dr,
+    // St. Louis, MO 63102", which is requirement 1's hole reopening.
+    // Street suffixes are deliberately NOT part of this test, though
+    // `looksLikeAddress` (address.js) offers them: on an address
+    // gazetteer, a typo'd street NAME carries a suffix too ("oilve st",
+    // "gravios ave"), so gating on suffixes puts the whole non-address
+    // typo corpus back on the slow path -- the regression this round
+    // exists to undo.
+    //
+    // The gate admits false negatives by design -- a numberless address
+    // query ("blanc rd") is treated as a place name -- and each one costs
+    // the awaited promise the ladder's better answer. What it does NOT
+    // cost is correctness of the two-wave contract: a false negative
+    // degrades to exactly the pre-14b behaviour, a fast first wave
+    // corrected by the second `'results'` event once the main index lands,
+    // and the fuzzy answer it returns meanwhile is a real row of the
+    // catalog, not a prominent-derived address. A false negative the
+    // prominent rows cannot answer at all still waits, because the wait is
+    // below the fuzzy attempt, not instead of it.
+    //
+    // Re-running `_runSearch` after the wait, rather than just calling the
+    // ladder, is deliberate: a plain address hit ("4100 Delmar") is
+    // answered by the prefix search, not by any rung, and rung 1
+    // deliberately skips `variants[0]` because "the caller already searched
+    // it" -- which, cold, the caller searched against the wrong index. The
+    // recursion is depth-1 by construction: `_mainReady` is true on
+    // re-entry (`_mainReadyPromise` never rejects, and resolving it is what
+    // sets the flag), so this branch cannot be taken twice.
+    //
+    // Superseded-search semantics are unchanged across the wait:
+    // `search()`'s own generation check still turns a superseded call into
+    // `[]`, and nothing here introduces a rejection path
+    // (`_mainReadyPromise` settles, win or lose). `options.signal` is
+    // re-checked after the wait for the same reason every rung checks it.
+    //
+    // **And the generation is re-checked before the re-run** (review
+    // finding I1). `search()` does not cancel a superseded call -- it
+    // bumps `_searchGeneration` and discards the result -- which is free
+    // while each superseded call is cheap. This wait makes them expensive
+    // AND synchronises them: every keystroke typed inside the 1-2s open
+    // window parks on the same `_mainReadyPromise`, so without this check
+    // all of them recurse into a full range search at the instant it
+    // resolves (`2108 Blair Ave` is ~12 of them, the short prefixes among
+    // them each up to the 24-group cap). Bailing returns the empty
+    // `results`, which `search()`'s own check turns into `[]` -- the
+    // documented "a superseded search resolves to `[]`, never rejects",
+    // unchanged -- and costs the still-current query nothing.
+    if (this._addressesEnabled && results.length === 0 && !this._mainReady && this._mainReadyPromise) {
+      const numbered = parseAddressQuery(queryNorm) !== null;
+      const fast = numbered ? null : await this._fuzzyFallback(queryNorm, options, limit);
+      if (fast?.length) return fast;
+      await this._mainReadyPromise;
+      if (generation !== this._searchGeneration) return results; // superseded mid-wait: do not re-run
+      options.signal?.throwIfAborted();
+      if (this._mainReady) return this._runSearch(prefix, options, generation);
+      // The main index failed to load outright. Nothing below could read a
+      // row anyway (the ladder has no row source and `_searchRowsPlain`
+      // refuses the prominent rows), so the fuzzy fallback is all that is
+      // left -- run it now if the house-number gate above skipped it.
+      // `null` from it means it must not run at all, which leaves the
+      // (empty) prefix results.
+      return (fast ?? (await this._fuzzyFallback(queryNorm, options, limit))) ?? results;
+    }
 
     // Address matching (0.5.1): the retry ladder, when this gazetteer
     // publishes addresses.
@@ -1281,16 +1453,31 @@ export class Geocoder {
     }
     if (results.length > 0) return results;
 
-    // Fuzzy fallback (design doc §3.2 amendment, 2026-11-13; adapted from
-    // Development Seed's gazet, see fuzzy.js): only ever runs when the
-    // normal prefix search produced NOTHING -- a non-empty result list is
-    // never reordered or augmented, so this is zero-risk to the ranking
-    // above. The async scan yields to the event loop between chunks, so a
-    // large in-memory index never blocks the main thread; a search
-    // superseded mid-scan still resolves [] via `search()`'s existing
-    // generation check, same as every other slow path.
+    const fuzzy = await this._fuzzyFallback(queryNorm, options, limit);
+    return fuzzy ?? results;
+  }
+
+  /**
+   * Fuzzy fallback (design doc §3.2 amendment, 2026-11-13; adapted from
+   * Development Seed's gazet, see fuzzy.js): only ever called when the
+   * normal prefix search produced NOTHING -- a non-empty result list is
+   * never reordered or augmented, so this is zero-risk to the ranking it
+   * follows. The async scan yields to the event loop between chunks, so a
+   * large in-memory index never blocks the main thread; a search superseded
+   * mid-scan still resolves [] via `search()`'s existing generation check,
+   * same as every other slow path.
+   *
+   * `null`, not `[]`, when it must not run at all (`fuzzy: false`, too
+   * short a query, or nothing resident to scan -- a range-mode index with
+   * no `prominent_index`, since the fallback never range-reads) -- so a
+   * caller can tell "the fallback found nothing" from "there was no
+   * fallback", which is what `_runSearch`'s cold-address branch decides
+   * on.
+   * @returns {Promise<import('./types.js').SearchResult[] | null>}
+   */
+  async _fuzzyFallback(queryNorm, options, limit) {
     const fuzzyRows = this._fuzzyRows(queryNorm);
-    if (!fuzzyRows) return results;
+    if (!fuzzyRows) return null;
     const candidates = await fuzzyScanAsync(fuzzyRows, queryNorm, this._fuzzy);
     return this._rankFuzzy(candidates, queryNorm, options, limit);
   }
@@ -1403,14 +1590,15 @@ export class Geocoder {
    * only happen while `_doLoad` itself is still running (never after
    * `load()` has resolved to its caller).
    * @param {string} queryNorm
+   * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    */
-  async _searchRows(queryNorm) {
+  async _searchRows(queryNorm, options = {}) {
     if (this._mainReady) {
       if (this._full) {
         const [start, end] = prefixRange(this._full.nameNorms, queryNorm);
         return this._full.rows.slice(start, end);
       }
-      if (this._range) return this._searchRangeRowsFirstWave(queryNorm);
+      if (this._range) return this._searchRangeRowsFirstWave(queryNorm, options);
     }
     if (this._prominentFull) {
       const [start, end] = prefixRange(this._prominentFull.nameNorms, queryNorm);
@@ -1433,14 +1621,52 @@ export class Geocoder {
    * underlying `searchRangeIndex` call's full promise, which `search()`
    * reads immediately afterward to schedule the background completion
    * wave (`_scheduleRangeCompletionWave`) that fills in the rest.
+   *
+   * Task 11, "bounded selection in the client": which candidate groups get
+   * read, and in what order, is no longer blind name order.
+   * `selectCandidateGroups` (index-loader.js) decides both the read order
+   * and, when the candidate count exceeds `RANGE_MAX_CANDIDATE_GROUPS`,
+   * the membership -- exact-match groups first, however many there are,
+   * then the rest ranked by `footerLevelBounds`' `minLevel`, then (task
+   * 12) `maxPopulation` and bbox overlap when a host-supplied handle
+   * declares `computedStatistics`/`geometry` -- an ordinary catalog
+   * declares neither and still gets `maxPopulation`/`bbox` `undefined`
+   * on `bounds`, exactly as before this
+   * task -- and, when `options.viewport` is given, bbox overlap. Per the
+   * design doc's resolution 3 ("when candidates <= cap, B changes read
+   * order only"), a bound source reorders the read sequence EVEN BELOW
+   * the cap -- so a better-bounded group can land in this very first wave
+   * sooner, with the same final row set either way; only with no usable
+   * bound at all does this reduce to blind name order
+   * (`selectCandidateGroups`'s rules (a)/(c)). With no usable bound at all
+   * (`footerLevelBounds` returns `null` for every handle in this
+   * package's own tests, and for any catalog whose footer happens not to
+   * carry `level` statistics when the handle supplies no
+   * `computedStatistics`/`geometry` of its own), both below and above the cap
+   * reduce to exactly what `searchRangeIndex` always did.
    * @param {string} queryNorm
+   * @param {{ viewport?: import('@cngeo/spec').BBox }} [options]
    * @returns {Promise<object[]>}
    */
-  _searchRangeRowsFirstWave(queryNorm) {
+  _searchRangeRowsFirstWave(queryNorm, options = {}) {
     const handle = this._range;
     const allCandidates = findCandidateGroups(handle.groups, queryNorm);
-    const truncated = allCandidates.length > RANGE_MAX_CANDIDATE_GROUPS;
-    const totalGroups = truncated ? RANGE_MAX_CANDIDATE_GROUPS : allCandidates.length;
+    // An address query gets NO bound ranking. `minLevel` ascending is
+    // `rankByBounds`' most significant tier, and on an address gazetteer the
+    // address rows are the DEEPEST level (St. Louis: level 3 of 0-3), so a
+    // footer that carries `level` statistics ranks every group holding them
+    // last -- and a short address prefix whose candidate groups exceed the
+    // cap then has exactly those groups dropped by
+    // `selectCandidateGroups`' rule (b). `parseAddressQuery` is the same
+    // leading-house-number test the cold-start gate in `_runSearch` uses.
+    const bounds = parseAddressQuery(queryNorm) === null ? footerLevelBounds(handle) : null;
+    const order = selectCandidateGroups(handle.groups, allCandidates, {
+      cap: RANGE_MAX_CANDIDATE_GROUPS,
+      queryNorm,
+      bounds,
+      viewport: options.viewport,
+    });
+    const totalGroups = order.length; // `searchRangeIndex` recomputes `truncated` itself, against this same `order`.
     const firstBatchTarget = Math.min(RANGE_GROUP_CONCURRENCY, totalGroups);
 
     if (totalGroups === 0) {
@@ -1450,13 +1676,16 @@ export class Geocoder {
 
     let settledFirst = false;
     let resolveFirst;
-    const firstWavePromise = new Promise((resolve) => {
+    let rejectFirst;
+    const firstWavePromise = new Promise((resolve, reject) => {
       resolveFirst = resolve;
+      rejectFirst = reject;
     });
 
     const donePromise = searchRangeIndex(handle, queryNorm, {
       concurrency: RANGE_GROUP_CONCURRENCY,
       maxGroups: RANGE_MAX_CANDIDATE_GROUPS,
+      order,
       onBatch: (rowsSoFar, info) => {
         if (settledFirst || info.completed < firstBatchTarget) return;
         settledFirst = true;
@@ -1474,7 +1703,21 @@ export class Geocoder {
     // first-wave path above may never reach that await at all if
     // `searchRangeIndex` itself throws before calling `onBatch` enough
     // times. This mirrors `_mainReadyPromise`'s `.catch` in `_doLoad`.
-    donePromise.catch(() => {});
+    // ...and when it throws BEFORE the first wave could settle, that
+    // failure is this promise's only possible outcome: `onBatch` will never
+    // be called `firstBatchTarget` times, so without this the caller awaits
+    // forever -- a latent hang, found while the staleness path (since
+    // removed) needed the rejection to retry on. `search()`'s own
+    // generation-checked catch is what keeps a superseded query resolving
+    // `[]` rather than rejecting now that this rejects. A failure arriving
+    // AFTER the first wave settled stays swallowed, exactly as before --
+    // `search()`'s own `.catch` on the scheduled completion wave owns it
+    // from there.
+    donePromise.catch((err) => {
+      if (settledFirst) return;
+      settledFirst = true;
+      rejectFirst(err);
+    });
 
     this._rangeCompletionPromise = firstBatchTarget < totalGroups ? donePromise : null;
     return firstWavePromise;

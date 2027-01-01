@@ -1,8 +1,8 @@
 // @cngeo/geocoder-core -- the type contracts, as JSDoc typedefs.
 //
-// Declares no runtime value. See `@cngeo/spec`'s `types.js` for why this
-// file exists; the shapes here are read off `Geocoder`, `ranking.js` and
-// `address.js`.
+// Declares no runtime value, with one exception: `CONTRACT_COLUMNS` below.
+// See `@cngeo/spec`'s `types.js` for why the rest of this file exists; the
+// shapes here are read off `Geocoder`, `ranking.js` and `address.js`.
 
 /**
  * How the geometry for a selected result is fetched.
@@ -30,6 +30,13 @@
  * the constructor stores them and nothing merges them into a search, so
  * setting either one here is a silent no-op. Pass them to `search()`,
  * which is the only place they are read.
+ *
+ * `groupCacheSize` sizes the row-group LRU a range-mode index's handle
+ * carries (`handle.groupCache`, see index-loader.js's `createGroupCache`)
+ * -- shared by plain search AND the address ladder, not an address-only
+ * knob, despite `addresses.groupCacheSize` (below) being where it used to
+ * live and still working as an alias. The top-level field wins when both
+ * are given.
  * @typedef {{
  *   indexUrl?: string|string[],
  *   limit?: number,
@@ -39,6 +46,7 @@
  *   viewport?: import('@cngeo/spec').BBox,
  *   geometry?: GeometryResolverOptions,
  *   addresses?: boolean|'auto'|Record<string, unknown>,
+ *   groupCacheSize?: number,
  *   fuzzy?: boolean|{ minSimilarity?: number },
  *   ranking?: Record<string, unknown>,
  *   diversity?: Record<string, unknown>,
@@ -222,9 +230,57 @@
  *   'area:upgraded': { area: import('@cngeo/spec').Area, result: SearchResult, elapsedMs: number },
  *   'area:upgrade-cancelled': { area: import('@cngeo/spec').Area, result: SearchResult },
  *   'index:upgraded': { strategy: 'full'|'range', loadMs: number },
- *   warning: { code: string, message?: string, detail?: unknown },
+ *   warning: { code: string, message?: string, detail?: unknown, reason?: string, url?: string },
  *   error: import('@cngeo/spec').CngError,
  * }} GeocoderEvents
  */
 
-export {};
+/**
+ * The manifest contract's column list (AGENTS.md "The manifest contract" /
+ * design doc §6.2): required columns `name, name_norm, level, country,
+ * feature_id, source, bbox`, plus the columns a client reads when present
+ * but never requires -- `parent_name, parent_id, country_name, area_km2,
+ * geometry_ref, name_lang, alt_of, class, population, addr_low, addr_high,
+ * addr_parity` (the last three only for a catalog that declares address
+ * ranges, Recipe 1b).
+ *
+ * This is the one runtime value this file exports; everything else above
+ * is a JSDoc typedef only (see the file header). It is also the projection
+ * `index-loader.js`'s range-mode group reads ask `parquetReadObjects` for
+ * -- intersected against the file's own top-level schema columns, so a
+ * publisher's extras (Overture's `geometry` point column, anything else
+ * not on this list) are never decoded -- with `feature_id` requested under
+ * whatever name the manifest's `index.feature_id_column` actually renamed
+ * it to, and a catalog's declared `gazetteer:range_encoding.columns`
+ * renames unioned in on top. Copy this list verbatim when touching it: the
+ * e15 ranking corpora depend on `class`/`population` for ranking and on
+ * `addr_low`/`addr_high`/`addr_parity` for St. Louis interpolation, and a
+ * dropped column breaks either silently. `postal_code` (gazetteer
+ * extension v1.1.0) is read straight off the decoded row in geocoder.js's
+ * result projection; dropping it here silently hands `postal` back to the
+ * catalog's `gazetteer:postal_pattern`, which the range-mode test in
+ * postal-code.test.js exists to catch.
+ * @type {readonly string[]}
+ */
+export const CONTRACT_COLUMNS = Object.freeze([
+  'name',
+  'name_norm',
+  'level',
+  'country',
+  'feature_id',
+  'source',
+  'bbox',
+  'parent_name',
+  'parent_id',
+  'country_name',
+  'area_km2',
+  'geometry_ref',
+  'name_lang',
+  'alt_of',
+  'class',
+  'population',
+  'addr_low',
+  'addr_high',
+  'addr_parity',
+  'postal_code',
+]);

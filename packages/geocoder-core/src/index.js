@@ -17,6 +17,7 @@
 /** @typedef {import('./types.js').IndexInfo} IndexInfo */
 /** @typedef {import('./types.js').GeometryResolverOptions} GeometryResolverOptions */
 
+export { CONTRACT_COLUMNS } from './types.js';
 export { Geocoder, DEFAULT_INDEX_URL, VERSION, resolveResolutionMode } from './geocoder.js';
 export { resolveJoinKey, geometryRefRowRange, firstMatch, resolveGeometry, openBoundaryFile } from './geometry-resolver.js';
 export { CDN, loadHyparquet, setHyparquetModules, clearHyparquetModules } from './cdn.js';
@@ -52,10 +53,15 @@ export {
 export {
   prefixRange,
   findCandidateGroups,
+  selectCandidateGroups,
+  footerLevelBounds,
+  POPULATION_THRESHOLD,
   searchRangeIndex,
   readRangeGroup,
+  createGroupCache,
   DEFAULT_RANGE_GROUP_CONCURRENCY,
   DEFAULT_RANGE_MAX_CANDIDATE_GROUPS,
+  DEFAULT_GROUP_CACHE_SIZE,
 } from './index-loader.js';
 export {
   BUILT_IN_ALIAS_TABLES,

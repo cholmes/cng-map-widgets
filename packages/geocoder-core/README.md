@@ -141,6 +141,7 @@ Verified by [`docs/verify-snippets.mjs`](../../docs/verify-snippets.mjs)
 | `fuzzy` | `boolean \| { minSimilarity?, minQueryLength? }` | `{ minSimilarity: 0.9, minQueryLength: 3 }` | yes | The typo fallback below. `false` disables it. |
 | `geometry` | `GeometryResolverOptions` | `{ resolution: 'display' }` | yes | Defaults for `select()`. |
 | `addresses` | `boolean \| 'auto' \| AddressOptions` | `'auto'` | yes | Address matching — see [Addresses](#addresses). `'auto'` is on only for a catalog declaring `gazetteer:range_encoding`; `true` opts in against one that declares nothing. |
+| `groupCacheSize` | `number` | `DEFAULT_GROUP_CACHE_SIZE` (48) | yes | Size of the range-mode row-group LRU (`handle.groupCache`) — **shared** by plain search and the address ladder, not address-only despite `addresses.groupCacheSize` (kept working as an alias; this top-level field wins when both are given). Only read in `loadStrategy: 'range'`/`'auto'`-to-`'range'` mode. Plain search had no cache at all before this existed, so a plain-search-only page goes from 0 retained row groups to as many as 48 — ~307,000 decoded rows on the 5.6M-row Overture index. Size it down if that matters; `0` disables the cache, and a value that is not a finite number ≥ 1 (or `Infinity`, which is unbounded by design) falls back to the default. |
 | `onVersionSkew` | `'error' \| 'warn' \| 'ignore'` | `'error'` | yes | |
 | `fetch` | `typeof fetch` | `globalThis.fetch` | yes | Every request goes through this. |
 | `signal` | `AbortSignal` | — | **no** | Pass a signal to `load()`/`search()`/`select()` instead. |
@@ -178,7 +179,7 @@ annotated with `moreCount`. `maxPerGroup` caps rows per `(country, level)`
 group instead of shrinking the list. `maxPerGroup: null` disables the cap.
 
 `AddressOptions` (see [Addresses](#addresses)): `{ enabled, maxGroups = 24,
-maxVariants = 6, maxDirectionals = 8, relaxMinTokens = 2, groupCacheSize = 24,
+maxVariants = 6, maxDirectionals = 8, relaxMinTokens = 2, groupCacheSize,
 interpolate = true, directional = true, suffix = true, relax = true,
 suggest = true, locale, aliases }`. `enabled` is the tri-state behind
 `addresses: true | false | 'auto'` — omit it and the object still means
@@ -186,7 +187,11 @@ suggest = true, locale, aliases }`. `enabled` is the tri-state behind
 built-in folding table when the catalog declares none (an unrecognized one
 folds nothing, deliberately); `aliases` hands in a `gazetteer:aliases`-shaped
 table directly, and **wins over the catalog's**, so dropping it is the whole
-migration once a catalog declares its own.
+migration once a catalog declares its own. `groupCacheSize` here is an
+**alias** for the top-level `GeocoderOptions.groupCacheSize` (above) — it
+reads as an address setting because that's where it used to live, but the
+row-group cache it sizes is shared with plain search, and the top-level
+field wins when both are set.
 
 `GeometryResolverOptions`: `{ resolution = 'display', upgradeDisplay = false,
 filterVertexCeiling = 10_000, displayVertexCeiling = 200_000 }`.
@@ -260,6 +265,29 @@ ready and `search()` answers from it, tagging its `'results'` event
 query re-runs and a second `'results'` event fires with `wave: 'final'` — but
 only if it adds a row the first wave did not have. With no `prominent_index`
 there is always exactly one wave, tagged `'final'`.
+
+**On an addresses-enabled catalog, an address probe never answers from the
+prominent wave.** The prominent subset never carries address rows
+(`class: 'address'` rows are excluded by construction when it is built), so a
+cold query that opens with a house number — the one unambiguous signal that a
+person means an address — waits for the main range index to finish opening
+rather than being answered (wrongly, or not at all) from whatever street/POI
+rows happen to be resident: live-measured at 1–2+ seconds on St. Louis and
+Bexar. A query that the prominent wave **can** answer — a typo'd place name,
+any non-address query — is still given the fast wave's full turn first
+(prefix search, then the resident fuzzy fallback) and only pays the wait if
+that, too, comes back empty. One accepted trade-off: a numberless address
+query (`'blanc rd'`) is not recognized as an address and is read as a place
+name on the fast wave, answered from whichever resident row fuzzy-matches it,
+and corrected by the usual second `'results'` event once the main index lands
+— the two-wave contract above still holds, it is just slower to reach the
+right answer for that one case. Gating the wait on "the prefix search found
+nothing" alone (rather than on the house-number test) was tried and reverted:
+it made every cold first-wave miss — including the ordinary typos the
+prominent index exists to answer cheaply — pay the same wait, regressing
+St. Louis's non-address typo median roughly 100× (24 ms → 2,893 ms). See
+AGENTS.md's [Recipe 1b](../../AGENTS.md#recipe-1b--addresses-when-the-gazetteer-publishes-them)
+for the user-facing summary.
 
 ### `searchSync(prefix, options?) => SearchResult[]`
 
@@ -693,6 +721,22 @@ Full contract: design doc §6. Two live manifests to read:
 (52,398 rows, CC-BY-4.0) and
 [Overture](https://data.source.coop/portolan-mirrors/cn-gazetteer-overture/names/index.json)
 (5.6M rows, multilingual, ODbL-1.0 — share-alike).
+
+## Candidate-group ordering under truncation (experimental)
+
+A range-mode query whose candidate row groups exceed the 24-group cap has
+to choose which of them to read. `searchRangeIndex` takes an `order`
+option, which `selectCandidateGroups` computes from `footerLevelBounds` --
+per-row-group bounds read off already-fetched footer metadata (a `level`
+column's own statistics), plus `computedStatistics`/`geometry.bbox` if a
+host supplies a handle carrying them. The code ships and is exercised by
+tests, but its own measurement
+([`experiments/e15-gazetteer-sidecars/RESULTS.md`](../../experiments/e15-gazetteer-sidecars/RESULTS.md),
+"Candidate B") found **0 of 7 recall@5** on a dedicated truncation corpus:
+a per-row-group aggregate bound saturates exactly on the short,
+high-fan-out prefixes where truncation bites hardest, so the reordering
+collapses to the plain name order it started from. Treat `order` as an
+internal seam, not a setting to turn on.
 
 ## How `select()` finds a geometry
 

@@ -1,0 +1,72 @@
+{
+  "catalog": "bexar",
+  "indexUrl": "https://data.source.coop/isaaccorley/210maps/boundaries/bexar-gazetteer/collection.json",
+  "note": "997,118 rows, levels 1-3, 26.5 MB index on the range path. ONE ROW PER ADDRESS -- no parcel ranges, so nothing here is interpolated; it is the control against St. Louis's range encoding. Read with `addresses: true`.",
+  "prefix": [
+    { "q": "san antonio isd", "expectTopIds": ["isd-15", "curated-350"] },
+    { "q": "san antonio city hall", "expectTopIds": ["city-hall-1"] },
+    { "q": "alamo plaza", "expectTopIds": ["curated-430"] },
+    { "q": "alamo heights isd", "expectTopIds": ["isd-1", "curated-336"] },
+    { "q": "broadway", "expectTopIds": ["street-15590"] },
+    { "q": "fredericksburg rd", "expectTopIds": ["street-16736"] },
+    { "q": "blanco rd", "expectTopIds": ["street-20672"] },
+    { "q": "culebra rd", "expectTopIds": ["street-2868"] },
+    { "q": "bandera rd", "expectTopIds": ["street-20641"] },
+    { "q": "san pedro ave", "expectTopIds": ["street-9996"] },
+    { "q": "nacogdoches rd", "expectTopIds": ["street-8420"] },
+    { "q": "austin hwy", "expectTopIds": ["street-3269"] },
+    { "q": "e houston st", "expectTopIds": ["street-4582"] },
+    { "q": "w commerce st", "expectTopIds": ["street-5666"] },
+    { "q": "universal city blvd", "expectTopIds": ["street-49"] },
+    { "q": "converse el", "expectTopIds": ["school-894"] },
+    { "q": "helotes el", "expectTopIds": ["school-796"] },
+    { "q": "leon valley el", "expectTopIds": ["school-799"] }
+  ],
+  "truncation": [
+    { "q": "1", "expect": [] },
+    { "q": "2", "expect": [] }
+  ],
+  "typo": [
+    { "q": "fredricksburg rd", "expect": "Fredericksburg Rd, San Antonio" },
+    { "q": "blanc rd", "expect": "Blanco Rd, San Antonio" },
+    { "q": "culbera rd", "expect": "Culebra Rd, San Antonio" },
+    { "q": "bandrea rd", "expect": "Bandera Rd, San Antonio" },
+    { "q": "san pedor ave", "expect": "San Pedro Ave, San Antonio" },
+    { "q": "nacogdohces rd", "expect": "Nacogdoches Rd, San Antonio" },
+    { "q": "austn hwy", "expect": "Austin Hwy, San Antonio" },
+    { "q": "e housotn st", "expect": "E Houston St, San Antonio" },
+    { "q": "w commerec st", "expect": "W Commerce St, San Antonio" },
+    { "q": "broadwya", "expect": "Broadway, San Antonio" },
+    { "q": "alamo plza", "expect": "Alamo Plaza" },
+    { "q": "alamo hieghts isd", "expect": "Alamo Heights ISD" },
+    { "q": "san antonio city hal", "expect": "San Antonio City Hall" },
+    { "q": "san antoino isd", "expect": "San Antonio ISD" },
+    { "q": "universal city blv", "expect": "Universal City Blvd, San Antonio" },
+    { "q": "convrese el", "expect": "Converse El" },
+    { "q": "helotse el", "expect": "Helotes El" },
+    { "q": "leon valey el", "expect": "Leon Valley El" },
+    { "q": "300 alamo plza", "expect": "300 Alamo Plaza, San Antonio, TX" },
+    { "q": "200 e housotn st", "expect": "200 E Houston St, San Antonio, TX" },
+    { "q": "7400 san pedor ave", "expect": "7400 San Pedro Ave, San Antonio, TX" },
+    { "q": "4522 fredricksburg rd", "expect": "4522 Fredericksburg Rd, San Antonio, TX" },
+    { "q": "100 auditorum circle", "expect": "100 Auditorium Circle, San Antonio, TX" },
+    { "q": "600 hemisfiar plaza way", "expect": "600 Hemisfair Plaza Way, San Antonio, TX" },
+    { "q": "115 plaza de arams", "expect": "115 Plaza De Armas, San Antonio, TX" }
+  ],
+  "session": [
+    ["3", "30", "300", "300 a", "300 al", "300 ala", "300 alam", "300 alamo", "300 alamo plaza"],
+    ["f", "fr", "fre", "fred", "frede", "freder", "frederick", "fredericksburg rd"],
+    ["s", "sa", "san", "san a", "san an", "san ant", "san anton", "san antonio isd"],
+    ["7", "74", "740", "7400", "7400 s", "7400 sa", "7400 san", "7400 san pedro ave"]
+  ],
+  "address": [
+    { "q": "100 Military Plaza", "expect": "100 Military Plaza, San Antonio, TX" },
+    { "q": "300 Alamo Plaza", "expect": "300 Alamo Plaza, San Antonio, TX" },
+    { "q": "200 E Houston St", "expect": "200 E Houston St, San Antonio, TX" },
+    { "q": "7400 San Pedro Ave", "expect": "7400 San Pedro Ave, San Antonio, TX" },
+    { "q": "4522 Fredericksburg Rd", "expect": "4522 Fredericksburg Rd, San Antonio, TX" },
+    { "q": "100 Auditorium Cir", "expect": "100 Auditorium Circle, San Antonio, TX" },
+    { "q": "600 Hemisfair Plaza Way", "expect": "600 Hemisfair Plaza Way, San Antonio, TX" },
+    { "q": "115 Plaza De Armas", "expect": "115 Plaza De Armas, San Antonio, TX" }
+  ]
+}

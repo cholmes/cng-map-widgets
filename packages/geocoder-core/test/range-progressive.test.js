@@ -164,3 +164,23 @@ test('search(): a later search() supersedes an in-flight range completion wave f
   // completion wave), never 4.
   assert.ok(events.length <= 3, `expected at most 3 'results' emissions, got ${events.length}`);
 });
+
+test('search(): a rejected first wave leaves no completion promise behind for the next query to pick up', async () => {
+  // `_rangeCompletionPromise` is set synchronously by
+  // `_searchRangeRowsFirstWave` and read-and-cleared by `search()` on the
+  // way out -- but the rejection path returned without clearing it, so a
+  // failed range query left its dead promise on the instance for whichever
+  // later query answered without setting one of its own to hand to
+  // `_scheduleRangeCompletionWave`.
+  const groupCount = DEFAULT_RANGE_GROUP_CONCURRENCY + 7; // enough groups that a completion promise is parked at all
+  const { handle } = makeRangeFixture(groupCount);
+  setHyparquetModules({
+    hyparquet: { parquetReadObjects: async () => { throw new Error('502 from object storage'); } },
+    compressors: {},
+  });
+  const geocoder = makeGeocoder(handle, { limit: 50 });
+  await geocoder.load();
+
+  await assert.rejects(() => geocoder.search('place'), /502 from object storage/);
+  assert.equal(geocoder._rangeCompletionPromise, null, 'a failed query must not leave its completion promise on the instance');
+});
