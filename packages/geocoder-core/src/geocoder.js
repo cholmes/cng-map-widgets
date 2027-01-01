@@ -36,6 +36,7 @@ import {
   parseAddressQuery,
   looksLikeAddress,
   rangeFraction,
+  effectiveRangeParity,
   interpolateInBbox,
   interpolatedName,
   extractPostal,
@@ -994,12 +995,26 @@ export class Geocoder {
     const rows = [];
     const details = new Map();
     for (const { row, range } of matches.slice(0, Math.max(1, limit))) {
-      const lo = Math.min(range.low, range.high);
-      const hi = Math.max(range.low, range.high);
-      const fraction = rangeFraction(number, lo, hi);
+      let lo = Math.min(range.low, range.high);
+      let hi = Math.max(range.low, range.high);
       // How many addresses the run holds, for the output bbox's size: a
-      // parity-preserving range steps by 2.
-      const step = encoding.parity === 'preserved' && lo % 2 === hi % 2 ? 2 : 1;
+      // one-sided range steps by 2. The row's own `addr_parity` overrules
+      // the Collection's declaration here for the same reason it does in
+      // `rangeCovers` -- an `'even'` row is one side of the street even
+      // where the catalog declared `'mixed'`.
+      const parity = effectiveRangeParity(range, encoding.parity);
+      const step = parity === 'even' || parity === 'odd' || (parity === 'preserved' && lo % 2 === hi % 2) ? 2 : 1;
+      if (parity === 'even' || parity === 'odd') {
+        // A published bound of the wrong parity (publisher data error,
+        // e.g. an 'even' run declared 2105-2109) would overcount the run
+        // and mis-place the point: snap both bounds to the admitted run,
+        // so low + fraction * (high - low) lands on an admitted number.
+        const want = parity === 'even' ? 0 : 1;
+        if (lo % 2 !== want) lo += 1;
+        if (hi % 2 !== want) hi -= 1;
+        if (hi < lo) hi = lo;
+      }
+      const fraction = rangeFraction(number, lo, hi);
       const count = Math.max(1, Math.floor((hi - lo) / step) + 1);
       const point = interpolateInBbox(row.bbox, fraction, { count });
       if (!point) continue;

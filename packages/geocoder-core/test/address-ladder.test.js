@@ -134,6 +134,65 @@ test('range interpolation: structured addr_low/addr_high columns are preferred, 
   assert.equal(hit.interpolated.low, 2106);
 });
 
+test('range interpolation: an even row under a mixed declaration steps by 2', async () => {
+  // The row's own addr_parity overrules the Collection-level `parity` for
+  // the interpolation `step`, not just for coverage: an 'even' row is one
+  // side of the street even where the catalog declared 'mixed'.
+  const g = makeGeocoder(
+    [{ name: '2106-2110 Blair Ave', extra: { addr_low: 2106n, addr_high: 2110n, addr_parity: 'even' } }],
+    {
+      manifestExtra: {
+        range_encoding: { columns: { low: 'addr_low', high: 'addr_high', parity: 'addr_parity' }, max_span: 12, parity: 'mixed' },
+      },
+      options: { addresses: true },
+    },
+  );
+  const [hit] = await g.search('2108 Blair Ave');
+  assert.ok(hit, 'nothing resolved');
+  assert.equal(hit.interpolated.step, 2);
+  assert.equal(hit.interpolated.fraction, 0.5);
+});
+
+test('range interpolation: an even row rejects an odd number under a mixed declaration', async () => {
+  const g = makeGeocoder(
+    [{ name: '2106-2110 Blair Ave', extra: { addr_low: 2106n, addr_high: 2110n, addr_parity: 'even' } }],
+    {
+      manifestExtra: {
+        range_encoding: { columns: { low: 'addr_low', high: 'addr_high', parity: 'addr_parity' }, max_span: 12, parity: 'mixed' },
+      },
+      options: { addresses: true },
+    },
+  );
+  const hits = await g.search('2107 Blair Ave');
+  assert.equal(hits.length, 0, 'an odd number matched an even-only row');
+});
+
+test('range interpolation: a misaligned bound is snapped to the admitted run', async () => {
+  // Publisher data error: an 'even' row whose low/high are odd. The
+  // admitted addresses are 2106 and 2108, so 2106 interpolates at
+  // fraction 0 over a count of 2 -- not at 0.25 over an overcounted 3 --
+  // and the reported low/high are the admitted run, so that
+  // low + fraction * (high - low) lands on the number asked for.
+  const g = makeGeocoder(
+    [{ name: '2105-2109 Blair Ave', extra: { addr_low: 2105n, addr_high: 2109n, addr_parity: 'even' } }],
+    {
+      manifestExtra: {
+        range_encoding: { columns: { low: 'addr_low', high: 'addr_high', parity: 'addr_parity' }, max_span: 12, parity: 'mixed' },
+      },
+      options: { addresses: true },
+    },
+  );
+  const [low] = await g.search('2106 Blair Ave');
+  assert.ok(low, 'nothing resolved for the first admitted number');
+  assert.equal(low.interpolated.step, 2);
+  assert.equal(low.interpolated.low, 2106);
+  assert.equal(low.interpolated.high, 2108);
+  assert.equal(low.interpolated.fraction, 0);
+  const [high] = await g.search('2108 Blair Ave');
+  assert.ok(high, 'nothing resolved for the last admitted number');
+  assert.equal(high.interpolated.fraction, 1);
+});
+
 test('alias rung: an honorific spelled out resolves against an index that abbreviates it', async () => {
   const g = makeGeocoder(['4608 St Louis Ave, St. Louis, MO 63115'], { options: { addresses: true } });
   const [hit] = await g.search('4608 Saint Louis Ave');

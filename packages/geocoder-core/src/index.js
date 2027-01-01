@@ -76,6 +76,7 @@ export {
   parseRangeName,
   parseRangeRow,
   rangeCovers,
+  effectiveRangeParity,
   candidateRangeLows,
   rangeFraction,
   interpolateInBbox,
