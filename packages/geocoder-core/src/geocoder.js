@@ -568,9 +568,17 @@ export class Geocoder {
     // see `initialFetchSizeOf`. Absent on an older manifest -> `undefined`
     // -> `openRangeIndex`'s own default (unchanged).
     const footerBytes = initialFetchSizeOf(manifest.index);
+    // Task 3 ("retire the HEAD"): the manifest already declares the
+    // index's own byte length (`index.size`, used just above to pick
+    // full-vs-range); hand it to `openRangeIndex` too, so hyparquet's
+    // `asyncBufferFromUrl` skips the HEAD request it would otherwise issue
+    // just to learn what this manifest field already answers.
+    // `toFiniteNumber` makes a non-numeric or absent `size` come out
+    // `undefined` -- `openRangeIndex`'s own default, today's behavior,
+    // unchanged.
     const mainIndexRaw = strategy === 'full'
       ? this._deps.loadFullIndex(parquetUrl, this._fetch, indexProjection)
-      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, indexProjection);
+      : this._deps.openRangeIndex(parquetUrl, this._fetch, footerBytes, { ...indexProjection, byteLength: toFiniteNumber(manifest.index?.size) });
 
     const applyMainIndex = (handle) => {
       if (strategy === 'full') this._full = handle;

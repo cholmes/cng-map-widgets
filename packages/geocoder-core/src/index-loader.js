@@ -461,14 +461,19 @@ export function prefixRange(arr, prefix) {
  * @param {string} parquetUrl
  * @param {typeof fetch} fetchImpl
  * @param {number} initialFetchSize
- * @param {{ featureIdColumn?: string, defaultSource?: string }} [options] see `projectRow` in the
- *   full-load path above; carried on the returned handle so `searchRangeIndex` can project its
- *   rows onto the same canonical schema.
+ * @param {{ featureIdColumn?: string, defaultSource?: string, byteLength?: number }} [options] see
+ *   `projectRow` in the full-load path above for `featureIdColumn`/`defaultSource` (carried on the
+ *   returned handle so `searchRangeIndex` can project its rows onto the same canonical schema).
+ *   `byteLength`, when given, is the manifest's own declared `index.size` -- passed straight
+ *   through to hyparquet's `asyncBufferFromUrl`, which otherwise issues a HEAD request just to
+ *   learn a size the manifest already answered. `undefined` (the default, and what a non-numeric
+ *   declared size is coerced to by the caller) reproduces today's behavior exactly: hyparquet
+ *   HEADs for it.
  */
 export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 65_536, options = {}) {
   const { hyparquet } = await loadHyparquet();
   const t0 = performance.now();
-  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, requestInit: { cache: 'no-store' } });
+  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, byteLength: options.byteLength, requestInit: { cache: 'no-store' } });
   // `geoparquet: false` for consistency with geometry-resolver.js (this
   // index file has no geometry column per design doc §6.1, so it's
   // defensive rather than load-bearing here). Also fixes a pre-existing
