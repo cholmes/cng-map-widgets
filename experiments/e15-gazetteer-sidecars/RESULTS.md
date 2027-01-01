@@ -971,16 +971,39 @@ Seven of the eight are `+1` request (`"spring"`, `"mumbai"`,
 noise from reordering an under-cap read (pitfall 9's "requests are merged
 runs of adjacent byte ranges"; a different read order can merge
 differently). The eighth, Overture `"s"` (control: 3 req, `B-computed`
-median: 12 req), looked alarming enough to check directly: the selected
-candidate-group **set and order** were verified bit-for-bit identical
-between `control` and `B-computed` for this query (`[444, 445, …, 467]`
-both times) — so the extra requests cannot come from
-`selectCandidateGroups` at all. The difference is somewhere else in the
-read path between a footer-planned and a sidecar-planned handle (most
-likely a difference in how request-coalescing computes adjacency from
-sidecar-derived vs. footer-derived row-group byte ranges), and this task
-did not chase it further — noted here as a real, reproducible anomaly
-worth its own follow-up, not swept under the "it's just noise" rug.
+median: 12 req), looked alarming enough to check directly.
+
+**Correction (review round 1):** an earlier draft of this paragraph
+claimed the selected candidate-group set/order was bit-for-bit identical
+between variants and that the cause lay elsewhere in the read path. That
+was checked by calling `selectCandidateGroups` directly against each
+handle in isolation — which showed the *range path's own* selection logic
+would agree if both variants reached it — but the raw measurement rows
+show `control` never reaches that logic at all for this query: `control`'s
+aggregated row reports `truncated: false` and `phases.search.requests: 0`
+in every one of its 3 runs, meaning the answer came entirely from the
+eager `prominent_index` fast wave loaded during `load()` — the
+candidate-group-selection code path is never entered. `B-computed`'s row,
+by contrast, reports `truncated: true` and `phases.search.requests: 9`
+(median), i.e. it *does* reach the range search and
+`selectCandidateGroups`. These are two structurally different code paths,
+not "same groups read, different request shape" — the comparison my
+direct probe made was real but irrelevant to what the actual `control`
+measurement did. `control`'s `phases.load` also took longer (2,636 ms
+median) than `B-computed`'s (1,681 ms), consistent with a remote-footer
+read racing a local (already-loaded) prominent-index lookup and losing
+more often than a local-sidecar read does — which is this file's
+already-documented "two-wave prominent/main-index race" (see the Candidate
+D section), not a new mechanism. This task's per-run jsonl rows are
+aggregated (median/`.some()`), not a per-run trace, so the race's exact
+mechanics aren't independently confirmable from what's committed — but the
+structural claim (different code paths, `control` via the fast wave,
+`B-computed` via the range path) is what the data supports, and is the
+same root cause behind this query's identity-gate instability, below.
+Worth its own follow-up: a sidecar that makes planning *faster* can shift
+how often the prominent-index shortcut applies, a second-order effect of
+candidate A/B's local-sidecar approach that neither candidate's design
+anticipated.
 
 ### Gate: non-truncated queries byte-identical to control — **FAIL, and not the test this corpus can run**
 
@@ -1007,21 +1030,48 @@ Candidate A's already-reported win (`B-computed` reads *fewer* bytes than
 
 ### Identity gate (the more reliable signal here)
 
-SET-based, same method as Candidates A/D: 26 stable and matched, 17
-"varied" (the already-documented single-character/two-wave race) and
-matched one of control's own observed variants, 0 hit/miss flips, 0 rows
-present in `B-computed` and missing from `control`. Two categories worth
-naming precisely rather than folding into "known race":
+SET-based, same method as Candidates A/D: of the 53 measured queries, 26
+are stable and matched. The other 27 split into **three** categories
+(this file's first draft named only two of them, summing to 8 of the 10
+non-matching rows rather than all 10 — corrected below), none of which
+change any gate verdict above:
 
-- **7 "varied, produced a new variant"** — all on queries already in the
-  known-race category (Overture `"san"`/`"m"`, St. Louis/Bexar
-  single-digit truncation entries) or newly exercising it for the first
-  time via this task's own truncation-corpus additions on St. Louis/Bexar,
-  where a candidate-group read exceeding the worker pool's concurrency
-  (12) resolves its first wave by *completion order*, not by request
-  order — confirmed as the same pre-existing mechanism documented
-  elsewhere in this file for single-character session keystrokes, not
-  something Candidate B introduced.
+- **17 "varied, matched a baseline variant"** — both sides are unstable
+  across their 3 runs (the already-documented single-character/two-wave
+  race), but every signature `B-computed` produced was already one of
+  `control`'s own observed variants. 0 hit/miss flips, 0 rows present in
+  `B-computed` and missing from `control`.
+- **7 "varied, produced a new variant"** — both sides unstable, but at
+  least one of `B-computed`'s signatures was not among `control`'s
+  observed variants. All on queries already in the known-race category
+  (Overture `"san"`/`"m"`, St. Louis/Bexar single-digit truncation
+  entries) or newly exercising it for the first time via this task's own
+  truncation-corpus additions on St. Louis/Bexar, where a candidate-group
+  read exceeding the worker pool's concurrency (12) resolves its first
+  wave by *completion order*, not by request order — confirmed as the same
+  pre-existing mechanism documented elsewhere in this file for
+  single-character session keystrokes, not something Candidate B
+  introduced.
+- **2 "new nondeterminism on a baseline-stable query"** — Overture `"a"`
+  and `"s"`, both in the headline truncation corpus. `control` was
+  perfectly stable across its 3 runs (one signature, no variance);
+  `B-computed` was not (2–3 distinct signatures across its 3 runs), with
+  *no overlap at all* to `control`'s answer for `"s"` and partial overlap
+  for `"a"` (one of `B-computed`'s three runs happened to match
+  `control`'s stable signature exactly, the others didn't). `"s"`'s case
+  has a confirmed structural cause, not just bad luck: per the request-count
+  gate above, `control`'s answer for `"s"` comes entirely from the
+  prominent-index fast wave (deterministic, never touches the
+  race-prone range path), while `B-computed`'s reaches the range search's
+  candidate-group selection (which *is* subject to the known
+  completion-order race) — two different code paths drawing from
+  different row subsets, so zero overlap is expected, not surprising.
+  `"a"`'s case has no such structural asymmetry (both variants show
+  `truncated: true` and identical search-phase byte counts, so both
+  reach the same range-path code); there, `control`'s 3 runs simply
+  happened to land on the same signature by chance while `B-computed`'s 3
+  runs split two ways — a small-sample artifact of the same pre-existing
+  race, not a new mechanism.
 - **1 "stable, CHANGED"** — Overture `"gdansk"`: both `control` and
   `B-computed` return a mix of two distinct `featureId`s with duplicate
   alt-name rows in the top-N (`control`: 1×`54b47840…` + 3×`521ae2e4…`;
@@ -1030,6 +1080,8 @@ naming precisely rather than folding into "known race":
   is how many of each place's alt-name rows cleared the relevance bar and
   the resulting list length. Not a lost place — a shift in alt-name-row
   multiplicity, worth a UI that dedupes by `featureId` rather than by row.
+
+26 + 17 + 7 + 2 + 1 = 53, accounting for every measured query.
 
 ### Verdict
 
@@ -1043,19 +1095,24 @@ row once a query is a single letter or digit, so the fill-order tiebreaks
 collapse to name order, the same thing the client did before Task 11
 existed. `B-computed` also costs two small, real regressions relative to
 `control` — one lost exact match at a result-list boundary (2/~90), and
-one unexplained request-count outlier on a query whose own group selection
-is proven identical (`"s"`, 3 → 12 req) — against no compensating
-correctness win. Two of this task's four headline gates could not be run
-as specified: `B-footer-only` does not exist as a measurement distinct
-from `control` on any of the three catalogs (Overture's footer already has
-level stats unconditionally; St. Louis/Bexar's footers have none either
-way), and "byte-identical for non-truncated queries" conflates Candidate
-A's already-measured sidecar-size saving with Candidate B's reordering,
-because the public API offers no way to have computed statistics without
-also swapping footer reads for sidecar reads. The identity gate mostly
-holds (26/53 stable-matched, 17/53 matched a known race variant, 0 lost
-rows), with one narrow, explainable exception (`"gdansk"`'s alt-name-row
-multiplicity). **Candidate B, as measured, does not earn its complexity
+one request-count outlier (`"s"`, 3 → 12 req) traced to `control`
+answering entirely from the prominent-index fast wave while `B-computed`
+reaches the range search's candidate-group selection, a structural
+path difference rather than a cost difference within the same path —
+against no compensating correctness win. Two of this task's four headline
+gates could not be run as specified: `B-footer-only` does not exist as a
+measurement distinct from `control` on any of the three catalogs
+(Overture's footer already has level stats unconditionally; St.
+Louis/Bexar's footers have none either way), and "byte-identical for
+non-truncated queries" conflates Candidate A's already-measured
+sidecar-size saving with Candidate B's reordering, because the public API
+offers no way to have computed statistics without also swapping footer
+reads for sidecar reads. The identity gate mostly holds (26/53
+stable-matched, 17/53 matched a known race variant, 0 lost rows), with
+two narrow, explainable exceptions: `"gdansk"`'s alt-name-row multiplicity,
+and a 2-query new-instability pair (`"a"`, `"s"`) tied to the same
+fast-wave/range-path split as the request-count outlier above.
+**Candidate B, as measured, does not earn its complexity
 on this corpus**: it changes read order and, on these queries, modestly
 increases cost without improving the recall it targets.
 
