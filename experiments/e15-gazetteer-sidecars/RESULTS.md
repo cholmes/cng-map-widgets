@@ -1869,3 +1869,147 @@ out/prominent-baseline-<catalog>-fixed.jsonl  Task 14b's FIRST attempt, kept as 
 out/prominent-baseline-<catalog>-fastwave.jsonl  the intermediate run with the wait
                            reordered but no house-number gate (gitignored)
 ```
+
+## Task 18: conformance checks for the new declarations
+
+`tools/gazetteer-conformance.mjs` checked the manifest contract (required/
+recommended columns, declared counts vs. the footer, the `name_norm` sort
+guarantee, the normalization round-trip) but knew nothing about the three
+declarations this branch adds: the planning sidecar (Candidate A, shipped
+as an optional accelerator with a safe footer fallback), its `pqidx 1.1`
+`computed_statistics`/data-derived geometry bbox (Candidate B-computed), and
+the vocabulary sidecar (Candidate C1, shipped scoped to stlouis/bexar). A
+publisher declaring any of these had no tool to check their own sidecar
+against their own data before publishing it. This task adds that.
+
+### What was added
+
+Three new checks, run only when the corresponding declaration is present
+(absence is `WARN`, never `FAIL` — every one of these is optional):
+
+1. **Planning sidecar (`cng-pqidx/1.0`).** Discovered the same way the real
+   `Geocoder` discovers it — `index.planning_index` for a legacy manifest,
+   or a STAC asset with `roles` including `"index"` bound by `cng:indexes`
+   to the gazetteer-index asset's own key and declaring
+   `cng:index_spec: "cng-pqidx/1.0"` (mirrors index-loader.js's
+   `resolvePlanningIndex`, including "keep looking past an invalid
+   candidate"). Once found: it parses (`parseParquetIndex`); `file.byte_length`
+   matches the real parquet; it covers every `CONTRACT_COLUMNS` entry the
+   file actually has (`indexCovers`); `name_norm` carries min/max statistics
+   to binary-search; and a full round-trip against the real footer — reusing
+   `make-parquet-index.mjs`'s own `verifyRoundTrip` (now exported, with its
+   `main()` guarded behind an entry-point check so importing the file no
+   longer runs its CLI) rather than a second, possibly-diverging
+   reimplementation of that comparison.
+2. **Computed statistics (`pqidx 1.1`, §6.9).** When the sidecar carries
+   `computed_statistics` and/or a data-derived geometry bbox
+   (`geometry.derived: "data"`), re-derives them from the real column data
+   and compares — the one part of the document `verifyRoundTrip` cannot
+   check, since there is no footer statistic to compare against. Bounded to
+   a sample of ≤ 10 row groups (evenly spaced, via the same
+   `pickSampleIndices` the sort-guarantee check already used), not a full
+   re-read: a conformance tool spot-checks a publisher's claim, it does not
+   re-read their whole catalog. `make-parquet-index.mjs`'s
+   `computeDataDerivedStats` gained an optional `groupIndices` parameter and
+   `verifyComputedStatistics` an optional `sampleGroups` option to make this
+   possible without duplicating the comparison logic; omitted (what
+   `generate()`/`check()` still pass), both default to every row group,
+   identical to their pre-task-18 behavior — confirmed by re-running
+   `packages/extract-core/test/make-parquet-index-cli.test.js` unchanged
+   (10/10 pass).
+3. **Vocabulary sidecar (`cng-gazvocab/1.0`).** Discovered via
+   `vocabulary.url` (legacy) or an asset with role `"gazetteer-vocabulary"`
+   (STAC). Checks: the spec string; `source.byte_length` against the real
+   parquet's actual byte length (not just the manifest's declared size —
+   the strongest available ground truth that the vocabulary describes THIS
+   build of the index); that tokens are present and sorted ascending
+   byte-wise (`Buffer.compare` on the UTF-8 encoding, the same guarantee
+   `name_norm` itself carries — never JS default string order, per the
+   UTF-16/UTF-8 astral-plane hazard); and, sampled to ≤ 50 tokens, that each
+   one really does prefix a row's `name_norm` somewhere in the first row
+   group of its declared `[firstGroup, lastGroup]` span (reading only that
+   one group, cached across tokens whose spans share it — most spans are a
+   single group, and `firstGroup` is, by construction, where the generator
+   first saw the token, so it is always sufficient). A malformed entry
+   (not `[string, number, number]`) or an out-of-range span is reported as
+   its own `FAIL`, distinct from "didn't match."
+
+Both sidecar checks open the gazetteer-index parquet only once — the same
+`file`/`metadata` already fetched for the existing sort/normalization
+checks — so the new checks cost one extra request for the sidecar JSON
+itself, plus up to 10 (computed stats) + up to 50-deduplicated-by-group
+(vocabulary) row-group reads, never a second footer fetch.
+
+### Verification of the new checks themselves
+
+Before trusting these against real catalogs, each check was run against a
+hand-doctored negative fixture (scratch-only, never written under the
+protected `out/`): a copy of `overture.pqidx.json` with one `name_norm`
+`min_value` corrupted correctly produced `FAIL` on the round-trip check with
+the exact mismatching values named; a copy of `stlouis.gazvocab.json` with
+token 0 renamed to a nonsense string correctly produced **two** `FAIL`s — one
+for breaking the sidecar's own sort order, one for no longer prefixing any
+row in its span. Both fixtures and their throwaway HTTP server were deleted
+after confirming the failure paths; nothing under `out/` was touched.
+
+### Step 2: run against the local amended collections
+
+Served by `experiments/e15-gazetteer-sidecars/serve.mjs 8315` (real Range
+support — `python3 -m http.server` would silently break every range read).
+Ran against all eight local collections the new checks apply to: the three
+catalogs' Candidate A (planning sidecar) collections, their Candidate
+B-computed (`pqidx 1.1`) collections, and the two Candidate C1 (vocabulary)
+collections that ship scoped (stlouis, bexar — Overture's vocabulary is
+disqualified per Task 16 and was never wired into a `.vocab.collection.json`
+check here for that reason, though the file exists in `out/` for the
+measurement harness). No `out/` file was created or modified; these runs
+only read.
+
+| collection | new PASS | new WARN | new FAIL | total summary |
+|---|---|---|---|---|
+| `stlouis.collection.json` | planning sidecar parses, byte_length, coverage, name_norm stats, round-trip (5) | computed stats, vocabulary (2) | — | 11 passed, 4 warned, 1 failed |
+| `bexar.collection.json` | same 5 | same 2 | — | 11 passed, 4 warned, 1 failed |
+| `overture.collection.json` | same 5 | same 2 | — | 12 passed, 3 warned, 0 failed |
+| `stlouis.bcomputed.collection.json` | planning sidecar (5) + computed stats (1) | vocabulary (1) | — | 12 passed, 3 warned, 1 failed |
+| `bexar.bcomputed.collection.json` | same 6 | same 1 | — | 12 passed, 3 warned, 1 failed |
+| `overture.bcomputed.collection.json` | same 6 | same 1 | — | 13 passed, 2 warned, 0 failed |
+| `stlouis.vocab.collection.json` | vocabulary byte_length, sort, 50/50 tokens matched (3) | planning sidecar (1) | — | 9 passed, 3 warned, 1 failed |
+| `bexar.vocab.collection.json` | same 3 | same 1 | — | 9 passed, 3 warned, 1 failed |
+
+Every new check passed cleanly against every declaration that exists today.
+`computed_statistics`/data-derived `bbox` matched on all 10 sampled row
+groups on every `.bcomputed.collection.json`, and the geometry bbox check
+correctly named `level`/`population` (Overture only)/`bbox` as the columns
+it re-derived. Both vocabulary collections matched all 50 sampled tokens
+against their declared spans with no malformed entries and no out-of-range
+spans.
+
+The one `FAIL` on every `stlouis`/`bexar` variant is the **pre-existing**
+normalization round-trip mismatch the conformance tool already reported
+before this task (`"100.3 The Beat"` → stored `"100 3 the beat"`, computed
+`"1003 the beat"`; similarly `"0.227 Acres..."` and `"Pre/k For Sa..."` on
+Bexar) — a live-data quirk in how a decimal point/slash folds, unrelated to
+any of the three sidecar declarations and unchanged by this task. Noted for
+completeness, not something this task's brief asked to fix.
+
+Negative paths were also exercised against the catalogs' own `-broken.json`
+fixtures (Task 10/15's 404 demonstrations): `stlouis-broken.collection.json`
+correctly reports `FAIL` ("could not fetch … HTTP 404") for the planning
+sidecar rather than silently treating a 404 as absence, and likewise
+`stlouis.vocab-broken.collection.json` for the vocabulary sidecar — matching
+the real `Geocoder`'s own distinction between "not declared" (silent) and
+"declared but broken" (a `PLANNING_INDEX_FAILED`/`VOCABULARY_FAILED`
+warning at runtime; a loud `FAIL` here, since a conformance tool's whole job
+is to catch exactly this before it ships).
+
+### Files
+
+```
+tools/gazetteer-conformance.mjs   three new sections (planning sidecar, computed
+                                   statistics, vocabulary sidecar), ~280 lines added
+tools/make-parquet-index.mjs      verifyRoundTrip/verifyComputedStatistics exported;
+                                   computeDataDerivedStats/verifyComputedStatistics
+                                   gained an optional group-sampling parameter
+                                   (default: every group, unchanged behavior);
+                                   main() now guarded so the file is import-safe
+```
