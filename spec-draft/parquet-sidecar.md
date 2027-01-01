@@ -332,7 +332,11 @@ Keys not listed here are reserved; a client MUST ignore unknown keys.
 
 ```jsonc
 {
-  "spec": "cng-pqidx/1.0",        // REQUIRED. A different value => refuse (see §9).
+  "spec": "cng-pqidx/1.0",        // REQUIRED. Any `cng-pqidx/1.<minor>` is accepted
+                                  // (§6.8 rule 1: a minor bump is additive, and a
+                                  // reader ignores what it does not know). A
+                                  // different MAJOR => refuse (see §9). A document
+                                  // carrying a §6.9 feature declares `1.1`.
   "generated": "2026-11-27T12:00:00Z",   // RECOMMENDED. Informational only.
   "generator": "cng-make-parquet-index/0.5.0",  // OPTIONAL.
   "file": { … },                  // REQUIRED. §6.2
@@ -628,21 +632,57 @@ hold).
 One object, keyed by top-level column name (need not be one of `coverage`'s
 covered columns — `computed_statistics` has no dependency on the pruned
 schema at all); each value a `{ min?, max? }` object of arrays **parallel to
-`row_groups.num_rows`**, same convention as §6.6's parallel arrays. A `null`
+`row_groups.num_rows`**, same convention as §6.6's parallel arrays. **Both
+sides are optional** — the `"level"` entry above carries a `min` and no
+`max` — and an absent side means *no claim on that side*, read as all-`null`.
+A `null`
 entry means *unknown for this group, never prune by it* — the same rule
 `null` follows in a footer-derived `min`/`max` (§6.6.1), but **not** the same
 value domain: §6.6.1 permits a number, a string, a boolean or a `{b64}` raw
 byte box, where a reference implementation's reader accepts only a **finite
-number, or `null`**, for `computed_statistics` — a string/boolean/`{b64}`
-entry is `reason: 'invalid'` there, not silently widened. The restriction is
-the reader's, not this format's: nothing here rules out a future
-non-numeric computed statistic, and a generator MAY still route a
-data-computed value through the same coercion (`jsonableStat`) a
-footer-derived one gets, for a reader that accepts a wider domain. A 1.0
+number, or `null`**, for `computed_statistics`. The restriction is the
+reader's, not this format's: nothing here rules out a future non-numeric
+computed statistic. A reference reader that meets a
+`computed_statistics` block it cannot use — a string/boolean/`{b64}` entry, an
+array of the wrong length, an entry that is not an object — **drops the
+block and parses the rest of the document normally**. It does not refuse the
+document: hard rule 1 promises a 1.0 client can read any 1.1 document by
+ignoring what it adds, and refusing over this key would instead send the
+client back to the full footer — a worse answer than the one a 1.0 client
+gets for free. (Correspondingly, a generator MUST NOT route a non-numeric
+data-computed value through `jsonableStat` and publish it as
+`computed_statistics`: the reference reader would silently drop the whole
+block, leaving a published claim nothing reads. `--check` refuses such a
+document for exactly that reason.)
+A 1.0
 client ignores this key outright (hard rule 1); a 1.1-aware reader that
 accepts it gets it back as `index.computedStatistics` (camelCase — the one
 field this module does not round-trip verbatim, because every value is
 validated on the way in, not merely passed through).
+
+**A bound is coerced OUTWARD, never merely cast.** An INT64 column decodes
+as a `BigInt`, and `Number(9007199254740993n)` is `9007199254740992` — which,
+published as a `min`, claims a bound ABOVE the true minimum, and a pruner
+then drops the very row group holding the match. A generator MUST compare
+past the safe-integer range in `BigInt` space and publish a value guaranteed
+not to exclude the truth: for a `min`, the largest double ≤ the true
+minimum; for a `max`, the smallest double ≥ the true maximum (one ULP out,
+where the cast rounded the wrong way). A value past the double range
+entirely, and a `±Infinity` (which JSON cannot carry at all, and whose
+omission would *tighten* the group's bound), are `null` — no claim — not a
+rounded or skipped one.
+
+**A block with nothing in it is a mistake, not a publication.** A named
+column whose every row group yields `null` on both sides is not a numeric
+column (or holds nothing but nulls): the generator refuses it rather than
+writing an empty claim, because `--check` re-derives the same all-nulls and
+would bless it. The same rule holds for a computed `geometry.bbox`: no row
+group with a box means no `geometry` block, no
+`coverage.geometry_statistics`, and the "no geometry bbox available — full
+scan" warning fires exactly as it does for a file with no bbox at all.
+A computed bbox also MUST NOT silently replace a footer-native one for a
+different column; a generator refuses that combination and makes the
+publisher choose.
 
 **Bbox-as-computed reuses `geometry.bbox` (§6.7) rather than inventing a
 second bbox field.** A plain numeric struct column (`bbox: {xmin, ymin,
@@ -1175,12 +1215,15 @@ node tools/make-parquet-index.mjs <parquet file or https URL>... [options]
   --computed-stats a,b   §6.9 (pqidx 1.1, additive): columns to carry a DATA-DERIVED
                          min/max for, read from the rows themselves rather than the
                          footer's own statistics -- for a column the footer does not
-                         statisticize at all, or not usefully.
+                         statisticize at all, or not usefully. A column that yields
+                         no bound in ANY row group is refused, not published.
   --computed-bbox <col>  §6.9: a struct column ({xmin,ymin,xmax,ymax}) to compute a
                          per-row-group enclosing bbox for from the data, when the column
                          has no native GeospatialStatistics to fall back to. Fills
                          geometry.bbox, marked derived:"data"; the column must also be
-                         named in --columns.
+                         named in --columns. Refused when no row group yields a box,
+                         and when it would overwrite a footer-native bbox of another
+                         column.
   --no-uncompressed      Omit total_uncompressed_size (smaller; est.readBytes stays exact
                          either way -- est.outputBytes's MODEL degrades to a format's
                          generic per-row constant instead of the real geometry figure).
@@ -1188,13 +1231,20 @@ node tools/make-parquet-index.mjs <parquet file or https URL>... [options]
   --indent               Pretty-print (for a worked example; never for publication).
   --check <path>         Validate an existing index instead of writing one. Exit 1 on failure.
                          Re-reads the real data to verify computed_statistics/a
-                         data-derived geometry.bbox too (§6.9), not just the footer.
+                         data-derived geometry.bbox too (§6.9), not just the footer --
+                         EVERY row group of every computed column unless --check-sample
+                         bounds it, i.e. a full projected download of those columns.
+  --check-sample N       Bound that re-read to N evenly spaced row groups: a spot check
+                         of computed_statistics, not a proof. No effect on the footer
+                         half of --check, which is two range requests either way.
 ```
 
 Against a URL it reads only the tail and the footer (two range requests), the
 same way `make_search_sidecar.mjs` `footerOf()` does — so an index can be
 built for a published file without downloading it. **Measured: 0.9 s for the
-7.9 MB 2025 footer.**
+7.9 MB 2025 footer.** The two §6.9 flags are the exception, by construction:
+they read the named columns' real rows, which is a projected download and is
+the whole point of them.
 
 What it validates before writing, exiting non-zero on any failure:
 

@@ -115,3 +115,9 @@ Tested live against all three published catalogs (2026-11-20):
 Metadata (the footer) is always read in full -- that's what makes the
 sampling possible. Row data is only ever range-read for the sampled groups.
 
+## `make-parquet-index.mjs`
+
+Builds a `cng-pqidx` sidecar for a parquet file. Its `--computed-stats`,
+`--computed-bbox`, `--check` and `--check-sample` flags are specified in
+[`spec-draft/parquet-sidecar.md` §6.9](../spec-draft/parquet-sidecar.md); run
+it with `--help` for the full option list.

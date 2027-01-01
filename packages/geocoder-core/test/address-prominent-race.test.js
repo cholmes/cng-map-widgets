@@ -366,13 +366,12 @@ test('review finding I1: keystrokes superseded during the open window do not eac
   // check every one of them recurses into a full range search at the
   // instant the gate opens. This pins that only the LIVE generation does.
   //
-  // The re-entry count is what is asserted, not the read count: these
-  // fixtures have a single row group, and the handle\'s own `groupCache`
-  // makes the 2nd..12th re-run of the SAME prefix family read nothing
-  // again. That is exactly the partial absorption the finding describes
-  // ("the first keystrokes\' candidate groups barely overlap the last\'s"),
-  // so counting reads here would measure the fixture\'s narrowness rather
-  // than the fix.
+  // The re-entry count is what is asserted, not the read count: this
+  // fixture\'s handle has a single row group and no `groupCache` at all
+  // (`makeRangeFixture` builds the handle by hand, not through
+  // `openRangeIndex`, so nothing attaches one), which means a read count
+  // here would measure how narrow the fixture is -- one group, re-read
+  // per re-run -- rather than whether the fix stops the re-runs.
   const addressRows = [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')];
   const { gate, release } = makeGate();
   const geocoder = makeGeocoder({
@@ -387,9 +386,9 @@ test('review finding I1: keystrokes superseded during the open window do not eac
   // Count every entry into the query path, the recursion included.
   let runs = 0;
   const realRunSearch = geocoder._runSearch.bind(geocoder);
-  geocoder._runSearch = (prefix, options) => {
+  geocoder._runSearch = (...args) => {
     runs++;
-    return realRunSearch(prefix, options);
+    return realRunSearch(...args);
   };
 
   // Eleven keystrokes of `2108 Blair Ave`, every one a numbered address
@@ -424,4 +423,56 @@ test('review finding I1: keystrokes superseded during the open window do not eac
 
   // ONE re-run, by the live generation. Without the check it is eleven.
   assert.equal(runs, 12, `${runs - 11} of 11 superseded queries re-ran the whole search after the gate opened`);
+});
+
+test('review fix: a query superseded while its own rows are being read does not re-run after the gate opens', async () => {
+  // The I1 check above captured `_searchGeneration` INSIDE `_runSearch`,
+  // after `_searchRows` had already been awaited -- so a query superseded
+  // during that await read the newer query's generation as its own, matched
+  // it, and recursed into a full range search for a dead query anyway. The
+  // generation now comes in as a parameter from `search()`, fixed at the
+  // moment the call started. This holds `_searchRows` open to make that
+  // window wide enough to type into.
+  const addressRows = [rowFor('2106-2110 Blair Ave, St. Louis, MO 63106')];
+  const { gate, release } = makeGate();
+  const geocoder = makeGeocoder({
+    addressRows,
+    prominentRows: [rowFor('St. Louis', { level: 1, class: 'city', feature_id: 'STL' })],
+    gate,
+  });
+
+  await geocoder.load();
+  assert.equal(geocoder._mainReady, false);
+
+  let runs = 0;
+  const realRunSearch = geocoder._runSearch.bind(geocoder);
+  geocoder._runSearch = (...args) => {
+    runs++;
+    return realRunSearch(...args);
+  };
+
+  let openHold;
+  const hold = new Promise((resolve) => { openHold = resolve; });
+  const realSearchRows = geocoder._searchRows.bind(geocoder);
+  let holdNext = true;
+  geocoder._searchRows = async (...args) => {
+    const rows = await realSearchRows(...args);
+    if (holdNext) {
+      holdNext = false;
+      await hold;
+    }
+    return rows;
+  };
+
+  const first = geocoder.search('2108 Blair Av');
+  await delay(1); // the first query is now parked inside its own row read
+  const second = geocoder.search('2108 Blair Ave');
+  await delay(1);
+  openHold(); // the first query resumes, superseded, into the cold-address gate
+  await delay(1);
+  release();
+
+  assert.deepEqual(await first, [], 'the superseded query still resolves to [], never rejects');
+  assert.equal((await second)[0].name, '2108 Blair Ave, St. Louis, MO 63106');
+  assert.equal(runs, 3, `only the live query may re-run: ${runs - 3} superseded re-run(s)`);
 });

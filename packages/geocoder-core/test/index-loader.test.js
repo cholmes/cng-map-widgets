@@ -980,3 +980,122 @@ test('footerLevelBounds: all three sources (minLevel, maxPopulation, bbox) combi
 // against every one of them -- `_searchRangeRowsFirstWave` wiring it in
 // does not change a single existing `search()` result in this suite. That
 // null-bounds path is `selectCandidateGroups`'s rule (c), covered above.
+
+// --- Review fix: a stale declared `index.size` must not be a hard failure --
+//
+// hyparquet TRUSTS `byteLength`: a too-small one makes it look for the
+// footer in the wrong place and throw a plain `Error` ("footer != PAR1", or
+// a metadata length past the end of the buffer) with no `code` at all. The
+// HEAD-equivalent probe that `byteLength` replaced self-corrected for this,
+// so threading the manifest's size through turned a recoverable catalog
+// mistake -- a republished index with a stale `index.size` -- into an
+// uncoded crash.
+
+test('openRangeIndex: a manifest declaring a WRONG (too small) index.size still loads, via one retry that probes the real length', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildIndexParquet();
+  const log = [];
+  const handle = await openRangeIndex('https://example.test/index.parquet', rangeFetch(bytes, log), 65_536, {
+    byteLength: bytes.byteLength - 1_000, // as a catalog that shrank its index and forgot to republish the size would declare it
+  });
+
+  assert.equal(handle.strategy, 'range');
+  assert.equal(handle.rows, 3, 'the retry must read the real footer, not a half-parsed one');
+  assert.equal(log.some((r) => r.method === 'HEAD'), true, 'the retry drops byteLength, which is what lets hyparquet probe the true length');
+});
+
+test('openRangeIndex: with no byteLength supplied there is nothing to retry -- the footer failure surfaces as one coded error', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const notParquet = new Uint8Array(4_096); // zeroes: no PAR1 magic anywhere
+  const log = [];
+  await assert.rejects(
+    () => openRangeIndex('https://example.test/index.parquet', rangeFetch(notParquet, log), 65_536),
+    (err) => {
+      assert.equal(err.code, 'INDEX_FETCH_FAILED');
+      assert.equal(err.context.declaredSize, undefined);
+      return true;
+    },
+  );
+  assert.equal(log.filter((r) => r.method === 'HEAD').length, 1, 'exactly one size probe: no second attempt was made');
+});
+
+test('openRangeIndex: a declared size whose retry also fails reports INDEX_FETCH_FAILED carrying the declared size', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const notParquet = new Uint8Array(4_096);
+  await assert.rejects(
+    () => openRangeIndex('https://example.test/index.parquet', rangeFetch(notParquet, []), 65_536, { byteLength: 2_048 }),
+    (err) => {
+      assert.equal(err.code, 'INDEX_FETCH_FAILED');
+      assert.equal(err.context.declaredSize, 2_048);
+      return true;
+    },
+  );
+});
+
+// --- Review fix: host-supplied level bounds get the footer branch's coercion
+
+test('footerLevelBounds: BigInt computed level minimums are coerced to numbers (an INT64 level column decodes to BigInt)', () => {
+  const handle = {
+    groups: [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }],
+    computedStatistics: { level: { min: [0n, 3n], max: [1n, 3n] } },
+  };
+  const bounds = footerLevelBounds(handle);
+  assert.deepEqual(bounds, { minLevel: [0, 3] });
+  // The comparator `applyTier` runs subtracts these; a BigInt would throw
+  // `TypeError: Cannot convert a BigInt value to a number` there.
+  const groups = [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }];
+  assert.deepEqual(selectCandidateGroups(groups, [0, 1], { cap: 1, queryNorm: 'zzz', bounds }), [0]);
+});
+
+test('footerLevelBounds: a non-finite computed level minimum is dropped rather than ordered arbitrarily', () => {
+  const handle = {
+    groups: [{ min: 'a', max: 'b' }, { min: 'c', max: 'd' }],
+    computedStatistics: { level: { min: [NaN, 2], max: [NaN, 2] } },
+  };
+  assert.deepEqual(footerLevelBounds(handle), { minLevel: [null, 2] });
+});
+
+test('footerLevelBounds: a computed level block with nothing usable in it falls through to the footer statistics', async () => {
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildLevelFixtureParquet([0, 1, 2, 3, 1, 0]); // footer minLevel [0, 2, 0]
+  const handle = await openRangeIndex('https://example.test/level.parquet', rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+  handle.computedStatistics = { level: { min: [null, undefined, 'x'], max: [null, null, null] } };
+  assert.deepEqual(footerLevelBounds(handle), { minLevel: [0, 2, 0] });
+});
+
+// --- Review fix: createGroupCache clamps its size -------------------------
+
+test('createGroupCache: NaN falls back to the default rather than growing without bound', () => {
+  // `map.size >= NaN` is always false, so an unclamped NaN never evicts.
+  const cache = createGroupCache(NaN);
+  for (let i = 0; i < DEFAULT_GROUP_CACHE_SIZE + 5; i++) cache.set(i, Promise.resolve([{ i }]));
+  assert.equal(cache.get(0), undefined, 'the oldest entries must have been evicted at the default bound');
+  assert.ok(cache.get(DEFAULT_GROUP_CACHE_SIZE + 4) !== undefined);
+});
+
+test('createGroupCache: a negative or non-numeric size falls back to the default', () => {
+  for (const bad of [-1, '24', null, {}]) {
+    const cache = createGroupCache(bad);
+    cache.set(1, Promise.resolve([]));
+    cache.set(2, Promise.resolve([]));
+    assert.ok(cache.get(1) !== undefined, `size ${String(bad)} must behave as the default, not as a 1-entry cache`);
+  }
+});
+
+test('createGroupCache: 0 disables caching outright', () => {
+  const cache = createGroupCache(0);
+  cache.set(1, Promise.resolve([]));
+  assert.equal(cache.get(1), undefined, '0 means no cache, not a one-entry cache');
+});
+
+test('createGroupCache: a fractional size is floored, and Infinity is unbounded by design', () => {
+  const floored = createGroupCache(2.9);
+  floored.set(1, Promise.resolve([]));
+  floored.set(2, Promise.resolve([]));
+  floored.set(3, Promise.resolve([]));
+  assert.equal(floored.get(1), undefined, '2.9 must behave as 2, not as 3');
+
+  const unbounded = createGroupCache(Infinity);
+  for (let i = 0; i < DEFAULT_GROUP_CACHE_SIZE + 5; i++) unbounded.set(i, Promise.resolve([]));
+  assert.ok(unbounded.get(0) !== undefined);
+});

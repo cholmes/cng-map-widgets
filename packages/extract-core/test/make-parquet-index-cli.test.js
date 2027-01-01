@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -299,6 +299,230 @@ test('make-parquet-index.mjs --computed-bbox requires the column to also be name
     const parquetPath = join(dir, 'fixture.parquet');
     writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
     assert.throws(() => execFileSync('node', [CLI, parquetPath, '--columns', 'id,population', '--computed-bbox', 'bbox'], { stdio: 'pipe' }));
+  });
+});
+
+// --- Review findings 1, 3, 6, 8, 9, 10, 11 -------------------------------
+//
+// The family: the generator turned a publisher MISTAKE into a silently
+// published claim, and `--check` re-derived it with identical guards and so
+// blessed it. Each test below drives the real CLI the way the mistake is
+// actually made.
+
+/** Like the computed-stats fixture, but with a DOUBLE column carrying ±Infinity in group 0. */
+function buildInfinityFixtureBytes() {
+  const measure = [];
+  for (let g = 0; g < 3; g++) {
+    for (let r = 0; r < 4; r++) measure.push(g === 0 && r === 1 ? Infinity : g * 10 + r);
+  }
+  const buffer = parquetWriteBuffer({
+    columnData: [
+      { name: 'id', data: measure.map((_, i) => `r${i}`), type: 'STRING', nullable: true },
+      { name: 'measure', data: measure, type: 'DOUBLE', nullable: true },
+    ],
+    rowGroupSize: 4,
+    createdBy: 'cng-pqidx CLI infinity fixture',
+  });
+  return new Uint8Array(buffer);
+}
+
+/** Run the CLI expecting a ZERO exit; returns stdout+stderr (warnings go to stderr). @param {string[]} args the whole command line, `node` first. */
+function runOk(args) {
+  const res = spawnSync(args[0], args.slice(1), { encoding: 'utf8' });
+  assert.equal(res.status, 0, `expected a zero exit from: ${args.join(' ')}\n${res.stdout}${res.stderr}`);
+  return `${res.stdout}${res.stderr}`;
+}
+
+/** Run the CLI expecting a non-zero exit; returns stdout+stderr. @param {string[]} args the whole command line, `node` first. */
+function runFails(args) {
+  try {
+    execFileSync(args[0], args.slice(1), { stdio: 'pipe', encoding: 'utf8' });
+  } catch (err) {
+    return `${err.stdout ?? ''}${err.stderr ?? ''}`;
+  }
+  assert.fail(`expected a non-zero exit from: ${args.join(' ')}`);
+}
+
+test('finding 1: --computed-stats on a non-numeric column is refused, not published as all-nulls', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+
+    // `id` is a STRING column: every group's min/max comes out null. Before
+    // the fix this wrote `{ id: { min: [null,null,null], max: [...] } }`,
+    // warned about nothing, and `--check` re-derived the same nulls and passed.
+    const out = runFails(['node', CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'id', '--out', outPath]);
+    assert.match(out, /no finite bounds/);
+    assert.match(out, /\bid\b/);
+  });
+});
+
+test('finding 1: a column with SOME null groups is legitimate and still published', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    // measure is Infinity in group 0 -> that group alone goes null (finding 8).
+    writeFileSync(parquetPath, buildInfinityFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,measure', '--stats', '', '--computed-stats', 'measure', '--out', outPath], { stdio: 'pipe' });
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    // Finding 8: a group holding ±Infinity claims NOTHING. Skipping the row
+    // instead (the old `finite()` guard) would have published max[0] = 3 --
+    // a bound that excludes the +Infinity row, i.e. a pruner dropping a
+    // group that really matches.
+    assert.deepEqual(doc.computed_statistics.measure.min, [null, 10, 20]);
+    assert.deepEqual(doc.computed_statistics.measure.max, [null, 13, 23]);
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+  });
+});
+
+test('finding 2: an INT64 bound past 2^53 is published WIDENED, and --check agrees', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    // One row group. min = 2^53+3 (Number() rounds UP), max = 2^53+5
+    // (rounds... whichever way; both bounds must still enclose the truth).
+    const data = [9007199254740995n, 9007199254740997n, 9007199254740996n];
+    const buffer = parquetWriteBuffer({
+      columnData: [
+        { name: 'id', data: ['a', 'b', 'c'], type: 'STRING', nullable: true },
+        { name: 'big', data, type: 'INT64', nullable: true },
+      ],
+      rowGroupSize: 3,
+      createdBy: 'cng-pqidx CLI bigint-widening fixture',
+    });
+    writeFileSync(parquetPath, new Uint8Array(buffer));
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,big', '--stats', '', '--computed-stats', 'big', '--out', outPath], { stdio: 'pipe' });
+
+    const { min, max } = JSON.parse(readFileSync(outPath, 'utf8')).computed_statistics.big;
+    // The published bounds must ENCLOSE the true ones, never exclude them:
+    // a min rounded up prunes away the group holding the real match.
+    assert.ok(BigInt(min[0]) <= 9007199254740995n, `min ${min[0]} must not exceed the true min`);
+    assert.ok(BigInt(max[0]) >= 9007199254740997n, `max ${max[0]} must not fall below the true max`);
+
+    // --check re-derives through the SAME widening, so an honest file passes...
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+    // ...and a value nudged INWARD still fails.
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.computed_statistics.big.max[0] = 9007199254740992;
+    writeFileSync(outPath, JSON.stringify(doc));
+    assert.match(runFails(['node', CLI, parquetPath, '--check', outPath]), /computed_statistics/);
+  });
+});
+
+test('finding 3: --computed-bbox on a column that is not an {xmin,ymin,xmax,ymax} struct is refused', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+
+    // Before the fix: geometry.bbox was [null, null, null], BUT
+    // coverage.geometry_statistics was set anyway and the "no geometry bbox
+    // available -- full scan" warning was suppressed by the mere presence
+    // of the (empty) geometry block.
+    const out = runFails(['node', CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-bbox', 'population', '--out', outPath]);
+    assert.match(out, /no finite bounds in any row group/);
+  });
+});
+
+test('finding 3: a document with no usable geometry bbox still warns "full scan"', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    const out = runOk(['node', CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'population', '--out', outPath]);
+    assert.match(out, /no geometry bbox available/);
+  });
+});
+
+test('finding 6: a document carrying a §6.9 feature declares cng-pqidx/1.1, and --check accepts it', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'population', '--out', outPath], { stdio: 'pipe' });
+
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    assert.equal(doc.spec, 'cng-pqidx/1.1');
+    // And the reader accepts it (the §6.8 rule-1 regex), computed block and all.
+    assert.ok(parseParquetIndex(doc).computedStatistics.population);
+    execFileSync('node', [CLI, parquetPath, '--check', outPath], { stdio: 'pipe' });
+
+    // A 1.1 feature declared as 1.0 is refused: the minor is the one signal
+    // a 1.0 client has, and a document lying about it breaks §6.8 rule 1.
+    doc.spec = 'cng-pqidx/1.0';
+    writeFileSync(outPath, JSON.stringify(doc));
+    assert.match(runFails(['node', CLI, parquetPath, '--check', outPath]), /6\.9 feature|1\.1/);
+  });
+});
+
+test('finding 6: a 1.0 document with no §6.9 feature still declares 1.0', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--out', outPath], { stdio: 'pipe' });
+    assert.equal(JSON.parse(readFileSync(outPath, 'utf8')).spec, 'cng-pqidx/1.0');
+  });
+});
+
+test('finding 9: --check-sample bounds the computed_statistics re-read to N row groups', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'population', '--out', outPath], { stdio: 'pipe' });
+
+    const out = execFileSync('node', [CLI, parquetPath, '--check', outPath, '--check-sample', '2'], { encoding: 'utf8', stdio: 'pipe' });
+    assert.match(out, /checked on 2\/3 row groups/);
+    assert.match(out, /spot check, not a proof/);
+
+    // A doctored value in a SAMPLED group is still caught (groups 0 and 2 here).
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.computed_statistics.population.max[0] = 999_999;
+    writeFileSync(outPath, JSON.stringify(doc));
+    assert.match(runFails(['node', CLI, parquetPath, '--check', outPath, '--check-sample', '2']), /computed_statistics/);
+  });
+});
+
+test('finding 10: --computed-bbox refuses to overwrite a footer-native geometry bbox', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    writeFileSync(parquetPath, buildStatsFixtureBytes());
+    const out = runFails(['node', CLI, parquetPath, '--columns', 'id,n,geom', '--geometry', 'geom', '--computed-bbox', 'n']);
+    assert.match(out, /would overwrite the footer-native geometry bbox/);
+  });
+});
+
+test('finding 11: --computed-stats / --computed-bbox / --check-sample with no value fail cleanly, not with a TypeError', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    writeFileSync(parquetPath, buildFixtureBytes());
+    for (const flag of ['--computed-stats', '--computed-bbox']) {
+      const out = runFails(['node', CLI, parquetPath, flag]);
+      assert.match(out, new RegExp(`${flag} requires a value`));
+      assert.doesNotMatch(out, /TypeError/);
+    }
+    assert.match(runFails(['node', CLI, parquetPath, '--check-sample']), /--check-sample requires a value/);
+    assert.match(runFails(['node', CLI, parquetPath, '--check-sample', 'nope']), /positive integer/);
+  });
+});
+
+test('finding 4: --check refuses a computed_statistics block a 1.1 reader would drop', async () => {
+  await withTmpDir((dir) => {
+    const parquetPath = join(dir, 'fixture.parquet');
+    const outPath = join(dir, 'fixture.pqidx.json');
+    writeFileSync(parquetPath, buildComputedStatsFixtureBytes());
+    execFileSync('node', [CLI, parquetPath, '--columns', 'id,population,bbox', '--computed-stats', 'population', '--out', outPath], { stdio: 'pipe' });
+
+    // The reader DROPS this block rather than refusing the document
+    // (finding 4) -- which would otherwise let `--check` pass by finding
+    // nothing to check. The generator is where it is a failure.
+    const doc = JSON.parse(readFileSync(outPath, 'utf8'));
+    doc.computed_statistics.population.max = [0];
+    writeFileSync(outPath, JSON.stringify(doc));
+    assert.match(runFails(['node', CLI, parquetPath, '--check', outPath]), /present but unusable/);
   });
 });
 

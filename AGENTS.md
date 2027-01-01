@@ -408,7 +408,7 @@ Hard rules:
   lands. The trade is deliberate, not free: making every cold miss wait
   regressed a non-address typo's median 24 ms → 2,893 ms on St. Louis before
   this gate was narrowed to house-number queries only. See "Two-wave search"
-  in [`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#search-prefix-options--promisesearchresult)
+  in [`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#searchprefix-options--promisesearchresult)
   for the mechanism.
 - `addresses` also takes `{ enabled, maxGroups, maxVariants, interpolate,
   directional, suffix, relax, suggest, locale, aliases }` — turn individual

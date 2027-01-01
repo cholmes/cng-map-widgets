@@ -12,6 +12,12 @@ import { DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { CONTRACT_COLUMNS } from './types.js';
 
 const REQUIRED_COLUMNS = ['name', 'name_norm', 'level', 'country', 'feature_id', 'source', 'bbox'];
+// The optional half of `CONTRACT_COLUMNS` (types.js), derived rather than
+// restated: that list is the single authoritative one, and the only one
+// anything ENFORCES -- it is the projection every range-mode group read
+// asks `parquetReadObjects` for (`rangeProjectionColumns` below). A
+// contributor adding a column adds it there; this derivation follows.
+//
 // Optional columns a client reads when present, but never requires:
 // `parent_name` and `area_km2` (Overture's division names index),
 // `country_name` and `area_km2` (geoBoundaries' CGAZ names index). Not
@@ -38,7 +44,7 @@ const REQUIRED_COLUMNS = ['name', 'name_norm', 'level', 'country', 'feature_id',
 // here, and was simply missing from the list until the "primaryName on
 // alt matches" follow-up (task 1) noticed. Documentation only, as above:
 // nothing enforces its presence.
-const OPTIONAL_COLUMNS = ['parent_name', 'parent_id', 'area_km2', 'country_name', 'geometry_ref', 'class', 'population', 'alt_of'];
+export const OPTIONAL_COLUMNS = Object.freeze(CONTRACT_COLUMNS.filter((col) => !REQUIRED_COLUMNS.includes(col)));
 
 /**
  * Fetch and validate the index manifest (design doc §6.4).
@@ -562,7 +568,6 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
   const t0 = performance.now();
   const featureIdColumn = options.featureIdColumn ?? 'feature_id';
 
-  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, byteLength: options.byteLength, requestInit: { cache: 'no-store' } });
   // `geoparquet: false` for consistency with geometry-resolver.js (this
   // index file has no geometry column per design doc §6.1, so it's
   // defensive rather than load-bearing here). Also fixes a pre-existing
@@ -572,7 +577,36 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
   // `undefined`), so the range path was always using hyparquet's default
   // 512KB speculative footer fetch, not the tuned 64KB this function
   // documents (design doc §6.3 item 9).
-  const metadata = await hyparquet.parquetMetadataAsync(file, { initialFetchSize, geoparquet: false });
+  const openFooter = async (byteLength) => {
+    const f = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, fetch: fetchImpl, byteLength, requestInit: { cache: 'no-store' } });
+    return { file: f, metadata: await hyparquet.parquetMetadataAsync(f, { initialFetchSize, geoparquet: false }) };
+  };
+  const declaredSize = options.byteLength;
+  let file;
+  let metadata;
+  try {
+    ({ file, metadata } = await openFooter(declaredSize));
+  } catch (cause) {
+    // A declared `index.size` hyparquet trusts: a stale (too small) one
+    // makes the footer parse fail with a plain `Error` -- "footer != PAR1",
+    // or a metadata length past the end of the buffer -- where probing for
+    // the real length would have worked. So retry exactly once without it
+    // (hyparquet then HEADs for the true length, as it did before the
+    // manifest's size was threaded through at all); only a second failure
+    // is real.
+    if (declaredSize === undefined) {
+      throw new CngError(`Couldn't read the index parquet footer at ${parquetUrl}.`, 'INDEX_FETCH_FAILED', { cause, context: { url: parquetUrl, declaredSize } });
+    }
+    try {
+      ({ file, metadata } = await openFooter(undefined));
+    } catch (retryCause) {
+      throw new CngError(
+        `Couldn't read the index parquet footer at ${parquetUrl}, with or without the manifest's declared index.size.`,
+        'INDEX_FETCH_FAILED',
+        { cause: retryCause, context: { url: parquetUrl, declaredSize } },
+      );
+    }
+  }
   const groups = [];
   let rowStart = 0;
   for (const rg of metadata.row_groups) {
@@ -643,11 +677,22 @@ export async function openRangeIndex(parquetUrl, fetchImpl, initialFetchSize = 6
  * consumer's own per-query cap, deliberately: see that constant's doc
  * comment for why sizing this at exactly one consumer's cap lets the
  * other consumer's query evict it wholesale.
+ * `maxEntries` is normalized (`normalizeGroupCacheSize`): `0` disables the
+ * cache outright -- every read goes straight through, including two
+ * concurrent reads of the same group -- `Infinity` is unbounded by design,
+ * any other finite value `>= 1` is floored, and anything else (`NaN`, a
+ * negative, a non-number) falls back to the default rather than growing
+ * without bound (`NaN >= NaN` is false, so an unclamped `NaN` never evicted)
+ * or behaving as a one-entry cache (`0`, unclamped, evicted on every set).
  * @param {number} [maxEntries]
  * @returns {{ get(index: number): Promise<object[]>|undefined, set(index: number, promise: Promise<object[]>): void, delete(index: number): void }}
  */
 export function createGroupCache(maxEntries = DEFAULT_GROUP_CACHE_SIZE) {
+  const limit = normalizeGroupCacheSize(maxEntries);
   const map = new Map();
+  if (limit === 0) {
+    return { get: () => undefined, set: () => {}, delete: () => {} };
+  }
   return {
     get(index) {
       const cached = map.get(index);
@@ -659,7 +704,7 @@ export function createGroupCache(maxEntries = DEFAULT_GROUP_CACHE_SIZE) {
       return cached;
     },
     set(index, promise) {
-      if (!map.has(index) && map.size >= maxEntries) {
+      if (!map.has(index) && map.size >= limit) {
         map.delete(map.keys().next().value);
       }
       map.set(index, promise);
@@ -668,6 +713,14 @@ export function createGroupCache(maxEntries = DEFAULT_GROUP_CACHE_SIZE) {
       map.delete(index);
     },
   };
+}
+
+/** @param {unknown} maxEntries @returns {number} the clamped entry limit; see `createGroupCache`. */
+export function normalizeGroupCacheSize(maxEntries) {
+  if (maxEntries === Infinity) return Infinity;
+  if (maxEntries === 0) return 0;
+  if (typeof maxEntries === 'number' && Number.isFinite(maxEntries) && maxEntries >= 1) return Math.floor(maxEntries);
+  return DEFAULT_GROUP_CACHE_SIZE;
 }
 
 /** Which row-group indices could contain `prefix`, via a binary search over group [min,max]. */
@@ -917,6 +970,13 @@ export function selectCandidateGroups(groups, candidates, options = {}) {
  *   every entry `null`, which would be a bound source with nothing to say
  *   dressed up as one.
  */
+/** A level bound as a finite `number`, or `null`. `bigint` is what hyparquet
+ *  decodes an `INT64` column to, and `applyTier`'s comparator subtracts. */
+function toFiniteLevel(raw) {
+  const v = typeof raw === 'bigint' ? Number(raw) : raw;
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
 export function footerLevelBounds(handle) {
   const groups = handle?.groups;
   if (!Array.isArray(groups)) return null;
@@ -926,18 +986,24 @@ export function footerLevelBounds(handle) {
   let minLevel = null;
   const computedLevel = handle?.computedStatistics?.level;
   if (Array.isArray(computedLevel?.min) && computedLevel.min.length === n) {
-    minLevel = computedLevel.min; // a supplied data-derived bound wins over the footer's own statistics
-  } else {
+    // A supplied data-derived bound wins over the footer's own statistics
+    // -- but it is host-supplied, so it gets the same coercion the footer
+    // branch below gives its own raw values: a `bigint` (what hyparquet
+    // decodes an `INT64` `level` column to) reaches `applyTier`'s
+    // `a.score - b.score` comparator and throws `TypeError: Cannot convert
+    // a BigInt value to a number`, and a non-finite entry would order
+    // arbitrarily.
+    const coerced = computedLevel.min.map(toFiniteLevel);
+    if (coerced.some((v) => v !== null)) minLevel = coerced;
+  }
+  if (minLevel === null) {
     const rowGroups = handle?.metadata?.row_groups;
     if (Array.isArray(rowGroups) && rowGroups.length === n) {
       let anyFooter = false;
       const fromFooter = rowGroups.map((rg) => {
         const col = Array.isArray(rg?.columns) ? rg.columns.find((c) => c.meta_data?.path_in_schema?.join('.') === 'level') : undefined;
-        const raw = col?.meta_data?.statistics?.min_value;
-        if (raw === undefined || raw === null) return null;
-        const v = typeof raw === 'bigint' ? Number(raw) : raw;
-        if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-        anyFooter = true;
+        const v = toFiniteLevel(col?.meta_data?.statistics?.min_value);
+        if (v !== null) anyFooter = true;
         return v;
       });
       if (anyFooter) minLevel = fromFooter;
@@ -1075,12 +1141,14 @@ export const DEFAULT_RANGE_MAX_CANDIDATE_GROUPS = 24;
  * single query of either kind can fill at most half the cache, leaving
  * room for the other kind's groups to survive.
  *
- * Honest memory bound: this doubles the worst case this follow-up's
- * single shared cache introduced -- 24 decoded row groups held at once,
- * sized to match the one cache that existed before it (the address
- * ladder's own, separate from plain search's previous total absence of
- * one) -- to 48 decoded row groups held at once. That is double, not
- * free; stated here rather than left implicit in the `* 2` below.
+ * Honest memory bound, which is worse than "double" for the common page.
+ * Plain search had NO cache at all before this follow-up: a page that only
+ * ever runs plain search goes from 0 retained row groups to as many as 48 --
+ * on the published 5.6M-row Overture index, 6,400 rows a group, that is
+ * ~307,000 decoded rows held in memory, not a doubling of anything. Only
+ * the address ladder, which did have a 24-entry cache of its own, sees the
+ * literal doubling the `* 2` below reads as. Host pages that never search
+ * addresses should size this down with `GeocoderOptions.groupCacheSize`.
  */
 export const DEFAULT_GROUP_CACHE_SIZE = Math.max(DEFAULT_RANGE_MAX_CANDIDATE_GROUPS, DEFAULT_ADDRESS_MAX_GROUPS) * 2;
 

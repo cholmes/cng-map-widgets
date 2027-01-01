@@ -106,6 +106,9 @@ export { CQL2_REFUSALS, parseCql2Text, describePredicate, describeWhere } from '
 // package's own re-export file, and that import must keep resolving.
 export {
   INDEX_SPEC,
+  INDEX_SPEC_1_1,
+  specVersionFor,
+  widenedBound,
   ParquetIndexError,
   parseParquetIndex,
   metadataFromIndex,

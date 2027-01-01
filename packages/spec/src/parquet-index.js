@@ -15,8 +15,25 @@
 // numbers below mirror its subsections), section 9.1/9.4 (this module's
 // contract and what counts as a rejection).
 
-/** The one `spec` value a 1.0 client accepts (design doc §6.1, §6.8 rule 1). */
+/** The baseline `spec` value (design doc §6.1). Any `cng-pqidx/1.<minor>` is accepted (§6.8 rule 1). */
 export const INDEX_SPEC = 'cng-pqidx/1.0';
+
+/** The `spec` value a document carrying a §6.9 (1.1) feature declares. */
+export const INDEX_SPEC_1_1 = 'cng-pqidx/1.1';
+
+/**
+ * The lowest `spec` value that honestly describes `index`: `1.1` once it
+ * carries a §6.9 feature (`computed_statistics`, or a `geometry` block
+ * marked `derived: "data"`), `1.0` otherwise. A generator that adds such a
+ * block after `indexFromMetadata` has returned MUST re-stamp `spec` with
+ * this (nothing else would, and a 1.1 document claiming `1.0` makes §6.8
+ * rule 1's "a minor bump MUST be additive" unverifiable from the wire).
+ * @param {{ computed_statistics?: unknown, geometry?: { derived?: string } }} index
+ */
+export function specVersionFor(index) {
+  const carries11 = index?.computed_statistics !== undefined || index?.geometry?.derived === 'data';
+  return carries11 ? INDEX_SPEC_1_1 : INDEX_SPEC;
+}
 
 /**
  * Thrown by `parseParquetIndex` and `indexFromMetadata` for a document (or a
@@ -123,6 +140,67 @@ export function jsonableStat(v) {
 }
 
 // ---------------------------------------------------------------------------
+// Bound coercion for §6.9's data-derived statistics: `bigint -> number`, but
+// OUTWARD. `Number(9007199254740993n)` is `9007199254740992`, and publishing
+// that as a `min` claims a bound ABOVE the true minimum -- a pruner then
+// drops the very row group holding the match, silently and with no way for
+// `--check` to notice (both sides of the comparison would round the same
+// way). So a value past the safe-integer range is compared back in BigInt
+// space and, where `Number()` rounded the wrong way, nudged one ULP in the
+// direction that can only ever widen the bound.
+// ---------------------------------------------------------------------------
+
+const F64 = new DataView(new ArrayBuffer(8));
+
+/**
+ * The next representable double above (`up`) or below `x`. Sign-aware: the
+ * raw bit pattern's magnitude grows away from zero, so the step direction
+ * flips for a negative `x`.
+ * @param {number} x @param {boolean} up
+ */
+function nextAfter(x, up) {
+  if (!Number.isFinite(x)) return x;
+  if (x === 0) return up ? Number.MIN_VALUE : -Number.MIN_VALUE;
+  F64.setFloat64(0, x);
+  let bits = F64.getBigUint64(0);
+  bits += up === x > 0 ? 1n : -1n;
+  F64.setBigUint64(0, bits);
+  return F64.getFloat64(0);
+}
+
+/**
+ * A data-derived `min`/`max` as JSON can carry it: a finite number that is
+ * guaranteed NOT to exclude the true value, or `null` for "no claim".
+ *
+ * Exported so the generator (`tools/make-parquet-index.mjs`) and this
+ * reader share ONE implementation -- `--check` re-derives through the same
+ * function, so a correctly generated file still passes and a doctored value
+ * still fails. Contrast `jsonableStat`, which coerces a FOOTER statistic
+ * (already a number on the wire, nothing to widen) and is unchanged.
+ *
+ * @param {unknown} v the raw value (a `bigint` from an INT64 column, a number, or null)
+ * @param {'min'|'max'} side which bound this is -- decides which way to widen
+ * @returns {number|null}
+ */
+export function widenedBound(v, side) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'bigint') {
+    const num = Number(v);
+    if (!Number.isFinite(num)) return null; // past the double range entirely: no claim beats a wrong one
+    if (Number.isSafeInteger(num)) return num; // exact, nothing to widen
+    const rounded = BigInt(num); // exact for any finite double
+    if (side === 'min' && rounded > v) return nextAfter(num, false);
+    if (side === 'max' && rounded < v) return nextAfter(num, true);
+    return num;
+  }
+  // ±Infinity cannot be carried by JSON, and skipping such a row would
+  // TIGHTEN the bound (finding 8): `null` -- no claim -- is the only sound
+  // answer. NaN never reaches here; it is skipped while scanning.
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  return null; // not a number at all: no claim
+}
+
+// ---------------------------------------------------------------------------
 // Schema tree walking -- the one piece of logic §6.4's "pruned thrift
 // schema, depth-first, num_children" needs on both sides: the parser uses
 // it to check a covered column's whole subtree really is present and that
@@ -207,7 +285,7 @@ function topLevelSubtrees(schema) {
  * @property {{ num_rows: number[] }} row_groups
  * @property {any[]} columns
  * @property {{ column: string, bbox: (number[]|null)[], bbox_split?: (number[][]|null)[], derived?: string }} [geometry]
- * @property {Record<string, { min: (number|null)[], max: (number|null)[] }>} [computedStatistics] pqidx 1.1, additive (design doc §6.9): `computed_statistics` on the wire, validated and BigInt-coerced here, `undefined` when the document carries none -- see `parseComputedStatistics` below.
+ * @property {Record<string, { min: (number|null)[], max: (number|null)[] }>} [computedStatistics] pqidx 1.1, additive (design doc §6.9): `computed_statistics` on the wire, validated and BigInt-coerced here, `undefined` when the document carries none OR when the block it carries is unusable (which drops the block, never the document) -- see `parseComputedStatistics` below.
  */
 
 /**
@@ -376,10 +454,22 @@ export function parseParquetIndex(json, _opts = {}) {
   }
 
   // --- computed_statistics (optional, §6.9: pqidx 1.1, additive) ---
-  const computedStatistics = parseComputedStatistics(d, n);
-  if (computedStatistics !== undefined) d.computedStatistics = computedStatistics;
+  // §6.8 rule 1 says a minor bump MUST be readable by ignoring what it adds,
+  // and §6.9 relies on that: an unusable `computed_statistics` block is
+  // DROPPED, never a reason to refuse the whole document (which would send
+  // `parquet-io.js` back to the full footer over a key a 1.0 client would
+  // have ignored outright). Same treatment `geometry.derived` gets above.
+  let computedStatistics;
+  try {
+    computedStatistics = parseComputedStatistics(d, n);
+  } catch {
+    computedStatistics = undefined;
+  }
 
-  return /** @type {ParquetIndex} */ (d);
+  // Finding 7: a shallow copy, never the caller's own object. Mutating `d`
+  // meant a parse-then-reserialize published a duplicate camelCase
+  // `computedStatistics` block beside the snake_case one it was derived from.
+  return /** @type {ParquetIndex} */ ({ ...d, ...(computedStatistics !== undefined ? { computedStatistics } : {}) });
 }
 
 /**
@@ -395,13 +485,21 @@ export function parseParquetIndex(json, _opts = {}) {
  * ignored). A 1.1-aware caller gets it back as `index.computedStatistics`
  * -- camelCase, unlike every other field this module round-trips
  * verbatim, because it is a derived, VALIDATED copy, not the raw document
- * value: every number is coerced from `BigInt` (pitfall 5) and checked
- * finite, `null` means "unknown for this group, never prune by it" (the
- * same convention §6.6.1 already uses for a footer statistic), and a
- * document with no `computed_statistics` key at all leaves
- * `index.computedStatistics` `undefined` -- never an object of all-`null`
- * entries, which would be a bound source with nothing to say dressed up
- * as one.
+ * value: every number is coerced from `BigInt` outward (`widenedBound`,
+ * pitfall 5) and checked finite, `null` means "unknown for this group,
+ * never prune by it" (the same convention §6.6.1 already uses for a footer
+ * statistic), and a document with no `computed_statistics` key at all
+ * leaves `index.computedStatistics` `undefined` -- never an object of
+ * all-`null` entries, which would be a bound source with nothing to say
+ * dressed up as one.
+ *
+ * **`min` and `max` are each optional** (§6.9's own example carries a
+ * `"level": { "min": [0, 2, 1] }` with no `max`): an absent side is read as
+ * all-`null`, i.e. no claim on that side, not as a malformed block.
+ *
+ * Throws for a block it cannot use -- which `parseParquetIndex` catches and
+ * turns into "no `computedStatistics`", per §6.8 rule 1; this function is
+ * never the reason a whole document is refused.
  * @param {Record<string, any>} d the raw document (already past the envelope checks above)
  * @param {number} n `row_groups.num_rows.length`
  * @returns {Record<string, { min: (number|null)[], max: (number|null)[] }> | undefined}
@@ -418,17 +516,27 @@ function parseComputedStatistics(d, n) {
     if (typeof stat !== 'object' || stat === null || Array.isArray(stat)) {
       throw invalid(`computed_statistics["${path}"] must be an object`);
     }
+    if (stat.min === undefined && stat.max === undefined) {
+      throw invalid(`computed_statistics["${path}"] carries neither min nor max`);
+    }
     /** @type {{ min: (number|null)[], max: (number|null)[] }} */
     const entry = { min: [], max: [] };
     for (const field of /** @type {const} */ (['min', 'max'])) {
       const arr = stat[field];
+      if (arr === undefined) {
+        entry[field] = new Array(n).fill(null); // one-sided block: no claim on this side
+        continue;
+      }
       if (!Array.isArray(arr) || arr.length !== n) {
-        throw invalid(`computed_statistics["${path}"].${field} must be an array of length ${n}`);
+        throw invalid(`computed_statistics["${path}"].${field}, when present, must be an array of length ${n}`);
       }
       entry[field] = arr.map((v, i) => {
         if (v === null || v === undefined) return null;
-        const num = typeof v === 'bigint' ? Number(v) : v;
-        if (typeof num !== 'number' || !Number.isFinite(num)) {
+        if (typeof v !== 'number' && typeof v !== 'bigint') {
+          throw invalid(`computed_statistics["${path}"].${field}[${i}] must be a finite number or null`);
+        }
+        const num = widenedBound(v, field);
+        if (num === null) {
           throw invalid(`computed_statistics["${path}"].${field}[${i}] must be a finite number or null`);
         }
         return num;
@@ -763,6 +871,13 @@ export function indexFromMetadata(metadata, options) {
     }
     index.geometry = { column: geometryColumn, bbox };
   }
+
+  // Finding 6: stamp the minor the document actually needs. Nothing this
+  // function builds is a 1.1 feature today (a footer-native geometry carries
+  // no `derived`), so this is `1.0` here and becomes `1.1` only once a
+  // generator adds `computed_statistics`/`derived: "data"` -- which it does
+  // by calling `specVersionFor` again after it has.
+  index.spec = specVersionFor(index);
 
   return index;
 }

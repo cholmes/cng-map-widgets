@@ -1188,7 +1188,7 @@ export class Geocoder {
     const t0 = performance.now();
     let results;
     try {
-      results = await this._runSearch(prefix, options);
+      results = await this._runSearch(prefix, options, generation);
     } catch (err) {
       // The same treatment `load()` gets four lines up, and for the same
       // documented promise: "a superseded search resolves to `[]`, never
@@ -1197,6 +1197,12 @@ export class Geocoder {
       // its first group read fails, where it used to hang -- so a query
       // whose read 502s while a later keystroke supersedes it would
       // otherwise reject a promise nobody is still interested in.
+      // A failed query's parked completion promise belongs to nothing: left
+      // on the instance, the next query that answers from the full or
+      // prominent index would hand this dead query's promise to
+      // `_scheduleRangeCompletionWave` and re-rank the wrong rows under its
+      // own generation.
+      this._rangeCompletionPromise = null;
       if (generation !== this._searchGeneration) return [];
       throw err;
     }
@@ -1239,7 +1245,7 @@ export class Geocoder {
         if (handle === null) return; // the main index itself failed to load; no final wave to offer
         if (generation !== this._searchGeneration) return; // superseded by a later search() call
         options.signal?.throwIfAborted();
-        const wave2Results = await this._runSearch(prefix, options);
+        const wave2Results = await this._runSearch(prefix, options, generation);
         // A re-run that itself lands in range mode's own first-wave/
         // completion-wave split schedules its own completion wave via
         // the same side channel `search()` reads -- but nobody is awaiting
@@ -1292,7 +1298,14 @@ export class Geocoder {
       .catch(() => {}); // AbortError (user signal) or an abandoned generation: silently dropped, same as _scheduleSecondWave
   }
 
-  async _runSearch(prefix, options) {
+  /**
+   * @param {string} prefix
+   * @param {import('./types.js').SearchOptions} options
+   * @param {number} [generation] the `search()` call's own generation, so the
+   *   mid-wait supersession check below tests the generation this query
+   *   STARTED under rather than whatever the field says once the wait is over.
+   */
+  async _runSearch(prefix, options, generation = this._searchGeneration) {
     const minPrefixLength = this._options.minPrefixLength ?? 1;
     if (prefix.length < minPrefixLength) return [];
     const queryNorm = this._normalize(prefix);
@@ -1390,14 +1403,13 @@ export class Geocoder {
     // documented "a superseded search resolves to `[]`, never rejects",
     // unchanged -- and costs the still-current query nothing.
     if (this._addressesEnabled && results.length === 0 && !this._mainReady && this._mainReadyPromise) {
-      const generation = this._searchGeneration;
       const numbered = parseAddressQuery(queryNorm) !== null;
       const fast = numbered ? null : await this._fuzzyFallback(queryNorm, options, limit);
       if (fast?.length) return fast;
       await this._mainReadyPromise;
       if (generation !== this._searchGeneration) return results; // superseded mid-wait: do not re-run
       options.signal?.throwIfAborted();
-      if (this._mainReady) return this._runSearch(prefix, options);
+      if (this._mainReady) return this._runSearch(prefix, options, generation);
       // The main index failed to load outright. Nothing below could read a
       // row anyway (the ladder has no row source and `_searchRowsPlain`
       // refuses the prominent rows), so the fuzzy fallback is all that is
@@ -1623,7 +1635,15 @@ export class Geocoder {
   _searchRangeRowsFirstWave(queryNorm, options = {}) {
     const handle = this._range;
     const allCandidates = findCandidateGroups(handle.groups, queryNorm);
-    const bounds = footerLevelBounds(handle);
+    // An address query gets NO bound ranking. `minLevel` ascending is
+    // `rankByBounds`' most significant tier, and on an address gazetteer the
+    // address rows are the DEEPEST level (St. Louis: level 3 of 0-3), so a
+    // footer that carries `level` statistics ranks every group holding them
+    // last -- and a short address prefix whose candidate groups exceed the
+    // cap then has exactly those groups dropped by
+    // `selectCandidateGroups`' rule (b). `parseAddressQuery` is the same
+    // leading-house-number test the cold-start gate in `_runSearch` uses.
+    const bounds = parseAddressQuery(queryNorm) === null ? footerLevelBounds(handle) : null;
     const order = selectCandidateGroups(handle.groups, allCandidates, {
       cap: RANGE_MAX_CANDIDATE_GROUPS,
       queryNorm,
