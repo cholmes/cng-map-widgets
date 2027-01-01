@@ -1116,6 +1116,172 @@ fast-wave/range-path split as the request-count outlier above.
 on this corpus**: it changes read order and, on these queries, modestly
 increases cost without improving the recall it targets.
 
+## Task 14: the prominent-subset baseline
+
+St. Louis and Bexar both run the fuzzy Jaro-Winkler fallback (`fuzzy.js`) in
+range mode, and that fallback **never range-reads** — it only scans a
+manifest's `prominent_index`, when one exists. Neither catalog declares one
+today, which is the known, undisclosed reason the Baseline table above shows
+`stlouis typo 11/23` and `bexar typo 9/25`: every non-address typo on either
+catalog was always going to miss, not because the fallback is weak but
+because it had nothing to scan. This task builds that missing asset and
+re-measures, as the baseline Candidate C (a gazetteer vocabulary sidecar,
+Tasks 15–16) will be compared against.
+
+### Building the subsets
+
+`build.mjs --prominent [stlouis] [bexar]` decodes the **whole** live
+gazetteer-index parquet with hyparquet (every column, not just
+`CONTRACT_COLUMNS` — `loadFullIndex` decodes whatever it is handed, so "same
+schema" means the real schema), keeps only the non-address levels (`class:
+'address'` is level 3 on both catalogs, confirmed against a live row sample
+and against the level histogram this script prints), and re-encodes the kept
+rows with `hyparquet-writer`'s `parquetWriteBuffer`, using the **exact same
+schema array** the source footer reported — no pruning, because every column
+is kept. Filtering preserves the source's ascending byte-wise `name_norm`
+sort with no re-sort needed. Verified round-trip-faithful on a live sample
+before this was wired in: the struct `bbox` column decodes to a plain object
+and re-encodes unchanged, and a read-back of a small written file was
+byte-for-byte `JSON.stringify`-identical to the filtered source rows minus
+order. zstd is unavailable in hyparquet-writer (the same constraint
+`@cngeo/extract-core`'s own geoparquet writer documents); `parquetWriteBuffer`
+used its SNAPPY default as-is — fine for a local baseline, noted rather than
+hidden.
+
+```
+$ node experiments/e15-gazetteer-sidecars/build.mjs --prominent
+stlouis prominent: 786159 total rows -> 20377 kept (levels 0,1,2), 1572804 bytes, 2 row group(s)
+bexar   prominent: 997118 total rows -> 30875 kept (levels 1,2),  1343044 bytes, 2 row group(s)
+```
+
+| catalog | total rows | kept rows | kept % | prominent bytes | prominent MiB |
+|---|---|---|---|---|---|
+| `stlouis` (levels 0–2) | 786,159 | 20,377 | 2.6% | 1,572,804 | 1.50 |
+| `bexar` (levels 1–2) | 997,118 | 30,875 | 3.1% | 1,343,044 | 1.28 |
+| `overture` (live, for reference) | ~5,604,021 | 167,842 | 3.0% | 13,556,855 | 12.93 |
+
+Each amended collection (`out/<catalog>.prominent.collection.json`) is built
+straight from the **live** collection document — not from candidate A's or
+B's already-amended copy — so this baseline isolates the prominent-index
+effect on its own: no planning sidecar, no computed statistics, nothing else
+changed. The new asset declares `roles: ["gazetteer-index","prominent"]`,
+which is the exact binding `normalizeStacGazetteerCollection` (index-loader.js)
+reads into `manifest.prominent_index`; the main index asset's `href` is made
+absolute against the live parquet, same treatment as every other variant this
+script builds. Overture needed nothing built — `cn-gazetteer-overture`
+already ships a live 12.9 MB `prominent_index`, fetched directly to confirm
+it is unaffected by this task.
+
+### Resolution rate: non-address typos
+
+Measured against `out/<catalog>.prominent.collection.json` (St. Louis,
+Bexar) and the live Overture manifest, same `typo` corpus, same
+`--runs 3`, cold (no `--warm`), same scoring as the Baseline table.
+
+| catalog | non-address typos | before (control-d) | after (prominent baseline) |
+|---|---|---|---|
+| `stlouis` | 16 | 8/16 (50.0%) | **15/16 (93.8%)** |
+| `bexar` | 18 | 6/18 (33.3%) | **10/18 (55.6%)** |
+| `overture` | 26 (whole corpus; no address rows) | 19/26 (73.1%) | 18/26 (69.2%) |
+
+Non-address is "every typo corpus entry whose expected answer is not itself a
+street address" (`, MO #####` / `, TX` in the expected string) — the class of
+query the fuzzy fallback can actually answer once it has rows to scan.
+St. Louis goes from half to 15/16; Bexar, with a smaller and noisier
+prominent slice relative to its corpus, goes from a third to over half.
+Overture's number is unchanged within the same run-to-run variance
+`control-d` already disclosed for this scenario (`identityVaried: 2` there,
+`4` here) — expected, since nothing about Overture's setup changed; it is
+reported for completeness, not as a finding.
+
+Examples that flipped miss → hit on St. Louis: `forst park`, `foerst park`
+→ Forest Park; `oilve st` → Olive St; `gravios ave` → Gravois Ave; `hamptno
+ave` → Hampton Ave; `markte st` → Market St; `s grnad blvd` → S Grand Blvd —
+every one tagged `rank.matchClass: "fuzzy"` in the raw output, confirming the
+fallback (not some other code path) is what now answers them.
+
+### The address-ladder rows never needed a prominent index, and a cold
+### measurement of one makes them look broken
+
+The typo corpora also carry literal street-address queries (house number +
+street), which St. Louis and Bexar answer through the **separate** retry
+ladder (`_addressLadder`, Recipe 1b), never through `_prominentFull`. A first
+pass at the cold (no `--warm`) numbers looked like a regression: address-only
+hits collapsed from 3/7 to **0/7 on both catalogs**, simultaneously, the
+moment either catalog got a prominent index. That is too clean to be the
+address matching itself breaking — and it isn't:
+
+- `_doLoad` starts the main range index's footer open and the prominent
+  index's full fetch **in parallel**, but only `prominent_index` is
+  `await`ed before `load()` resolves (`geocoder.js`, the two-wave branch) —
+  the main index keeps opening in the background, and `_mainReady`/`_range`
+  flip once its footer read (a live-network round trip against the real
+  35.7 MB / 26.5 MB file) lands, which measured **1–2+ seconds** against
+  `localhost:8315`'s otherwise-instant local documents.
+- `_addressLadder`'s probes go through `_searchRowsPlain`, which checks
+  `this._range` and falls back to `this._prominentFull` when it is not yet
+  set (`geocoder.js:1005-1022`) — a fallback written for the *generic*
+  two-wave prefix/fuzzy path, where scanning the prominent rows early is the
+  intended behaviour. For an address query the prominent subset has **no**
+  address rows at all (level 3 is deliberately excluded), so every ladder
+  rung returns empty during that window.
+- `measure.mjs`'s cold path (`measureQuery`) opens a fresh `Geocoder` and
+  calls `search()` immediately — always inside that window, because the
+  small local prominent file finishes loading before the live 26–36 MB main
+  index's footer does. The client schedules a background second wave
+  (`_scheduleSecondWave`) that would correct this moments later via a
+  `'results'` event tagged `wave: 'final'`, but `measureQuery` only reads the
+  first-settled `search()` promise and has never listened for that event (no
+  scenario exercised this interaction before — Overture has no address rows,
+  and St. Louis/Bexar never had a `prominent_index` until this task).
+
+Confirmed by re-running the same corpus `--warm` (one `Geocoder` reused
+across all 23/25 queries in a run, so only the *first* query per run pays
+the cold-open race):
+
+| catalog | address typos | cold (prominent baseline) | warm (prominent baseline) | control-d (no prominent, cold) |
+|---|---|---|---|---|
+| `stlouis` | 7 | 0/7 | **3/7** | 3/7 |
+| `bexar` | 7 | 0/7 | **3/7** | 3/7 |
+
+Warm matches `control-d` exactly on both catalogs: address-ladder resolution
+is **unchanged** by adding a prominent index once the race is avoided. The
+non-address numbers are identical cold vs. warm too (15/16 and 10/18 either
+way), so the only thing sensitive to this race is the address ladder. This is
+a real, reproducible gap in `_searchRowsPlain`'s two-wave fallback (it has no
+business answering an address-ladder probe from prominent-only rows, race or
+not) and in `measure.mjs`'s cold-query harness (it never drains the async
+second wave) — filed here as a finding for follow-up, not fixed in this task,
+which is scoped to building and measuring the baseline.
+
+### Eager bytes held, and what it costs a cold load
+
+The prominent file is fetched **whole, every `load()`**, same as Overture's
+already-documented 6.2–6.6 MiB/query eager cost. Cold `typo` scenario,
+medians of 3 runs:
+
+| catalog | requests (before → after) | bytes (before → after) | depth (before → after) |
+|---|---|---|---|
+| `stlouis` | 6 → **3** | 996 KiB → **1709 KiB** (+71.6%) | 6 → **2** |
+| `bexar` | 8 → **3** | 901 KiB → **1525 KiB** (+69.3%) | 8 → **2** |
+
+Fewer, shallower requests (most non-address queries now answer straight from
+the in-memory prominent rows, no range read at all) at the cost of more bytes
+per cold load (the whole 1.3–1.6 MB prominent file, whether or not a given
+query needed it) — the identical trade-off Overture already makes at a larger
+scale.
+
+### Verdict (baseline, not a gated candidate)
+
+This task establishes a measurement floor, not a pass/fail candidate: St.
+Louis and Bexar's non-address typo resolution roughly doubles (50%→94%,
+33%→56%) once the fuzzy fallback has a prominent subset to scan, at the cost
+of ~1.4 MB more per cold load and fewer/shallower requests — and the
+address-ladder path this task's corpus also exercises is unaffected once
+measured without racing the main index's background open. Candidate C (Tasks
+15–16) is compared against these numbers, not against `control-d`'s
+0%-resolution floor.
+
 ## Files
 
 ```
@@ -1141,4 +1307,11 @@ out/compare-a.mjs          diffs candidate-a*.jsonl against control-d*.jsonl, sa
                            numbers it prints are transcribed into the Candidate A section)
 out/run-matrix-a.sh, out/run-warm-a.sh   the matrix/warm invocations Task 10 ran
                            (gitignored, same shape as Task 6's run-matrix-control.sh)
+out/<catalog>.prominent.parquet      Task 14: the non-address row subset (gitignored)
+out/<catalog>.prominent.collection.json  Task 14: the live collection + that
+                           asset, declared roles: ["gazetteer-index","prominent"]
+                           (stlouis, bexar only; gitignored)
+out/prominent-baseline-<catalog>.jsonl        Task 14's cold typo matrix per catalog (gitignored)
+out/prominent-baseline-<catalog>-warm.jsonl   Task 14's warm re-run, stlouis/bexar only,
+                           isolating the cold-load race from the address ladder (gitignored)
 ```
