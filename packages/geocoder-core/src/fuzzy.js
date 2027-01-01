@@ -122,6 +122,38 @@ export function jaroWinklerSimilarity(a, b) {
  */
 export const DEFAULT_FUZZY_MIN_SIMILARITY = 0.9;
 
+/**
+ * How many vocabulary tokens a vocabulary-sidecar fuzzy fallback
+ * (`cng-gazvocab/1.0`, geocoder.js's `_fuzzyViaVocabulary`) rewrites the
+ * query with, best similarity first, each rewrite costing one ordinary
+ * range search and the ladder convention stopping at the first non-empty
+ * answer.
+ *
+ * Three, because a token scan answers a different question from a row
+ * scan: "brookln" against a row index has one plausible correction, but
+ * against a token list "brooklyn", "brookline" and "brooklin" are all
+ * real tokens of a real gazetteer and nothing in the token itself says
+ * which one the rows will have. The cost of being wrong is one more
+ * search round; the cost of taking only the best token is a miss.
+ *
+ * Note the *worst case* is three serial searches, i.e. three rounds of
+ * request depth on top of the (amortized, cached) vocabulary fetch -- one
+ * more than the two-round budget the e15 brief sets as a gate. Whether
+ * that budget or the extra hit is the better trade is what task 16
+ * measures; this constant is the knob.
+ */
+export const VOCABULARY_MAX_CANDIDATES = 3;
+
+/**
+ * The vocabulary scan itself is `fuzzyScan`, unchanged: a parsed
+ * vocabulary entry carries its token as `name_norm`, which is the only
+ * field `scoreFuzzyCandidate` reads, so a token list is a row list as far
+ * as this module is concerned. That is deliberate rather than incidental
+ * -- one scoring implementation, one measured threshold, one substring
+ * rule, whether the thing being scored is a place name or a word from
+ * one.
+ */
+
 /** Fuzzy fallback never fires for a normalized query shorter than this:
  *  one- and two-character queries make nearly every short name a
  *  high-similarity "match", and a user two characters in hasn't finished

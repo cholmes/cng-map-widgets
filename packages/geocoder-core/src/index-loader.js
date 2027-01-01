@@ -380,6 +380,27 @@ export function normalizeStacGazetteerCollection(collection, collectionUrl) {
   } else if (aliasesAsset?.href) {
     manifest.aliases = { href: resolveHref(aliasesAsset.href) };
   }
+  // Candidate C (task 15): a `cng-gazvocab/1.0` VOCABULARY sidecar -- the
+  // distinct first tokens of the index's `name_norm` column, each with the
+  // row-group span it occupies. It is what gives a range-mode catalog with
+  // no `prominent_index` a typo/fuzzy fallback at all: there is nothing
+  // resident in memory to Jaro-Winkler against, and the fallback has never
+  // been allowed to range-read, so today such a catalog silently has no
+  // fuzzy correction (see `_fuzzyRows` in geocoder.js). Declared exactly
+  // like `gazetteer:aliases`' asset form and for the same reason -- only
+  // the resolved URL is recorded here; the fetch is the Geocoder's, and it
+  // is lazy (first fuzzy NEED, never `load()`).
+  //
+  // Role-based, not `cng:indexes`-bound like the planning sidecar: a
+  // vocabulary describes the index's *contents*, not its footer byte
+  // layout, and a Collection has one gazetteer index, so there is nothing
+  // for a key binding to disambiguate. The document's own
+  // `source.byte_length` is what ties it to a particular build of the
+  // parquet, checked when it is read.
+  const vocabularyAsset = assetList.find((a) => hasRole(a, 'gazetteer-vocabulary'));
+  if (vocabularyAsset?.href) {
+    manifest.vocabulary = { url: resolveHref(vocabularyAsset.href) };
+  }
   if (collection['gazetteer:range_encoding'] !== undefined) {
     manifest.range_encoding = collection['gazetteer:range_encoding'];
   }

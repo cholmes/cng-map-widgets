@@ -28,6 +28,14 @@
 //   <catalog>-broken.collection.json  same, but the sidecar href 404s --
 //                                      the fallback demo (RESULTS.md step 2)
 //
+// Later modes write their own files and touch none of the above:
+//   --computed    <catalog>.bcomputed.*          (task 13, candidate B)
+//   --prominent   <catalog>.prominent.parquet    (task 14 baseline)
+//                 <catalog>.prominent.collection.json
+//   --vocabulary  <catalog>.gazvocab.json        (task 15, candidate C1)
+//                 <catalog>.vocab.collection.json
+//                 <catalog>.vocab-broken.collection.json
+//
 // The sidecar href is written ABSOLUTE (`http://localhost:<port>/...`), not
 // relative, for a reason worth recording rather than hiding: a RELATIVE
 // `index.planning_index.url` on the legacy (non-STAC) manifest path is
@@ -118,6 +126,29 @@ const COMPUTED_STATS = {
 // Overture is not here: it already has a live prominent index, so there is
 // nothing for this script to build for it.
 const PROMINENT_LEVELS = {
+  stlouis: [0, 1, 2],
+  bexar: [1, 2],
+};
+
+/**
+ * Task 15 (candidate C1): which levels a catalog's VOCABULARY sidecar
+ * covers -- `null` meaning "every level", for a catalog with no address
+ * rows at all.
+ *
+ * The same exclusion, for the same reason, as `PROMINENT_LEVELS`: level 3
+ * is `class: 'address'` on both St. Louis and Bexar, an address typo is
+ * the address ladder's job (Recipe 1b), and the first token of an address
+ * row's `name_norm` is a HOUSE NUMBER -- so including those levels would
+ * fill the vocabulary with "2106", "2108", "2110" and so on, which is
+ * both enormous and useless to fuzzy-match against. Overture has no
+ * address levels, so its scope is everything.
+ *
+ * The scope is recorded in the document (`scope.levels`) rather than left
+ * implicit: a client that knows the vocabulary excludes addresses knows
+ * what a miss means.
+ */
+const VOCABULARY_LEVELS = {
+  overture: null,
   stlouis: [0, 1, 2],
   bexar: [1, 2],
 };
@@ -363,6 +394,148 @@ async function buildProminentSubset(catalog, cfg) {
   return { catalog, totalRows: allRows.length, keptRows: filtered.length, bytes: buf.byteLength, rowGroups: writtenMeta.row_groups.length };
 }
 
+/**
+ * Task 15 (candidate C1): build `<catalog>.gazvocab.json` -- the
+ * `cng-gazvocab/1.0` vocabulary sidecar -- plus an amended LOCAL
+ * manifest/collection declaring it.
+ *
+ * What it is: the distinct FIRST TOKENS of `name_norm` over the in-scope
+ * rows (`VOCABULARY_LEVELS`), each with the contiguous span of row groups
+ * it occupies. The span is contiguous *because* the index is sorted
+ * byte-wise by `name_norm` and a first token is a prefix of it, so every
+ * row whose name starts with one token sits in one run; the generator
+ * asserts that rather than assuming it, and says so if a catalog turns out
+ * not to be sorted the way its contract promises.
+ *
+ * Only `name_norm` and `level` are read (a projected full-column read, not
+ * the whole file), and row-group membership comes from the footer's own
+ * `num_rows` per group rather than from any per-row column.
+ *
+ * Declared two ways, per catalog kind:
+ *  - STAC: an asset with `roles: ["gazetteer-vocabulary"]`, which
+ *    `normalizeStacGazetteerCollection` maps to `manifest.vocabulary`.
+ *  - legacy `cnmw-index/1.0`: `vocabulary: { url }` at the top level,
+ *    which `geocoder.js` reads directly (and, unlike
+ *    `index.planning_index.url`, resolves against the manifest's own URL
+ *    -- so a relative href would work here too; this writes absolute for
+ *    consistency with every other variant in this script).
+ * @param {string} catalog
+ * @param {{ kind: string, liveUrl: string }} cfg
+ */
+async function buildVocabulary(catalog, cfg) {
+  if (!(catalog in VOCABULARY_LEVELS)) {
+    throw new Error(`no VOCABULARY_LEVELS entry for "${catalog}" (known: ${Object.keys(VOCABULARY_LEVELS).join(', ')})`);
+  }
+  const keepLevels = VOCABULARY_LEVELS[catalog];
+  const keep = keepLevels === null ? null : new Set(keepLevels);
+
+  const doc = JSON.parse(await (await fetch(cfg.liveUrl)).text());
+  let parquetUrl;
+  let byteLength;
+  let dataKey;
+  if (cfg.kind === 'manifest') {
+    parquetUrl = resolveHref(cfg.liveUrl, doc.index.url);
+    byteLength = doc.index.size;
+  } else {
+    const entries = Object.entries(doc.assets ?? {});
+    const found = entries.find(([, a]) => Array.isArray(a.roles) && a.roles.includes('gazetteer-index') && !a.roles.includes('prominent'));
+    dataKey = found[0];
+    parquetUrl = resolveHref(cfg.liveUrl, found[1].href);
+    byteLength = found[1]['file:size'];
+  }
+  console.log(`\n== ${catalog} vocabulary (levels ${keepLevels === null ? 'all' : keepLevels.join(',')}) ==\nparquet: ${parquetUrl}`);
+
+  const file = await hyparquet.asyncBufferFromUrl({ url: parquetUrl, byteLength, requestInit: { cache: 'no-store' } });
+  const metadata = await hyparquet.parquetMetadataAsync(file, { initialFetchSize: 3_000_000, geoparquet: false });
+  const rows = await hyparquet.parquetReadObjects({ file, metadata, columns: ['name_norm', 'level'], compressors });
+
+  // Row-group boundaries from the footer: `rowGroupOf(i)` for the i-th row
+  // of the file, in file order, which is the order `parquetReadObjects`
+  // returns them in.
+  const groupEnds = [];
+  let cumulative = 0;
+  for (const g of metadata.row_groups) {
+    cumulative += Number(g.num_rows);
+    groupEnds.push(cumulative);
+  }
+  let group = 0;
+  const spans = new Map(); // token -> [firstGroup, lastGroup]
+  let kept = 0;
+  let outOfOrder = 0;
+  let previousToken = '';
+  for (let i = 0; i < rows.length; i++) {
+    while (group < groupEnds.length - 1 && i >= groupEnds[group]) group++;
+    const row = rows[i];
+    if (keep && !keep.has(row.level)) continue;
+    const nameNorm = typeof row.name_norm === 'string' ? row.name_norm : '';
+    const token = nameNorm.split(' ')[0];
+    if (!token) continue;
+    kept++;
+    const existing = spans.get(token);
+    if (existing) {
+      if (group < existing[1]) outOfOrder++; // a span that is not contiguous: see below
+      existing[1] = Math.max(existing[1], group);
+    } else {
+      if (token < previousToken) outOfOrder++;
+      spans.set(token, [group, group]);
+    }
+    previousToken = token;
+  }
+
+  // The contiguity claim, checked rather than asserted. A non-zero count
+  // here means the index is not sorted byte-wise by `name_norm` the way
+  // the manifest contract promises -- the spans would then be wrong (too
+  // wide, never too narrow, since they are min/max) and worth knowing
+  // about before anyone reads them.
+  if (outOfOrder > 0) {
+    console.warn(`${catalog} vocabulary: WARNING -- ${outOfOrder} token(s) out of sort order; the index may not be name_norm-sorted`);
+  }
+
+  const tokens = [...spans.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([token, [first, last]]) => [token, first, last]);
+  const vocab = {
+    spec: 'cng-gazvocab/1.0',
+    source: { href: parquetUrl, byte_length: byteLength },
+    scope: { levels: keepLevels === null ? (doc['gazetteer:levels'] ?? doc.levels ?? null) : keepLevels },
+    tokens,
+  };
+  const outPath = join(OUT_DIR, `${catalog}.gazvocab.json`);
+  const json = JSON.stringify(vocab);
+  writeFileSync(outPath, json);
+  const rawBytes = Buffer.byteLength(json);
+  console.log(
+    `${catalog} vocabulary: ${rows.length} rows -> ${kept} in scope -> ${tokens.length} distinct first tokens, ` +
+      `${rawBytes} raw bytes (${(rawBytes / 1024 / 1024).toFixed(2)} MiB), ${metadata.row_groups.length} row group(s)`,
+  );
+
+  const amended = JSON.parse(JSON.stringify(doc));
+  const vocabHref = `${LOCAL_ORIGIN}/${catalog}.gazvocab.json`;
+  if (cfg.kind === 'manifest') {
+    amended.index.url = parquetUrl; // absolute, live -- same treatment as every other variant here
+    if (amended.prominent_index?.url) amended.prominent_index.url = resolveHref(cfg.liveUrl, amended.prominent_index.url);
+    amended.vocabulary = { url: vocabHref };
+  } else {
+    amended.assets[dataKey].href = parquetUrl;
+    amended.assets[`${dataKey}-gazvocab`] = {
+      href: vocabHref,
+      type: 'application/json',
+      title: `${amended.assets[dataKey].title ?? dataKey} -- cng-gazvocab/1.0 vocabulary sidecar (task 15)`,
+      roles: ['gazetteer-vocabulary'],
+    };
+  }
+  writeFileSync(join(OUT_DIR, `${catalog}.vocab.collection.json`), JSON.stringify(amended, null, 2));
+
+  // The fallback demo, the same shape candidate A's `-broken` variant has:
+  // a declared vocabulary whose href 404s must cost one `VOCABULARY_FAILED`
+  // warning and nothing else.
+  const broken = JSON.parse(JSON.stringify(amended));
+  const brokenHref = `${LOCAL_ORIGIN}/${catalog}-missing.gazvocab.json`;
+  if (cfg.kind === 'manifest') broken.vocabulary = { url: brokenHref };
+  else broken.assets[`${dataKey}-gazvocab`].href = brokenHref;
+  writeFileSync(join(OUT_DIR, `${catalog}.vocab-broken.collection.json`), JSON.stringify(broken, null, 2));
+
+  return { catalog, rows: rows.length, kept, tokens: tokens.length, rawBytes };
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   // Task 13: `--computed` builds the B-computed variant instead of
@@ -380,7 +553,31 @@ async function main() {
   // is silently skipped even if named: it already has a live prominent
   // index (see `PROMINENT_LEVELS`'s comment), so there is nothing to build.
   const prominent = argv.includes('--prominent');
-  const requested = argv.filter((a) => a !== '--computed' && a !== '--prominent');
+  // Task 15: `--vocabulary` is its own mode on the same pattern -- it
+  // builds ONLY `<catalog>.gazvocab.json` + `<catalog>.vocab.collection.json`
+  // (+ `.vocab-broken.`) and returns before any sidecar logic runs. All
+  // three catalogs are in scope here, unlike `--prominent`: Overture is
+  // the interesting one for the byte budget (5.6M rows), and a vocabulary
+  // is orthogonal to whether a catalog already publishes a prominent
+  // index.
+  const vocabulary = argv.includes('--vocabulary');
+  const requested = argv.filter((a) => a !== '--computed' && a !== '--prominent' && a !== '--vocabulary');
+  if (vocabulary) {
+    const keys = requested.length ? requested : Object.keys(VOCABULARY_LEVELS);
+    const built = [];
+    for (const key of keys) {
+      if (!CATALOGS[key] || !(key in VOCABULARY_LEVELS)) {
+        console.error(`unknown catalog "${key}" for --vocabulary (known: ${Object.keys(VOCABULARY_LEVELS).join(', ')})`);
+        process.exit(1);
+      }
+      built.push(await buildVocabulary(key, CATALOGS[key]));
+    }
+    console.log('\n== vocabulary sizes ==');
+    for (const b of built) {
+      console.log(`${b.catalog}: ${b.tokens} distinct first tokens, ${b.rawBytes} raw bytes (${(b.rawBytes / 1024 / 1024).toFixed(2)} MiB), from ${b.kept}/${b.rows} rows in scope`);
+    }
+    return;
+  }
   if (prominent) {
     const keys = requested.length ? requested.filter((k) => k !== 'overture') : Object.keys(PROMINENT_LEVELS);
     for (const key of keys) {

@@ -45,7 +45,7 @@ import {
 } from './address.js';
 import { findRangeMatches, addressQueryVariants, DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { rankRow, rankFuzzyRow, compareRanked, compareFuzzyRanked, scoreOf, applyDiversity, DEFAULT_EXACT_LEVEL_PROMOTION, DEFAULT_ALT_LEVEL_DEMOTION, DEFAULT_DIVERSITY } from './ranking.js';
-import { fuzzyScan, fuzzyScanAsync, resolveFuzzyOptions } from './fuzzy.js';
+import { fuzzyScan, fuzzyScanAsync, resolveFuzzyOptions, VOCABULARY_MAX_CANDIDATES } from './fuzzy.js';
 import { resolveGeometry, openBoundaryFile } from './geometry-resolver.js';
 import { GenerationGuard } from './generation-guard.js';
 
@@ -383,6 +383,61 @@ function estimateUpgradeOf(entry) {
   return { bytes, vertices };
 }
 
+/** The one `spec` value a vocabulary sidecar may declare (task 15). */
+export const VOCABULARY_SPEC = 'cng-gazvocab/1.0';
+
+/**
+ * Parse and vet a fetched `cng-gazvocab/1.0` document into the entry list
+ * `_fuzzyViaVocabulary` scans. Throws on anything it will not use -- the
+ * caller turns that into one `VOCABULARY_FAILED` warning.
+ *
+ * Three refusals, in the order they matter:
+ *  - **a `spec` that is not `cng-gazvocab/1.0`.** Same rule as the
+ *    manifest's own `INDEX_SCHEMA_MISMATCH`: a document of an unknown
+ *    version is not read on a guess.
+ *  - **a `source.byte_length` that disagrees with the index's declared
+ *    size.** A vocabulary is a statement about one *build* of one
+ *    parquet; a republished index invalidates the row-group spans in it.
+ *    Checked only when both numbers are actually known, so an index
+ *    without a declared `size` is not refused for the sidecar's sake.
+ *    (The spans are not read by the client yet -- `_searchRowsPlain`
+ *    derives its own candidate groups from the handle's plan -- but the
+ *    TOKENS are equally a statement about that build, and a vocabulary
+ *    whose provenance cannot be confirmed is exactly the thing this
+ *    check exists to refuse.)
+ *  - **tokens that are not `[string, number, number]`.** Dropped
+ *    individually, not fatally: a partly-malformed vocabulary still
+ *    corrects the tokens it got right. A document with no usable token at
+ *    all is refused, because that is indistinguishable from the wrong
+ *    file.
+ *
+ * Tokens are taken in the order published (the generator sorts them) and
+ * not re-sorted: nothing here binary-searches them, the scan is linear.
+ * @param {unknown} doc
+ * @param {Record<string, unknown>|null} manifest
+ * @returns {{ tokens: { name_norm: string, firstGroup: number, lastGroup: number }[], scope: unknown }}
+ */
+export function parseVocabulary(doc, manifest) {
+  if (!doc || typeof doc !== 'object') throw new Error('not a JSON object');
+  if (doc.spec !== VOCABULARY_SPEC) throw new Error(`unsupported spec "${doc.spec}" (expected "${VOCABULARY_SPEC}")`);
+  const declaredBytes = toFiniteNumber(manifest?.index?.size);
+  const sourceBytes = toFiniteNumber(doc.source?.byte_length);
+  if (declaredBytes !== undefined && sourceBytes !== undefined && declaredBytes !== sourceBytes) {
+    throw new Error(`describes a ${sourceBytes}-byte index; this catalog declares ${declaredBytes} bytes (republished?)`);
+  }
+  const raw = Array.isArray(doc.tokens) ? doc.tokens : [];
+  const tokens = [];
+  for (const entry of raw) {
+    if (!Array.isArray(entry)) continue;
+    const [token, firstGroup, lastGroup] = entry;
+    if (typeof token !== 'string' || !token) continue;
+    if (!Number.isFinite(firstGroup) || !Number.isFinite(lastGroup)) continue;
+    tokens.push({ name_norm: token, firstGroup, lastGroup });
+  }
+  if (tokens.length === 0) throw new Error('declares no usable tokens');
+  return { tokens, scope: doc.scope ?? null };
+}
+
 export class Geocoder {
   /** @param {import('./types.js').GeocoderOptions} [options] */
   constructor(options = {}) {
@@ -396,6 +451,17 @@ export class Geocoder {
     // Development Seed's gazet -- see fuzzy.js). `null` when disabled via
     // `fuzzy: false`; defaults applied/overridden otherwise.
     this._fuzzy = resolveFuzzyOptions(options.fuzzy);
+    // Candidate C (task 15): the `cng-gazvocab/1.0` vocabulary sidecar,
+    // resolved from the manifest in `_doLoad` and fetched lazily on the
+    // first fuzzy NEED -- see `_loadVocabulary`. `'absent'` covers both
+    // "the catalog declares none" (every published one today) and "it
+    // declared one and it did not load", which is why the failure path
+    // lands here too rather than in a separate flag.
+    this._vocabUrl = null;
+    /** @type {'absent'|'unloaded'|'loading'|'ready'} */
+    this._vocabState = 'absent';
+    this._vocab = null;
+    this._vocabPromise = null;
     this._fullLoadMaxBytes = options.fullLoadMaxBytes ?? 5_242_880;
     this._onVersionSkew = options.onVersionSkew ?? 'error';
 
@@ -573,6 +639,19 @@ export class Geocoder {
     signal?.throwIfAborted();
     await this._resolveAddressMetadata(manifest, signal);
     signal?.throwIfAborted();
+    // Candidate C (task 15): record the vocabulary sidecar's URL, fetch
+    // nothing. Resolved against the manifest's own URL here -- unlike
+    // `index.planning_index.url`, which `_doLoad` hands to
+    // `openRangeIndex` verbatim and which therefore only works absolute
+    // (a real gap, recorded in experiments/e15-gazetteer-sidecars/build.mjs's
+    // header). The STAC path has already resolved it; doing it again is a
+    // no-op there (`resolveManifestUrl` returns an absolute URL
+    // unchanged) and is what makes a relative `vocabulary.url` on a
+    // legacy `cnmw-index/1.0` manifest work at all.
+    this._vocabUrl = typeof manifest.vocabulary?.url === 'string' && manifest.vocabulary.url
+      ? resolveManifestUrl(this._manifestUrl, manifest.vocabulary.url)
+      : null;
+    this._vocabState = this._vocabUrl ? 'unloaded' : 'absent';
 
     const declaredBytes = manifest.index?.size ?? 0;
     let strategy = this._loadStrategyOption;
@@ -1584,16 +1663,188 @@ export class Geocoder {
    * same as every other slow path.
    *
    * `null`, not `[]`, when it must not run at all (`fuzzy: false`, too
-   * short a query, nothing resident to scan) -- so a caller can tell "the
-   * fallback found nothing" from "there was no fallback", which is what
-   * `_runSearch`'s cold-address branch decides on.
+   * short a query, nothing resident to scan AND no vocabulary sidecar) --
+   * so a caller can tell "the fallback found nothing" from "there was no
+   * fallback", which is what `_runSearch`'s cold-address branch decides
+   * on.
    * @returns {Promise<import('./types.js').SearchResult[] | null>}
    */
   async _fuzzyFallback(queryNorm, options, limit) {
     const fuzzyRows = this._fuzzyRows(queryNorm);
-    if (!fuzzyRows) return null;
+    // Candidate C (task 15): the third branch, and ONLY from the null
+    // case. Nothing resident to scan is exactly the configuration a
+    // vocabulary sidecar exists for, and a catalog that has resident rows
+    // -- a full-load index, or a prominent subset -- answers from them
+    // instead. The prominent index therefore still wins wherever it
+    // exists: C has to *beat* it in e15 for that ordering to change, and
+    // changing it is a separate edit, not a flag.
+    if (!fuzzyRows) return this._fuzzyViaVocabulary(queryNorm, options, limit);
     const candidates = await fuzzyScanAsync(fuzzyRows, queryNorm, this._fuzzy);
     return this._rankFuzzy(candidates, queryNorm, options, limit);
+  }
+
+  /**
+   * The vocabulary sidecar (`cng-gazvocab/1.0`), fetched once and held --
+   * or `null`, permanently, when the catalog declares none or the one it
+   * declares cannot be used.
+   *
+   * Lazy on the first fuzzy NEED, never on `load()`: a catalog's whole
+   * reason for a range-mode index is that a user who types one exact name
+   * should pay for a footer and two row groups, not for a dictionary.
+   * A failure is a `VOCABULARY_FAILED` **warning**, emitted exactly once,
+   * and then this returns `null` forever -- the same non-fatal treatment,
+   * and the same shape, as `PROMINENT_INDEX_FAILED` and
+   * `PLANNING_INDEX_FAILED`. What is lost is the typo correction; every
+   * exact query still answers.
+   *
+   * Concurrent callers share one in-flight fetch (`_vocabPromise`), so
+   * "≤ 1 vocab fetch, amortized" holds across a burst of keystrokes as
+   * well as across a session.
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<{ tokens: readonly { name_norm: string, firstGroup: number, lastGroup: number }[] } | null>}
+   */
+  async _loadVocabulary(signal) {
+    if (this._vocabState === 'absent') return null;
+    if (this._vocabState === 'ready') return this._vocab;
+    if (this._vocabPromise) return this._vocabPromise;
+    const url = this._vocabUrl;
+    this._vocabState = 'loading';
+    this._vocabPromise = (async () => {
+      try {
+        const res = await this._fetch(url, { signal, cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const doc = await res.json();
+        const vocab = parseVocabulary(doc, this._manifest);
+        this._vocab = vocab;
+        this._vocabState = 'ready';
+        return vocab;
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          // Not a failure of the sidecar: the caller went away. Leave it
+          // `'unloaded'` so the next query tries again, and re-throw so
+          // the abort propagates exactly as every other awaited fetch in
+          // this class lets it.
+          this._vocabState = 'unloaded';
+          throw err;
+        }
+        this._vocab = null;
+        this._vocabState = 'absent'; // permanent: one warning, never retried
+        this._emitter.emit('warning', {
+          code: 'VOCABULARY_FAILED',
+          message: `Gazetteer vocabulary failed to load; typo correction is unavailable on this catalog. ${err?.message ?? err}`,
+          detail: err,
+          context: { vocabularyUrl: url },
+        });
+        return null;
+      } finally {
+        this._vocabPromise = null;
+      }
+    })();
+    return this._vocabPromise;
+  }
+
+  /**
+   * Candidate C: the typo fallback for a range-mode catalog with nothing
+   * resident to scan.
+   *
+   * The shape of the trick: the index is sorted byte-wise by `name_norm`,
+   * so the distinct **first tokens** of those names are a tiny, contiguous
+   * vocabulary of the catalog's own words. Jaro-Winkler the query's first
+   * token against that vocabulary in memory, rewrite the query with the
+   * best few tokens, and let the ordinary range search resolve each
+   * rewrite. Nothing here reads rows to find a correction -- the
+   * correction is found in the sidecar, and only the answer is read.
+   *
+   * Rules it keeps, each one inherited rather than invented:
+   *  - **Only the first token is fuzzed.** It is the one the sort orders
+   *    by, and therefore the one a rewrite can turn back into a prefix
+   *    search. A typo in a later token ("forest prak") is not corrected,
+   *    and saying so is better than a scan that cannot be bounded.
+   *  - **`minQueryLength` applies to that token**, not to the whole
+   *    query: at two characters nearly every token "matches", which is
+   *    the same reason the row scan has the bar at all.
+   *  - **Serial, stop on the first non-empty answer** -- the ladder
+   *    convention (`_addressLadder`), for the ladder's reason: a later
+   *    candidate cannot demote an answer an earlier one got right, and a
+   *    query that is answered costs one search, not three.
+   *  - **Tagged `rank.matchClass: 'fuzzy'` with the token's own
+   *    `similarity`**, so a UI renders a vocabulary correction exactly as
+   *    it renders a resident-scan one. The similarity is the *token's*,
+   *    which is the honest number: it is what was actually compared.
+   *
+   * Generation checks around every await, and they are not decorative:
+   * this is the one fuzzy path that does I/O, so a superseded keystroke
+   * would otherwise spend a vocabulary fetch plus up to three range
+   * searches on an answer nobody will read. Bailing returns `null` ("no
+   * fallback ran"), which `_runSearch` turns into the empty prefix
+   * results and `search()`'s own generation check turns into `[]` --
+   * "a superseded search resolves to `[]`, never rejects" is unaffected
+   * either way, because nothing here introduces a rejection path that the
+   * resident scan did not already have (`options.signal`'s `AbortError`,
+   * which every rung raises too).
+   * @param {string} queryNorm
+   * @param {import('./types.js').SearchOptions} options
+   * @param {number} limit
+   * @returns {Promise<import('./types.js').SearchResult[] | null>}
+   */
+  async _fuzzyViaVocabulary(queryNorm, options, limit) {
+    if (!this._fuzzy || this._vocabState === 'absent') return null;
+    const tokens = queryNorm.split(' ');
+    const firstToken = tokens[0];
+    if (!firstToken || firstToken.length < this._fuzzy.minQueryLength) return null;
+    const generation = this._searchGeneration;
+
+    // Why this waits, and why the wait is free. The only configuration
+    // that reaches here is a range-mode catalog with no resident rows,
+    // and such a catalog has no `prominent_index` -- so `_doLoad` awaited
+    // the main index before `load()` resolved and `_mainReady` is already
+    // true. The wait is therefore a no-op today, kept because without it
+    // this whole feature would silently answer nothing should that ever
+    // stop being true: `_searchRowsPlain` returns `[]` with no handle,
+    // and a vocabulary fallback that returns `[]` for the wrong reason is
+    // precisely the class of bug this branch exists to avoid. Unlike the
+    // cold-address wait in `_runSearch`, latency is not a concern here:
+    // vocabulary fuzzy is the last resort, reached only after the prefix
+    // search found nothing and there was nothing in memory to scan.
+    if (!this._mainReady && this._mainReadyPromise) {
+      await this._mainReadyPromise; // never rejects -- see `_doLoad`
+      if (generation !== this._searchGeneration) return null;
+      options.signal?.throwIfAborted();
+    }
+
+    const vocab = await this._loadVocabulary(options.signal);
+    if (generation !== this._searchGeneration) return null;
+    options.signal?.throwIfAborted();
+    if (!vocab || vocab.tokens.length === 0) return null;
+
+    // `fuzzyScan`, unchanged: a parsed entry carries its token as
+    // `name_norm`, the only field the scorer reads (see fuzzy.js).
+    // Synchronous rather than chunked because a vocabulary is three to
+    // five orders of magnitude smaller than the index it describes --
+    // tens of thousands of tokens, not millions of rows.
+    const scored = fuzzyScan(vocab.tokens, firstToken, this._fuzzy);
+    if (scored.length === 0) return [];
+    scored.sort((a, b) => (a.substring === b.substring ? b.similarity - a.similarity : a.substring ? -1 : 1));
+
+    for (const candidate of scored.slice(0, VOCABULARY_MAX_CANDIDATES)) {
+      const token = candidate.row.name_norm;
+      if (token === firstToken) continue; // the prefix search already tried this exact query
+      const rewritten = [token, ...tokens.slice(1)].join(' ');
+      const rows = await this._searchRowsPlain(rewritten);
+      if (generation !== this._searchGeneration) return null;
+      options.signal?.throwIfAborted();
+      if (rows.length === 0) continue;
+      const fuzzyByRow = new Map();
+      for (const row of rows) fuzzyByRow.set(row, { similarity: candidate.similarity, substring: candidate.substring });
+      // Ranked against the prefix it actually matched -- the REWRITTEN
+      // query -- exactly as every rung of the address ladder is, and for
+      // the same reason: `rankFuzzyRow` supplies the rank here, but the
+      // raw query is not what these rows matched and nothing downstream
+      // should be told that it was.
+      const results = this._rankAndFilter(rows, rewritten, options, limit, fuzzyByRow);
+      if (results.length > 0) return results;
+    }
+    return [];
   }
 
   /**
