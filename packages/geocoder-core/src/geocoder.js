@@ -732,6 +732,27 @@ export class Geocoder {
       // whichever branch below applied the handle, in exactly the shape
       // `PROMINENT_INDEX_FAILED` is surfaced in.
       for (const warning of handle?.warnings ?? []) this._emitter.emit('warning', warning);
+      // And the refusal that happens EARLIER than the handle: task 8's
+      // discovery records a binding it cannot vouch for as
+      // `index.planning_index_ignored` (`{ url, reason }`), and until
+      // review finding I2 nothing read it -- so a publisher who bound an
+      // `index`-role asset by `cng:indexes` and mistyped `cng:index_spec`
+      // got silence, with `planningSource: 'footer'` indistinguishable
+      // from "declared no sidecar at all". Same code and shape as the
+      // refusals `openRangeIndex` reports, because it is the same
+      // outcome: a declared sidecar, not used, footer read instead.
+      // `reason: 'spec'` for both discovery cases (an unrecognised
+      // `cng:index_spec`, or none at all); the prose says which.
+      const ignored = manifest.index?.planning_index_ignored;
+      if (ignored?.url) {
+        this._emitter.emit('warning', {
+          code: 'PLANNING_INDEX_FAILED',
+          reason: 'spec',
+          message: `Planning index declaration ignored (${ignored.reason}); planning from the parquet footer instead.`,
+          url: ignored.url,
+          context: { planningIndexUrl: ignored.url, declaredReason: ignored.reason },
+        });
+      }
       this._planningSource = handle?.planningSource;
       // The prominent branch applies the main handle AFTER `_info` was
       // built and `load()` resolved, so patch the field rather than leave

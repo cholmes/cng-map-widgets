@@ -678,6 +678,49 @@ test('openRangeIndex plans from a declared sidecar: no HEAD, no footer read, and
   assert.deepEqual(viaSidecar, viaFooter, 'searchRangeIndex must answer identically whichever way the plan was built');
 });
 
+test('review finding I2 / deferred #15: a sidecar describing a DIFFERENT file is refused, not planned from', async () => {
+  // Rule 1 ("identical answers, or no sidecar") has one hole the coverage
+  // and statistics checks cannot see: a `cng:indexes` bound to the wrong
+  // asset, or a hand-written `planning_index.url` pointing at another
+  // file's index. Such a document parses, covers its own file's columns and
+  // carries real statistics -- it just names row groups at another file's
+  // offsets. `file.href` is the cheap exact test; the byte-length staleness
+  // check would only catch it when the sizes happen to differ.
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const footerHandle = await openRangeIndex(PARQUET_URL, rangeFetch(bytes, []), 65_536, { byteLength: bytes.byteLength });
+  const sidecar = await buildSidecar(bytes, { file: { href: 'https://example.test/some-other.parquet', byte_length: bytes.byteLength } });
+
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, log), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+
+  assert.equal(handle.planningSource, 'footer');
+  assert.deepEqual(handle.groups, footerHandle.groups, 'the fallback must be a real, working footer plan');
+  assert.equal(handle.warnings.length, 1);
+  assert.equal(handle.warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(handle.warnings[0].reason, 'invalid');
+  assert.match(handle.warnings[0].message, /different file/);
+});
+
+test('review finding I2 / deferred #15: a RELATIVE file.href beside the sidecar is accepted', async () => {
+  // `file.href` is resolved against the SIDECAR's URL, which is what the
+  // generator writes for a local input (`basename(input)`).
+  setHyparquetModules({ hyparquet, compressors });
+  const bytes = buildSearchFixtureParquet();
+  const sidecar = await buildSidecar(bytes, { file: { href: 'index.parquet', byte_length: bytes.byteLength } });
+
+  const log = [];
+  const handle = await openRangeIndex(PARQUET_URL, sidecarFetch(bytes, sidecar, log), 65_536, {
+    byteLength: bytes.byteLength,
+    sidecar: { url: SIDECAR_URL, spec: 'cng-pqidx/1.0' },
+  });
+  assert.equal(handle.planningSource, 'sidecar');
+  assert.deepEqual(handle.warnings, []);
+});
+
 test('openRangeIndex falls back to the footer when the sidecar 404s, and says so on the handle', async () => {
   setHyparquetModules({ hyparquet, compressors });
   const bytes = buildSearchFixtureParquet();
@@ -819,6 +862,44 @@ test('Geocoder#load(): a handle\'s PLANNING_INDEX_FAILED warning is emitted as a
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0].code, 'PLANNING_INDEX_FAILED');
   assert.equal(warnings[0].reason, 'fetch-failed');
+});
+
+test('review finding I2: a planning sidecar refused at DISCOVERY is surfaced as a warning, not silence', async () => {
+  // `attachPlanningIndex` records a binding it cannot vouch for as
+  // `index.planning_index_ignored` -- and until this fix nothing read it,
+  // so a publisher who bound an `index`-role asset by `cng:indexes` and
+  // mistyped `cng:index_spec` got no warning, no info field, and a
+  // `planningSource: 'footer'` indistinguishable from "declared nothing".
+  const warnings = [];
+  const manifest = sidecarManifest(null);
+  manifest.index.planning_index_ignored = { url: SIDECAR_URL, reason: 'unsupported cng:index_spec "cng-pqidx/2.0"' };
+  const deps = {
+    loadManifest: async () => manifest,
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async () => ({ groups: [], rows: 0, planningSource: 'footer' }),
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  geocoder.on('warning', (w) => warnings.push(w));
+  const info = await geocoder.load();
+  assert.equal(info.planningSource, 'footer');
+  assert.equal(warnings.length, 1, 'a declared-but-refused planning sidecar was silent');
+  assert.equal(warnings[0].code, 'PLANNING_INDEX_FAILED');
+  assert.equal(warnings[0].reason, 'spec');
+  assert.equal(warnings[0].url, SIDECAR_URL);
+  assert.match(warnings[0].message, /cng-pqidx\/2\.0/);
+});
+
+test('review finding I2: no declaration at all stays silent -- absence is not a refusal', async () => {
+  const warnings = [];
+  const deps = {
+    loadManifest: async () => sidecarManifest(null),
+    loadFullIndex: async () => ({ rows: [], nameNorms: [] }),
+    openRangeIndex: async () => ({ groups: [], rows: 0, planningSource: 'footer' }),
+  };
+  const geocoder = new Geocoder({ indexUrl: 'https://example.test/index.json', loadStrategy: 'range', __deps: deps });
+  geocoder.on('warning', (w) => warnings.push(w));
+  await geocoder.load();
+  assert.deepEqual(warnings, []);
 });
 
 test('Geocoder: a stale sidecar re-plans from the footer ONCE, answers the query, and emits PLANNING_INDEX_STALE', async () => {

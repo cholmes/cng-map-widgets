@@ -210,13 +210,24 @@ function hasRole(asset, role) {
 }
 
 /**
- * The one `cng:index_spec` value task 8 accepts for a gazetteer's own
- * declared PLANNING sidecar -- a published `cng-pqidx/1.0` index of the
+ * The `cng:index_spec` values task 8 accepts for a gazetteer's own declared
+ * PLANNING sidecar -- a published `cng-pqidx/1.x` index of the
  * gazetteer-index (or prominent-index) parquet's own footer, read by
- * `@cngeo/spec`'s `cng-pqidx/1.0` reader (moved there from extract-core,
+ * `@cngeo/spec`'s `cng-pqidx` reader (moved there from extract-core,
  * task 7). This is discovery only: nothing here fetches it.
+ *
+ * **Any MINOR version of major 1**, deliberately, because that is what the
+ * reader this discovery feeds already accepts: `parseParquetIndex` matches
+ * `cng-pqidx/1.<n>` on the fetched document (spec-draft §6.8 rule 1, "only
+ * a MAJOR bump means refuse"), and this branch adds a block the spec-draft
+ * itself labels "pqidx 1.1, additive". Matching the exact string `1.0`
+ * here meant a publisher who followed §6.9 and wrote
+ * `"cng:index_spec": "cng-pqidx/1.1"` in their Collection got the feature
+ * silently disabled by DISCOVERY, on a document the READER would have
+ * accepted -- and, because the legacy-manifest path validates no spec
+ * string at all, got it only in STAC (review finding I2).
  */
-const PLANNING_INDEX_SPEC = 'cng-pqidx/1.0';
+const PLANNING_INDEX_SPEC_PATTERN = /^cng-pqidx\/1\.\d+$/;
 
 /**
  * Find a declared planning sidecar bound to one gazetteer asset, by KEY --
@@ -258,7 +269,7 @@ function resolvePlanningIndex(assetEntries, dataKey, resolveHref) {
     if (typeof asset.href !== 'string' || !asset.href) continue;
     const url = resolveHref(asset.href);
     const spec = asset['cng:index_spec'];
-    if (spec === PLANNING_INDEX_SPEC) {
+    if (typeof spec === 'string' && PLANNING_INDEX_SPEC_PATTERN.test(spec)) {
       return { planningIndex: { url, spec } };
     }
     if (!firstInvalid) {
@@ -914,6 +925,32 @@ async function planFromSidecar(parquetUrl, fetchImpl, options) {
   } catch (cause) {
     if (cause instanceof ParquetIndexError) throw new PlanningIndexUnusable(cause.reason, cause.message, cause);
     throw new PlanningIndexUnusable('invalid', `Planning index could not be parsed: ${cause?.message ?? cause}`, cause);
+  }
+
+  // --- identity: the document must describe THIS parquet ------------------
+  //
+  // Rule 1 ("identical answers, or no sidecar") has one structural hole the
+  // checks below cannot see: a `cng:indexes` bound to the wrong asset, or a
+  // hand-written manifest pointing `planning_index.url` at another file's
+  // index. Such a document parses, covers its own file's columns and
+  // carries real `name_norm` statistics -- it just describes a different
+  // parquet, so every row group it names is at the wrong offset. The
+  // `byte_length`/`Last-Modified` staleness check (`staleCheckedFetch`)
+  // catches it on the first group read in all but a same-size coincidence;
+  // `file.href` is the cheaper and exact test, and it is required on every
+  // `cng-pqidx` document. Resolved against the SIDECAR's URL, because that
+  // is what the document's own relative hrefs are relative to.
+  let declaredHref;
+  try {
+    declaredHref = new URL(index.file.href, sidecarUrl).toString();
+  } catch {
+    throw new PlanningIndexUnusable('invalid', `Planning index declares an unresolvable file.href: ${index.file.href}`);
+  }
+  if (declaredHref !== parquetUrl) {
+    throw new PlanningIndexUnusable(
+      'invalid',
+      `Planning index describes a different file: file.href resolves to ${declaredHref}, not ${parquetUrl}.`,
+    );
   }
 
   // --- coverage: every contract column the FILE has must be covered ---------

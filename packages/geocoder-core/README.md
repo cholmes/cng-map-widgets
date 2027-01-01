@@ -727,8 +727,9 @@ manifest"](../../AGENTS.md#a-stac-collection-instead-of-a-manifest).
 ### A planning index (`cng-pqidx/1.0`)
 
 `manifest.index.planning_index` (and, separately,
-`manifest.prominent_index.planning_index`) is `{ url, spec }`, `spec` always
-`'cng-pqidx/1.0'` — a small published index of that parquet's own footer
+`manifest.prominent_index.planning_index`) is `{ url, spec }`, `spec` any
+`'cng-pqidx/1.x'` (the reader accepts any MINOR of major 1, so discovery
+does too) — a small published index of that parquet's own footer
 ([`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)).
 When present, `openRangeIndex` plans the range path's row-group layout from
 this document instead of a HEAD plus a footer GET, retiring both:
@@ -742,15 +743,21 @@ geocoder.info.planningSource;    // 'sidecar' once load() resolves, if it engage
 Two rules, enforced by the reader, not by convention:
 
 - **Identical answers, or no plan at all.** A sidecar that does not cover
-  every contract column the file actually has, or carries no `name_norm`
-  min/max statistics per row group, is refused outright — never read
+  every contract column the file actually has, carries no `name_norm`
+  min/max statistics per row group, or whose `file.href` resolves to a
+  file other than the one being planned, is refused outright — never read
   partially.
 - **Never fatal.** Any refusal, and any fetch/parse failure, falls back to
   the parquet's own footer and appends one `PLANNING_INDEX_FAILED` warning
   (`{ code, reason, message, url, detail }`, `reason` one of
   `'fetch-failed'`/`'spec'`/`'invalid'`/`'coverage'`/`'statistics'`) —
   `geocoder.info.planningSource` is `'footer'` in that case, same as a
-  manifest that declared no sidecar at all. A plan later discovered to
+  manifest that declared no sidecar at all. A declaration refused at
+  **discovery** rather than at read time (an `index`-role asset bound by
+  `cng:indexes` whose `cng:index_spec` this build does not recognise, or
+  which declares none) reports the same code with `reason: 'spec'`, so a
+  publisher's mistyped declaration is visible rather than silently
+  indistinguishable from no declaration. A plan later discovered to
   describe a **republished** file — its range response's `Content-Range`
   total, or its `Last-Modified`, no longer matching what the sidecar
   declared — is caught mid-read, before anything decodes at the wrong

@@ -450,15 +450,21 @@ if (readErrors > 0) {
 // `make-parquet-index.mjs --check` runs on a publisher's own machine
 // before they publish it, reused here rather than reimplemented.
 
-const PLANNING_INDEX_SPEC = 'cng-pqidx/1.0';
+// Any MINOR of major 1, matching `index-loader.js`'s
+// `PLANNING_INDEX_SPEC_PATTERN` and `@cngeo/spec`'s own reader (spec-draft
+// §6.8 rule 1: only a MAJOR bump means refuse). An exact `1.0` test here
+// WARNed a publisher who wrote `cng-pqidx/1.1` -- the version §6.9's
+// additive block invites -- that the Geocoder would ignore their sidecar,
+// which after review finding I2 is not true of either half.
+const PLANNING_INDEX_SPEC_PATTERN = /^cng-pqidx\/1\.\d+$/;
 
 /** @returns {{ declared: boolean, url?: string, unusable?: string }} */
 function findDeclaredPlanningSidecar() {
   if (shape === 'legacy') {
     const pi = doc.index?.planning_index;
     if (!pi || typeof pi !== 'object' || typeof pi.url !== 'string' || !pi.url) return { declared: false };
-    if (pi.spec !== PLANNING_INDEX_SPEC) {
-      return { declared: true, unusable: `declares index.planning_index.spec ${JSON.stringify(pi.spec)}, not "${PLANNING_INDEX_SPEC}"` };
+    if (typeof pi.spec !== 'string' || !PLANNING_INDEX_SPEC_PATTERN.test(pi.spec)) {
+      return { declared: true, unusable: `declares index.planning_index.spec ${JSON.stringify(pi.spec)}, not a "cng-pqidx/1.x"` };
     }
     return { declared: true, url: new URL(pi.url, url).toString() };
   }
@@ -473,7 +479,7 @@ function findDeclaredPlanningSidecar() {
     if (asset['cng:indexes'] !== resolved.assetKey) continue;
     if (typeof asset.href !== 'string' || !asset.href) continue;
     const spec = asset['cng:index_spec'];
-    if (spec === PLANNING_INDEX_SPEC) return { declared: true, url: new URL(asset.href, url).toString() };
+    if (typeof spec === 'string' && PLANNING_INDEX_SPEC_PATTERN.test(spec)) return { declared: true, url: new URL(asset.href, url).toString() };
     if (!firstInvalid) {
       firstInvalid = {
         declared: true,

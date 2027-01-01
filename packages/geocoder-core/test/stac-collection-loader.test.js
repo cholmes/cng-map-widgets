@@ -284,6 +284,38 @@ test('an unsupported cng:index_spec is not recorded as a planning_index, but the
   assert.match(m.index.planning_index_ignored.reason, /cng-pqidx\/2\.0/);
 });
 
+test('review finding I2: a cng-pqidx/1.1 declaration is discovered, because the READER accepts any 1.x', () => {
+  // `parseParquetIndex` matches `cng-pqidx/1.<n>` on the fetched document
+  // (spec-draft §6.8 rule 1: only a MAJOR bump means refuse), and §6.9's
+  // additive block is labelled "pqidx 1.1". Discovery matching the exact
+  // string `1.0` silently disabled the feature for a publisher who wrote
+  // the version the spec text invites -- and only in STAC, since the
+  // legacy-manifest path validates no spec string at all.
+  const coll = minimalCollection({
+    assets: {
+      index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+      namesIndex: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': 'cng-pqidx/1.1' },
+    },
+  });
+  const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+  assert.deepEqual(m.index.planning_index, { url: 'https://example.test/catalog/names/names.pqidx.json', spec: 'cng-pqidx/1.1' });
+  assert.equal('planning_index_ignored' in m.index, false);
+});
+
+test('review finding I2: a MAJOR bump is still refused, and so is a non-string spec', () => {
+  for (const spec of ['cng-pqidx/2.0', 'cng-pqidx/1', 'cng-pqidx/1.0.1', 1.0]) {
+    const coll = minimalCollection({
+      assets: {
+        index: { href: './names.parquet', roles: ['gazetteer-index'], 'file:size': 1000, 'table:row_count': 10 },
+        namesIndex: { href: './names.pqidx.json', roles: ['index'], 'cng:indexes': 'index', 'cng:index_spec': spec },
+      },
+    });
+    const m = normalizeStacGazetteerCollection(coll, 'https://example.test/catalog/names/collection.json');
+    assert.equal(m.index.planning_index, undefined, JSON.stringify(spec));
+    assert.ok(m.index.planning_index_ignored, JSON.stringify(spec));
+  }
+});
+
 test('a spec-mismatched candidate does not shadow a later valid one bound to the same key', () => {
   const coll = minimalCollection({
     assets: {
