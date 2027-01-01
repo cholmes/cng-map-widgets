@@ -91,6 +91,33 @@ Exits non-zero if any check FAILs. WARN does not fail the run.
    is a FAIL: this is exactly what silently breaks prefix search.
 6. **Declared counts** -- row-group count and row count, if the document
    declares them, against the parquet footer.
+7. **Planning sidecar** (`cng-pqidx/1.0`, spec-draft/parquet-sidecar.md),
+   if declared -- WARN on absence, never FAIL: it's an optional
+   accelerator, discovered the same way the real `Geocoder` discovers it
+   (`index.planning_index` on a legacy manifest; a STAC asset with
+   `roles: ["index"]` bound by `cng:indexes` to the gazetteer-index asset's
+   key and declaring `cng:index_spec: "cng-pqidx/1.0"`). Checked: it parses;
+   `file.byte_length` matches the real parquet; it covers every
+   `CONTRACT_COLUMNS` (geocoder-core) entry the file actually has;
+   `name_norm` carries per-row-group min/max statistics; and a full
+   round-trip against the real footer (byte offsets/lengths, statistics,
+   geometry bbox for every covered column) -- reusing
+   `make-parquet-index.mjs`'s own `verifyRoundTrip`, the same comparison its
+   `--check` flag runs, rather than a second implementation of it. When the
+   sidecar additionally carries `computed_statistics` and/or a data-derived
+   geometry bbox (`pqidx 1.1`, §6.9), those are re-derived from the real
+   column data and compared too -- bounded to a sample of <= 10 row groups
+   (evenly spaced across the file), since this is a spot-check of a
+   publisher's claim, not a second full read of their catalog.
+8. **Vocabulary sidecar** (`cng-gazvocab/1.0`), if declared -- also WARN on
+   absence. Discovered via `vocabulary.url` (legacy) or an asset with role
+   `"gazetteer-vocabulary"` (STAC). Checked: the spec string;
+   `source.byte_length` against the real parquet's actual byte length (so a
+   republished index that invalidates every span in the document is
+   caught); that its tokens are present and sorted ascending byte-wise,
+   same rule as `name_norm` itself; and, sampled to <= 50 tokens, that each
+   one really does prefix a row's `name_norm` somewhere in the first row
+   group of its declared `[firstGroup, lastGroup]` span.
 
 ### Requirements
 
@@ -114,3 +141,18 @@ Tested live against all three published catalogs (2026-11-20):
 
 Metadata (the footer) is always read in full -- that's what makes the
 sampling possible. Row data is only ever range-read for the sampled groups.
+
+### Sidecar checks (task 18)
+
+No published catalog declares a planning sidecar, `pqidx 1.1` computed
+statistics, or a vocabulary sidecar yet (they're e15 experimental
+candidates); checks 7 and 8 above were run instead against the amended
+local collections `experiments/e15-gazetteer-sidecars/build.mjs` produces
+(`node experiments/e15-gazetteer-sidecars/serve.mjs 8315 &`, then
+`node tools/gazetteer-conformance.mjs http://localhost:8315/<catalog>.collection.json`,
+`...bcomputed.collection.json`, `...vocab.collection.json`). Every new check
+passed cleanly against every real declaration; both check's `FAIL` paths
+were separately confirmed against hand-doctored (scratch-only, never
+committed) copies of a sidecar and a vocabulary document. Full run output
+and the doctored-fixture verification are transcribed in
+[`experiments/e15-gazetteer-sidecars/RESULTS.md`, "Task 18"](../experiments/e15-gazetteer-sidecars/RESULTS.md#task-18-conformance-checks-for-the-new-declarations).

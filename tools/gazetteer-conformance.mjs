@@ -22,7 +22,14 @@
 //    options object; a bare number is silently ignored.
 //  - parquet INT64 (row counts) decodes as BigInt; coerce with Number().
 
-import { normalizeName } from '@cngeo/spec';
+import { normalizeName, parseParquetIndex, indexCovers } from '@cngeo/spec';
+import { CONTRACT_COLUMNS } from '@cngeo/geocoder-core';
+// `verifyRoundTrip`/`verifyComputedStatistics` are the SAME comparisons
+// `make-parquet-index.mjs --check` runs against a sidecar it is validating
+// before publication -- task 18 reuses them rather than reimplementing a
+// second, possibly-diverging byte-offset/statistics comparison here. That
+// file guards its own `main()` so importing it does not run its CLI.
+import { verifyRoundTrip, verifyComputedStatistics } from './make-parquet-index.mjs';
 
 let hyparquet;
 let compressors;
@@ -173,6 +180,7 @@ if (shape === 'legacy') {
     declaredRowGroups: idx.row_groups,
     declaredRowCount: doc.rows,
     sourceIsDefaultable: typeof doc.source === 'string',
+    assetKey: undefined, // legacy manifests have no STAC asset keys; the planning-sidecar lookup below is keyed differently for this shape.
   };
 } else if (shape === 'stac') {
   const entries = Object.entries(doc.assets ?? {}).filter(([, asset]) => Array.isArray(asset.roles) && asset.roles.includes('gazetteer-index'));
@@ -193,6 +201,7 @@ if (shape === 'legacy') {
     declaredRowGroups: asset['gazetteer:row_groups'],
     declaredRowCount: asset['table:row_count'],
     sourceIsDefaultable: false, // no manifest-level default-source concept in the STAC shape
+    assetKey, // task 18: what a declared planning sidecar's `cng:indexes` must name to bind to THIS asset.
   };
 } else {
   report(
@@ -426,6 +435,279 @@ if (mismatches.length > 0) {
 
 if (readErrors > 0) {
   report('WARN', `${readErrors} row-group range read(s) failed and were skipped; the sample above is smaller than requested.`);
+}
+
+// ---------------------------------------------------------------------------
+// 7. The planning sidecar (`cng-pqidx/1.0`, spec-draft/parquet-sidecar.md),
+// and -- when it carries one -- its `computed_statistics`/data-derived
+// geometry bbox (pqidx 1.1, §6.9), IF declared. Optional everywhere: a
+// catalog that declares neither is still a conformant gazetteer, so
+// absence is WARN, never FAIL. What is checked is exactly what the real
+// Geocoder requires before it will plan from one (index-loader.js's
+// `planFromSidecar`): it parses, it covers the contract columns the file
+// actually has, it carries name_norm statistics to binary-search, and a
+// round-trip of it reproduces the real footer -- the same comparison
+// `make-parquet-index.mjs --check` runs on a publisher's own machine
+// before they publish it, reused here rather than reimplemented.
+
+const PLANNING_INDEX_SPEC = 'cng-pqidx/1.0';
+
+/** @returns {{ declared: boolean, url?: string, unusable?: string }} */
+function findDeclaredPlanningSidecar() {
+  if (shape === 'legacy') {
+    const pi = doc.index?.planning_index;
+    if (!pi || typeof pi !== 'object' || typeof pi.url !== 'string' || !pi.url) return { declared: false };
+    if (pi.spec !== PLANNING_INDEX_SPEC) {
+      return { declared: true, unusable: `declares index.planning_index.spec ${JSON.stringify(pi.spec)}, not "${PLANNING_INDEX_SPEC}"` };
+    }
+    return { declared: true, url: new URL(pi.url, url).toString() };
+  }
+  // STAC: an asset with roles including "index", bound by `cng:indexes` to
+  // the gazetteer-index asset's own key -- mirrors index-loader.js's
+  // `resolvePlanningIndex`, including its "keep looking past an invalid
+  // candidate" rule.
+  let firstInvalid;
+  for (const asset of Object.values(doc.assets ?? {})) {
+    if (!asset || typeof asset !== 'object') continue;
+    if (!Array.isArray(asset.roles) || !asset.roles.includes('index')) continue;
+    if (asset['cng:indexes'] !== resolved.assetKey) continue;
+    if (typeof asset.href !== 'string' || !asset.href) continue;
+    const spec = asset['cng:index_spec'];
+    if (spec === PLANNING_INDEX_SPEC) return { declared: true, url: new URL(asset.href, url).toString() };
+    if (!firstInvalid) {
+      firstInvalid = {
+        declared: true,
+        unusable: spec === undefined ? 'bound by cng:indexes, but declares no cng:index_spec' : `unsupported cng:index_spec ${JSON.stringify(spec)}`,
+      };
+    }
+  }
+  return firstInvalid ?? { declared: false };
+}
+
+async function checkPlanningSidecar(sidecarUrl) {
+  let text;
+  try {
+    const res = await fetch(sidecarUrl, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    text = await res.text();
+  } catch (cause) {
+    report('FAIL', `Planning sidecar (cng-pqidx/1.0): could not fetch ${sidecarUrl}: ${cause.message}`);
+    return;
+  }
+
+  let index;
+  try {
+    index = parseParquetIndex(text);
+  } catch (cause) {
+    report('FAIL', `Planning sidecar (cng-pqidx/1.0): ${sidecarUrl} does not parse as a valid cng-pqidx document: ${cause.message}`);
+    return;
+  }
+  report('PASS', `Planning sidecar (cng-pqidx/1.0): ${sidecarUrl} parses (${index.row_groups.num_rows.length} row groups, ${index.num_rows} rows).`);
+
+  if (typeof index.file.byte_length === 'number' && index.file.byte_length !== file.byteLength) {
+    report('FAIL', `Planning sidecar: file.byte_length (${index.file.byte_length}) does not match the real parquet's byte length (${file.byteLength}) -- it describes a different build of the file.`);
+  } else {
+    report('PASS', `Planning sidecar: file.byte_length matches the real parquet (${file.byteLength} bytes).`);
+  }
+
+  // Coverage of the contract columns (geocoder-core's CONTRACT_COLUMNS) the
+  // FILE actually has -- a sidecar that covers fewer would silently plan a
+  // read that decodes fewer columns than the footer path does. Mirrors
+  // `planFromSidecar`'s own coverage test exactly.
+  const fileColumns = Array.isArray(index.coverage.file_columns) ? index.coverage.file_columns : topLevelSchemaColumns(index.schema).map((c) => c.name);
+  const required = CONTRACT_COLUMNS.map((c) => (c === 'feature_id' ? resolved.featureIdColumn : c)).filter((c) => fileColumns.includes(c));
+  const covers = indexCovers(index, required);
+  if (covers.ok) {
+    report('PASS', `Planning sidecar: covers every contract column the file has (${required.join(', ')}).`);
+  } else {
+    report('FAIL', `Planning sidecar: does not cover contract column(s) the file has: ${covers.missing.join(', ')}.`);
+  }
+
+  // name_norm statistics: what `findCandidateGroups` binary-searches. Without
+  // them a client still plans correctly (§9.2's fallback), but uselessly --
+  // every row group looks like a candidate.
+  const nameNormCol = index.columns.find((c) => c.path === 'name_norm');
+  const hasNameNormStats = index.coverage.statistics.includes('name_norm') && Boolean(nameNormCol) && Array.isArray(nameNormCol.min) && Array.isArray(nameNormCol.max);
+  if (hasNameNormStats) {
+    report('PASS', 'Planning sidecar: name_norm statistics (min/max per row group) are present.');
+  } else {
+    report('FAIL', 'Planning sidecar: name_norm statistics are missing -- a client can plan from this sidecar, but every query would scan every row group.');
+  }
+
+  // The round-trip: this sidecar must describe the SAME file whose real
+  // footer is already open as `metadata` (fetched for the sort/
+  // normalization checks above) -- same offsets, lengths, statistics and
+  // geometry bbox per row group, for every covered column.
+  try {
+    verifyRoundTrip(index, metadata);
+    report('PASS', 'Planning sidecar: round-trip matches the real parquet footer (byte offsets/lengths, statistics, geometry bbox) for every covered column.');
+  } catch (cause) {
+    report('FAIL', `Planning sidecar: round-trip mismatch against the real footer: ${cause.message}`);
+  }
+
+  // Computed statistics (pqidx 1.1, §6.9): re-derived from the DATA, not
+  // the footer, so there is nothing for verifyRoundTrip to compare against
+  // above -- this is the one part of the document that can be wrong
+  // without `verifyRoundTrip` noticing. Sampled to <= 10 row groups (the
+  // brief's bound): a conformance tool spot-checks a publisher's claim, it
+  // does not re-read their whole catalog.
+  if (index.computedStatistics || index.geometry?.derived === 'data') {
+    const n = index.row_groups.num_rows.length;
+    const sampleGroups = pickSampleIndices(n, 10);
+    try {
+      await verifyComputedStatistics(index, file, metadata, { sampleGroups });
+      const parts = [...(index.computedStatistics ? Object.keys(index.computedStatistics) : []), ...(index.geometry?.derived === 'data' ? [`${index.geometry.column} (geometry bbox)`] : [])];
+      report('PASS', `Computed statistics (pqidx 1.1): re-derived from data on ${sampleGroups.length} of ${n} row group(s) and matched the declaration for: ${parts.join(', ')}.`);
+    } catch (cause) {
+      report('FAIL', `Computed statistics (pqidx 1.1): ${cause.message}`);
+    }
+  } else {
+    report('WARN', 'Computed statistics (pqidx 1.1): not declared.');
+  }
+}
+
+const planningDecl = findDeclaredPlanningSidecar();
+if (!planningDecl.declared) {
+  report('WARN', 'Planning sidecar (cng-pqidx/1.0): not declared.');
+} else if (planningDecl.unusable) {
+  report('WARN', `Planning sidecar (cng-pqidx/1.0): a candidate asset was found, but it ${planningDecl.unusable} -- the real Geocoder would ignore it and fall back to the footer.`);
+} else {
+  await checkPlanningSidecar(planningDecl.url);
+}
+
+// ---------------------------------------------------------------------------
+// 8. The vocabulary sidecar (`cng-gazvocab/1.0`, task 15): the distinct
+// first tokens of in-scope `name_norm` rows, each with the row-group span
+// it occupies. Also optional -- WARN on absence. What is checked: it
+// parses, `source.byte_length` names THIS build of the index, its tokens
+// are sorted ascending byte-wise (the same guarantee the index itself
+// makes), and -- sampled to <= 50 tokens (the brief's bound) -- each
+// sampled token really does prefix a row's name_norm somewhere in the
+// first row group of its declared span.
+
+const VOCABULARY_SPEC = 'cng-gazvocab/1.0';
+
+/** @returns {{ declared: boolean, url?: string }} */
+function findDeclaredVocabulary() {
+  if (shape === 'legacy') {
+    const v = doc.vocabulary;
+    if (v && typeof v === 'object' && typeof v.url === 'string' && v.url) return { declared: true, url: new URL(v.url, url).toString() };
+    return { declared: false };
+  }
+  for (const asset of Object.values(doc.assets ?? {})) {
+    if (asset && Array.isArray(asset.roles) && asset.roles.includes('gazetteer-vocabulary') && typeof asset.href === 'string' && asset.href) {
+      return { declared: true, url: new URL(asset.href, url).toString() };
+    }
+  }
+  return { declared: false };
+}
+
+async function checkVocabulary(vocabUrl) {
+  let vdoc;
+  try {
+    const res = await fetch(vocabUrl, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    vdoc = await res.json();
+  } catch (cause) {
+    report('FAIL', `Vocabulary sidecar (cng-gazvocab/1.0): could not fetch ${vocabUrl}: ${cause.message}`);
+    return;
+  }
+  if (vdoc.spec !== VOCABULARY_SPEC) {
+    report('FAIL', `Vocabulary sidecar: unexpected spec ${JSON.stringify(vdoc.spec)} (expected ${JSON.stringify(VOCABULARY_SPEC)}).`);
+    return;
+  }
+
+  // source.byte_length: a vocabulary is a statement about ONE BUILD of the
+  // index's own parquet, the same one already open as `file` (fetched for
+  // the sort/normalization checks above). A mismatch means every span in
+  // the document describes a different file's row groups, so nothing past
+  // this point can be checked meaningfully.
+  const declaredBytes = vdoc.source?.byte_length;
+  if (typeof declaredBytes !== 'number') {
+    report('WARN', 'Vocabulary sidecar: source.byte_length is absent; cannot confirm which build of the index it describes.');
+  } else if (declaredBytes !== file.byteLength) {
+    report('FAIL', `Vocabulary sidecar: source.byte_length (${declaredBytes}) does not match the real parquet's byte length (${file.byteLength}) -- it describes a different build of the index (republished?).`);
+    return;
+  } else {
+    report('PASS', `Vocabulary sidecar: source.byte_length matches the real parquet (${file.byteLength} bytes).`);
+  }
+
+  const rawTokens = Array.isArray(vdoc.tokens) ? vdoc.tokens : [];
+  if (rawTokens.length === 0) {
+    report('FAIL', 'Vocabulary sidecar: declares no tokens.');
+    return;
+  }
+
+  let sortViolation = null;
+  for (let i = 1; i < rawTokens.length; i++) {
+    const prev = rawTokens[i - 1]?.[0];
+    const cur = rawTokens[i]?.[0];
+    if (typeof prev === 'string' && typeof cur === 'string' && byteCompare(prev, cur) > 0) {
+      sortViolation = { i, prev, cur };
+      break;
+    }
+  }
+  if (sortViolation) {
+    report('FAIL', `Vocabulary sidecar: tokens are not sorted ascending byte-wise; first violation at index ${sortViolation.i} (${JSON.stringify(sortViolation.prev)} > ${JSON.stringify(sortViolation.cur)}).`);
+  } else {
+    report('PASS', `Vocabulary sidecar: ${rawTokens.length} tokens sorted ascending byte-wise.`);
+  }
+
+  const groupCount = rowGroupBounds.length; // the real file's row groups, already computed above
+  const sampleIdx = pickSampleIndices(rawTokens.length, 50);
+  const groupRowCache = new Map();
+  async function rowsOfGroup(g) {
+    if (groupRowCache.has(g)) return groupRowCache.get(g);
+    const bounds = rowGroupBounds[g];
+    const rows = await hyparquet.parquetReadObjects({ file, metadata, columns: ['name_norm'], rowStart: bounds.start, rowEnd: bounds.end, compressors });
+    groupRowCache.set(g, rows);
+    return rows;
+  }
+
+  let malformed = 0;
+  let outOfRange = 0;
+  const unmatched = [];
+  let checked = 0;
+  for (const idx of sampleIdx) {
+    const entry = rawTokens[idx];
+    if (!Array.isArray(entry) || entry.length < 3 || typeof entry[0] !== 'string' || !entry[0] || !Number.isFinite(entry[1]) || !Number.isFinite(entry[2])) {
+      malformed += 1;
+      continue;
+    }
+    const [token, firstGroup, lastGroup] = entry;
+    if (firstGroup < 0 || lastGroup >= groupCount || firstGroup > lastGroup) {
+      outOfRange += 1;
+      continue;
+    }
+    checked += 1;
+    let rows;
+    try {
+      rows = await rowsOfGroup(firstGroup);
+    } catch (cause) {
+      unmatched.push({ token, firstGroup, lastGroup, reason: `row group read failed: ${cause.message}` });
+      continue;
+    }
+    const hit = rows.some((r) => typeof r.name_norm === 'string' && r.name_norm.startsWith(token));
+    if (!hit) unmatched.push({ token, firstGroup, lastGroup, reason: `no row.name_norm in row group ${firstGroup} (its span's first group) starts with it` });
+  }
+
+  if (malformed > 0) report('FAIL', `Vocabulary sidecar: ${malformed} of ${sampleIdx.length} sampled token entries are malformed (not [string, number, number]).`);
+  if (outOfRange > 0) report('FAIL', `Vocabulary sidecar: ${outOfRange} of ${sampleIdx.length} sampled tokens declare a row-group span outside [0, ${groupCount}).`);
+  if (unmatched.length > 0) {
+    report('FAIL', `Vocabulary sidecar: ${unmatched.length} of ${checked} checked tokens do not prefix any row.name_norm in their declared span.`);
+    for (const u of unmatched.slice(0, 10)) console.log(`       token ${JSON.stringify(u.token)} [${u.firstGroup}, ${u.lastGroup}]: ${u.reason}`);
+    if (unmatched.length > 10) console.log(`       ... and ${unmatched.length - 10} more.`);
+  }
+  if (malformed === 0 && outOfRange === 0 && unmatched.length === 0) {
+    report('PASS', `Vocabulary sidecar: all ${checked} sampled tokens (of ${rawTokens.length} total) prefix a real row.name_norm within their declared span.`);
+  }
+}
+
+const vocabDecl = findDeclaredVocabulary();
+if (!vocabDecl.declared) {
+  report('WARN', 'Vocabulary sidecar (cng-gazvocab/1.0): not declared.');
+} else {
+  await checkVocabulary(vocabDecl.url);
 }
 
 // ---------------------------------------------------------------------------

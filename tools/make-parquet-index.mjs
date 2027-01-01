@@ -93,6 +93,7 @@
 
 import { readFileSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, basename, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as hyparquet from 'hyparquet';
 import { compressors } from 'hyparquet-compressors';
 import { INDEX_SPEC, parseParquetIndex, metadataFromIndex, indexFromMetadata, jsonableStat } from '../packages/extract-core/src/parquet-index.js';
@@ -179,10 +180,13 @@ function outputPathFor(input, options) {
  * Validations 2-4 of the header comment: schema consistency, parallel-array
  * lengths + row-count sum, and the byte-exact round-trip against the real
  * metadata just read. Throws (never warns) on any failure.
+ * Exported (task 18) so `tools/gazetteer-conformance.mjs` can run the exact
+ * same round-trip comparison against a PUBLISHER's declared sidecar,
+ * rather than a second, possibly-diverging reimplementation of it.
  * @param {ReturnType<typeof import('../packages/extract-core/src/parquet-index.js').indexFromMetadata>} index
  * @param {any} realMetadata
  */
-function verifyRoundTrip(index, realMetadata) {
+export function verifyRoundTrip(index, realMetadata) {
   // #2: the pruned schema is internally consistent -- hyparquet's own
   // parquetSchema() walks num_children and throws if it is not.
   hyparquet.parquetSchema({ schema: index.schema });
@@ -300,11 +304,28 @@ function verifyRoundTrip(index, realMetadata) {
  *
  * @param {import('hyparquet').AsyncBuffer} file
  * @param {any} metadata a REAL hyparquet `FileMetaData` (not an index-rebuilt one)
- * @param {{ statsColumns: string[], bboxColumn: string|null }} opts
- * @returns {Promise<{ statistics: Record<string, { min: (number|null)[], max: (number|null)[] }>, bbox: (number[]|null)[] }>}
+ * @param {{ statsColumns: string[], bboxColumn: string|null, groupIndices?: number[] }} opts
+ *   `groupIndices` (task 18), when given, computes only those ABSOLUTE row
+ *   groups instead of every one -- `tools/gazetteer-conformance.mjs`'s "sample
+ *   <= 10 groups" check, which has no business re-reading a 5.6M-row
+ *   catalog's every group just to spot-check a publisher's declaration.
+ *   Omitted (the default), this reads every group, exactly as before this
+ *   parameter existed -- `generate()`/`check()` never pass it.
+ * @returns {Promise<{ statistics: Record<string, { min: (number|null)[], max: (number|null)[] }>, bbox: (number[]|null)[], groupIndices: number[] }>}
+ *   `statistics[col].min/max` and `bbox` are PARALLEL to the returned
+ *   `groupIndices`, not to the file's absolute group numbering, whenever a
+ *   sample narrower than "every group" was requested: position `pos`
+ *   describes absolute group `groupIndices[pos]`.
  */
-async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColumn }) {
+async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColumn, groupIndices }) {
   const n = metadata.row_groups.length;
+  const indices = groupIndices ?? Array.from({ length: n }, (_, i) => i);
+  // Cumulative row offsets, computed regardless of which groups are
+  // actually sampled -- a row group's start depends on every group before
+  // it, not just the ones this call was asked to read.
+  const groupStarts = [0];
+  for (const rg of metadata.row_groups) groupStarts.push(groupStarts[groupStarts.length - 1] + Number(rg.num_rows));
+
   /** @type {Record<string, { min: (number|null)[], max: (number|null)[] }>} */
   const statistics = {};
   for (const col of statsColumns) statistics[col] = { min: [], max: [] };
@@ -315,10 +336,9 @@ async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColum
   const coerce = (v) => (typeof v === 'bigint' ? Number(v) : v);
   const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 
-  let rowStart = 0;
-  for (let g = 0; g < n; g++) {
-    const numRows = Number(metadata.row_groups[g].num_rows);
-    const rowEnd = rowStart + numRows;
+  for (const g of indices) {
+    const rowStart = groupStarts[g];
+    const rowEnd = groupStarts[g + 1];
     const rows = columnsToRead.length
       ? await hyparquet.parquetReadObjects({ file, metadata, columns: columnsToRead, rowStart, rowEnd, compressors, utf8: false })
       : [];
@@ -356,10 +376,8 @@ async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColum
       }
       bbox.push(xmin === null ? null : [xmin, ymin, xmax, ymax]);
     }
-
-    rowStart = rowEnd;
   }
-  return { statistics, bbox };
+  return { statistics, bbox, groupIndices: indices };
 }
 
 /**
@@ -377,35 +395,48 @@ async function computeDataDerivedStats(file, metadata, { statsColumns, bboxColum
  * or the camelCase `index.computedStatistics` `parseParquetIndex` already
  * produced for `check()` -- both carry the original snake_case key, so a
  * fresh parse always finds it.
+ * Exported (task 18), with an added `options.sampleGroups`, so
+ * `tools/gazetteer-conformance.mjs` can run this same data-vs-claim audit
+ * against a PUBLISHER's declaration, bounded to a small sample rather than
+ * the full re-read `--check`/`generate()` do (sensible for a build step
+ * that already has the real bytes in hand; not sensible for a conformance
+ * tool spot-checking someone else's multi-hundred-MB catalog).
  * @param {any} index
  * @param {import('hyparquet').AsyncBuffer} file
  * @param {any} realMetadata
+ * @param {{ sampleGroups?: number[] }} [options] `sampleGroups`, when given, limits the
+ *   re-derivation (and so the comparison) to those ABSOLUTE row-group indices instead of
+ *   every group. Omitted (the default, what `generate()`/`check()` pass), every group is
+ *   checked -- unchanged from before this parameter existed.
  */
-async function verifyComputedStatistics(index, file, realMetadata) {
+export async function verifyComputedStatistics(index, file, realMetadata, options = {}) {
   const parsed = parseParquetIndex(JSON.parse(JSON.stringify(index)));
   const statsColumns = parsed.computedStatistics ? Object.keys(parsed.computedStatistics) : [];
   const bboxColumn = parsed.geometry?.derived === 'data' ? parsed.geometry.column : null;
   if (statsColumns.length === 0 && !bboxColumn) return;
 
-  const fresh = await computeDataDerivedStats(file, realMetadata, { statsColumns, bboxColumn });
+  const fresh = await computeDataDerivedStats(file, realMetadata, { statsColumns, bboxColumn, groupIndices: options.sampleGroups });
+  const indices = fresh.groupIndices; // position -> absolute row-group index (identity when no sample was requested)
 
   for (const col of statsColumns) {
     const claimed = parsed.computedStatistics[col];
     const got = fresh.statistics[col];
-    for (let g = 0; g < got.min.length; g++) {
-      if ((claimed.min[g] ?? null) !== (got.min[g] ?? null)) {
-        throw new Error(`computed_statistics["${col}"].min[${g}] is ${JSON.stringify(claimed.min[g])}, but the real data gives ${JSON.stringify(got.min[g])}`);
+    for (let pos = 0; pos < got.min.length; pos++) {
+      const g = indices[pos];
+      if ((claimed.min[g] ?? null) !== (got.min[pos] ?? null)) {
+        throw new Error(`computed_statistics["${col}"].min[${g}] is ${JSON.stringify(claimed.min[g])}, but the real data gives ${JSON.stringify(got.min[pos])}`);
       }
-      if ((claimed.max[g] ?? null) !== (got.max[g] ?? null)) {
-        throw new Error(`computed_statistics["${col}"].max[${g}] is ${JSON.stringify(claimed.max[g])}, but the real data gives ${JSON.stringify(got.max[g])}`);
+      if ((claimed.max[g] ?? null) !== (got.max[pos] ?? null)) {
+        throw new Error(`computed_statistics["${col}"].max[${g}] is ${JSON.stringify(claimed.max[g])}, but the real data gives ${JSON.stringify(got.max[pos])}`);
       }
     }
   }
 
   if (bboxColumn) {
-    for (let g = 0; g < fresh.bbox.length; g++) {
+    for (let pos = 0; pos < fresh.bbox.length; pos++) {
+      const g = indices[pos];
       const claimed = parsed.geometry.bbox[g] ?? null;
-      const got = fresh.bbox[g] ?? null;
+      const got = fresh.bbox[pos] ?? null;
       const equal =
         (claimed === null && got === null) ||
         (Array.isArray(claimed) && Array.isArray(got) && claimed.length === 4 && claimed.every((v, i) => v === got[i]));
@@ -545,4 +576,11 @@ async function main() {
   }
 }
 
-main();
+// Task 18: `verifyRoundTrip`/`verifyComputedStatistics` are now exported
+// for `tools/gazetteer-conformance.mjs` to import and reuse -- which means
+// this file can be `import`ed without running as a CLI. Only run `main()`
+// when this file is the one actually invoked (`node tools/make-parquet-index.mjs …`),
+// never when another script imports it.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main();
+}
