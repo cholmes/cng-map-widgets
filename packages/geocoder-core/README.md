@@ -216,9 +216,15 @@ promise so a retry is possible. **Call it on focus of the search box, not on
 page load.**
 
 `IndexInfo`: `{ url, source, indexVersion, catalogVersion, rows, levels, bytes,
-strategy, attribution, loadMs, prominent? }`. `prominent` is present only when
-the manifest declares a `prominent_index`, and `prominent.ready` is `false` if
-that index itself failed to load (which never fails `load()`).
+strategy, attribution, loadMs, prominent?, planningSource? }`. `prominent` is
+present only when the manifest declares a `prominent_index`, and
+`prominent.ready` is `false` if that index itself failed to load (which never
+fails `load()`). `planningSource` is `'sidecar'` when the range path's
+row-group plan came from a declared `cng-pqidx/1.0` planning index, `'footer'`
+when it came from the parquet's own footer (a declared-and-refused sidecar
+included — the `PLANNING_INDEX_FAILED` warning is what tells those two apart),
+and `undefined` on the full-load path, which plans nothing. See
+[Planning and vocabulary sidecars](#planning-and-vocabulary-sidecars-optional).
 
 ### `search(prefix, options?) => Promise<SearchResult[]>`
 
@@ -249,8 +255,10 @@ measured — see the design doc's 2026-11-13 amendment for the
 target/noise table); survivors order by similarity then the normal
 comparator, so the population promotion still puts Brooklyn-the-borough
 above closer-spelled hamlets. In range mode the scan covers the
-**prominent index only — the fallback never issues range reads** — and an
-index without a `prominent_index` skips it entirely. The scan chunks and
+**prominent index only — the fallback never issues range reads directly** —
+and an index without a `prominent_index` falls back to the vocabulary
+sidecar below, when the catalog declares one; otherwise it skips the
+fallback entirely. The scan chunks and
 yields every ~16K rows (52K-row geoBoundaries: 11–23 ms total, off the
 critical path by definition — it only runs when there was nothing to
 show). Adapted from [Development Seed's
@@ -265,6 +273,29 @@ ready and `search()` answers from it, tagging its `'results'` event
 query re-runs and a second `'results'` event fires with `wave: 'final'` — but
 only if it adds a row the first wave did not have. With no `prominent_index`
 there is always exactly one wave, tagged `'final'`.
+
+**On an addresses-enabled catalog, an address probe never answers from the
+prominent wave.** The prominent subset never carries address rows
+(`class: 'address'` rows are excluded by construction when it is built), so a
+cold query that opens with a house number — the one unambiguous signal that a
+person means an address — waits for the main range index to finish opening
+rather than being answered (wrongly, or not at all) from whatever street/POI
+rows happen to be resident: live-measured at 1–2+ seconds on St. Louis and
+Bexar. A query that the prominent wave **can** answer — a typo'd place name,
+any non-address query — is still given the fast wave's full turn first
+(prefix search, then the resident fuzzy fallback) and only pays the wait if
+that, too, comes back empty. One accepted trade-off: a numberless address
+query (`'blanc rd'`) is not recognized as an address and is read as a place
+name on the fast wave, answered from whichever resident row fuzzy-matches it,
+and corrected by the usual second `'results'` event once the main index lands
+— the two-wave contract above still holds, it is just slower to reach the
+right answer for that one case. Gating the wait on "the prefix search found
+nothing" alone (rather than on the house-number test) was tried and reverted:
+it made every cold first-wave miss — including the ordinary typos the
+prominent index exists to answer cheaply — pay the same wait, regressing
+St. Louis's non-address typo median roughly 100× (24 ms → 2,893 ms). See
+AGENTS.md's [Recipe 1b](../../AGENTS.md#recipe-1b--addresses-when-the-gazetteer-publishes-them)
+for the user-facing summary.
 
 ### `searchSync(prefix, options?) => SearchResult[]`
 
@@ -358,7 +389,7 @@ and reported via `'error'` rather than stopping the others.
 | `area:upgraded` | `{ result, area, elapsedMs }` | A background upgrade produced a better `filterGeometry` (and, with `upgradeDisplay: true`, a better `geometry`). |
 | `area:upgrade-cancelled` | `{ result, area }` | `cancelUpgrade()` aborted it; `area` is unchanged. |
 | `index:upgraded` | `{ strategy, loadMs }` | The main index finished loading behind a `prominent_index`. |
-| `warning` | `{ code, message, detail? }` | Tolerated skew, `PROMINENT_INDEX_FAILED`, `GEOMETRY_REF_MISMATCH`. |
+| `warning` | `{ code, message, detail? }` | Tolerated skew, `PROMINENT_INDEX_FAILED`, `GEOMETRY_REF_MISMATCH`, `PLANNING_INDEX_FAILED`, `PLANNING_INDEX_STALE`, `VOCABULARY_FAILED` (see [Planning and vocabulary sidecars](#planning-and-vocabulary-sidecars-optional) below). |
 | `error` | `CngError` | |
 
 `load:progress` is design doc §8: specified, not emitted by this build (nothing
@@ -684,6 +715,119 @@ Full contract: design doc §6. Two live manifests to read:
 (52,398 rows, CC-BY-4.0) and
 [Overture](https://data.source.coop/portolan-mirrors/cn-gazetteer-overture/names/index.json)
 (5.6M rows, multilingual, ODbL-1.0 — share-alike).
+
+## Planning and vocabulary sidecars (optional)
+
+Two more manifest fields a catalog MAY declare, both additive and both a
+complete no-op when absent — nothing below changes behavior for a manifest
+that declares neither. Both are read on a STAC Collection too; see the
+mapping in AGENTS.md's ["A STAC Collection instead of a
+manifest"](../../AGENTS.md#a-stac-collection-instead-of-a-manifest).
+
+### A planning index (`cng-pqidx/1.0`)
+
+`manifest.index.planning_index` (and, separately,
+`manifest.prominent_index.planning_index`) is `{ url, spec }`, `spec` always
+`'cng-pqidx/1.0'` — a small published index of that parquet's own footer
+([`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)).
+When present, `openRangeIndex` plans the range path's row-group layout from
+this document instead of a HEAD plus a footer GET, retiring both:
+
+```js
+const manifest = await fetch(indexUrl).then((r) => r.json());
+manifest.index.planning_index;   // { url: '…', spec: 'cng-pqidx/1.0' } -- or undefined
+geocoder.info.planningSource;    // 'sidecar' once load() resolves, if it engaged
+```
+
+Two rules, enforced by the reader, not by convention:
+
+- **Identical answers, or no plan at all.** A sidecar that does not cover
+  every contract column the file actually has, or carries no `name_norm`
+  min/max statistics per row group, is refused outright — never read
+  partially.
+- **Never fatal.** Any refusal, and any fetch/parse failure, falls back to
+  the parquet's own footer and appends one `PLANNING_INDEX_FAILED` warning
+  (`{ code, reason, message, url, detail }`, `reason` one of
+  `'fetch-failed'`/`'spec'`/`'invalid'`/`'coverage'`/`'statistics'`) —
+  `geocoder.info.planningSource` is `'footer'` in that case, same as a
+  manifest that declared no sidecar at all. A plan later discovered to
+  describe a **republished** file — its range response's `Content-Range`
+  total, or its `Last-Modified`, no longer matching what the sidecar
+  declared — is caught mid-read, before anything decodes at the wrong
+  offset, and triggers exactly one footer re-plan, reported as
+  `PLANNING_INDEX_STALE` (`{ code, message, detail }`) rather than a wrong
+  or empty answer.
+
+Measured against real sidecars built for the three live catalogs whose
+range path can use one (geoBoundaries is full-load and has no footer to
+replace): **2.1–4.3× smaller than the footer it replaces** — short of a
+useful 10× target, because covering every contract column across hundreds
+of row groups is a flatter encoding of mostly the same per-row-group facts,
+not an order of magnitude fewer of them — and **cold request depth does not
+move**, because the sidecar GET sits at the same position in the dependency
+chain that an earlier, separate fix already shortened — the range path
+already skips the HEAD request hyparquet would otherwise issue to learn the
+parquet's size, when the manifest's own `index.size` is usable instead.
+What it does move: **8.4–33.7% fewer cold bytes per range-path
+query**, with **zero** change to which rows any query returns (identity
+checked across 412 measured queries) and a 404'd-sidecar fallback that
+costs exactly one extra request. A published planning sidecar is a bytes
+optimization here, not a latency one. Full measurement:
+[`experiments/e15-gazetteer-sidecars/RESULTS.md`](../../experiments/e15-gazetteer-sidecars/RESULTS.md)
+("Candidate A").
+
+A sidecar may additionally carry `computed_statistics`/a data-derived
+`geometry.bbox` (pqidx 1.1, spec-draft §6.9). `footerLevelBounds` reads
+these when present, alongside a column's native footer statistics and a
+sidecar's `geometry.bbox`, as one of three optional sources for an
+**experimental** reordering inside `searchRangeIndex` (an `order` option,
+used by `selectCandidateGroups` to choose which candidate groups survive a
+truncated, over-the-cap query). This shipped as code in task 11 and is
+exercised by tests, but its own measurement (same RESULTS.md, "Candidate
+B") found **0 of 7 recall@5** on a dedicated truncation corpus — a
+per-row-group aggregate bound saturates exactly on the short, high-fan-out
+prefixes where truncation bites hardest, so the reordering collapses to the
+plain name order it started from. Treat `order` as an internal seam, not a
+setting to turn on.
+
+### A vocabulary sidecar (`cng-gazvocab/1.0`)
+
+`manifest.vocabulary` is `{ url }` to a `cng-gazvocab/1.0` document: the
+distinct first tokens of the index's own `name_norm` column, each carrying
+the row-group span it was first seen in. It exists for a range-mode catalog
+with **no** `prominent_index` — such a catalog has nothing resident in
+memory to Jaro-Winkler against, and the fuzzy fallback never range-reads, so
+without this it has no typo correction at all. Fetched lazily, at most once
+per `Geocoder`, only from the fuzzy fallback's "nothing resident to scan"
+branch — which is unreachable while a `prominent_index` exists, since that
+index's own resident scan always gets first refusal:
+
+```js
+manifest.vocabulary;   // { url: '…' } -- or undefined
+```
+
+Only the query's **first** token is corrected — the one the sort orders by,
+and therefore the one a correction can turn back into a prefix search — and
+a rewrite that still matches nothing tries up to
+`VOCABULARY_MAX_CANDIDATES` (3) more before giving up. A fetch or parse
+failure is one `VOCABULARY_FAILED` warning
+(`{ code, message, detail, context: { vocabularyUrl } }`), permanent for
+that `Geocoder`'s lifetime — every exact query still answers, only the typo
+correction is lost.
+
+**The value is per-catalog, not a property of the mechanism**, measured
+against the same three live catalogs against both a no-fallback control and
+the Task 14 prominent-subset baseline:
+
+| catalog | vocabulary size | vs. prominent baseline (non-address typos) |
+|---|---|---|
+| Bexar (one row per address, no usable prominent scan) | 0.24 MiB, lazy | **14/18 vs. 9/18** — wins, at ~1/5 the session-amortized bytes (1.28 MiB eager) |
+| St. Louis (prominent already near-perfect) | 0.17 MiB, lazy | **14/16 vs. 16/16** — loses two, to a first-token-only rule against a prominent baseline with nothing left to improve on |
+| Overture (global, multilingual) | 60.15 MiB | disqualified — 30× over a sane budget, and masked regardless by the catalog's own live `prominent_index` |
+
+Ships scoped to an address/local gazetteer with no prominent index — not a
+universal replacement for one. Full measurement: the same RESULTS.md
+("Task 16: measuring Candidate C1").
 
 ## How `select()` finds a geometry
 

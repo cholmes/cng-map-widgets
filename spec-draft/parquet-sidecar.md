@@ -629,12 +629,20 @@ One object, keyed by top-level column name (need not be one of `coverage`'s
 covered columns — `computed_statistics` has no dependency on the pruned
 schema at all); each value a `{ min?, max? }` object of arrays **parallel to
 `row_groups.num_rows`**, same convention as §6.6's parallel arrays. A `null`
-entry means *unknown for this group, never prune by it* — identical to what
-`null` already means in a footer-derived `min`/`max` (§6.6.1). A 1.0 client
-ignores this key outright (hard rule 1); a 1.1-aware reader gets it back as
-`index.computedStatistics` (camelCase — the one field this module does not
-round-trip verbatim, because every value is validated and BigInt-coerced
-(pitfall 5) on the way in, not merely passed through).
+entry means *unknown for this group, never prune by it* — the same rule
+`null` follows in a footer-derived `min`/`max` (§6.6.1), but **not** the same
+value domain: §6.6.1 permits a number, a string, a boolean or a `{b64}` raw
+byte box, where a reference implementation's reader accepts only a **finite
+number, or `null`**, for `computed_statistics` — a string/boolean/`{b64}`
+entry is `reason: 'invalid'` there, not silently widened. The restriction is
+the reader's, not this format's: nothing here rules out a future
+non-numeric computed statistic, and a generator MAY still route a
+data-computed value through the same coercion (`jsonableStat`) a
+footer-derived one gets, for a reader that accepts a wider domain. A 1.0
+client ignores this key outright (hard rule 1); a 1.1-aware reader that
+accepts it gets it back as `index.computedStatistics` (camelCase — the one
+field this module does not round-trip verbatim, because every value is
+validated on the way in, not merely passed through).
 
 **Bbox-as-computed reuses `geometry.bbox` (§6.7) rather than inventing a
 second bbox field.** A plain numeric struct column (`bbox: {xmin, ymin,

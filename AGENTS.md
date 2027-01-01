@@ -392,6 +392,24 @@ Hard rules:
   median; an interpolated one ~390 ms (p90 ~800 ms), because finding the
   range row means probing the plausible `low` values and reading 2–9 row
   groups. Capped at 24 row groups per query.
+- **On a catalog that declares both addresses and a `prominent_index`, a
+  cold query that the prominent wave cannot answer at all waits for the main
+  range index rather than guessing from it.** The prominent subset never
+  carries address rows (`class: 'address'` is excluded by construction), so
+  before this rule a cold address probe — issued in the window between
+  `load()` resolving on the prominent wave and the main index actually
+  opening, live-measured at 1–2+ seconds — was answered from whatever
+  street/place rows happened to be resident, or answered nothing at all.
+  **A query that opens with a house number always waits**, since a leading
+  number is the one unambiguous signal that a person means an address; a
+  numberless one (`'blanc rd'`) is given to the fast prefix-then-fuzzy wave
+  first and reads as a place name if that wave can answer it, corrected by
+  the usual second `'results'` event (`wave: 'final'`) once the main index
+  lands. The trade is deliberate, not free: making every cold miss wait
+  regressed a non-address typo's median 24 ms → 2,893 ms on St. Louis before
+  this gate was narrowed to house-number queries only. See "Two-wave search"
+  in [`@cngeo/geocoder-core`'s README](packages/geocoder-core/README.md#search-prefix-options--promisesearchresult)
+  for the mechanism.
 - `addresses` also takes `{ enabled, maxGroups, maxVariants, interpolate,
   directional, suffix, relax, suggest, locale, aliases }` — turn individual
   rungs off, or hand in a folding table before a catalog declares one:
@@ -1811,6 +1829,8 @@ manifest.attribution;      // [{ text, license, url, share_alike }]  <- snake_ca
 | `index.footer_metadata_bytes` | no | **The thrift footer alone — this is what a hyparquet client should ask for.** |
 | `index.footer_bytes` | no | Footer **+ page index**. Larger; hyparquet never reads page-index bodies, so asking for this over-fetches. Used only as a fallback. |
 | `prominent_index` | no | A small eager-loaded strict row subset, same schema and sort. Enables two-wave search. Absence is a complete no-op. |
+| `index.planning_index`, `prominent_index.planning_index` | no | `{ url, spec }`, `spec` always `'cng-pqidx/1.0'` — a small published index of that file's own footer (`cng-pqidx/1.0`, [`spec-draft/parquet-sidecar.md`](spec-draft/parquet-sidecar.md)). `openRangeIndex` plans the row-group layout from it instead of a HEAD + footer GET. **Never changes which rows a query returns** — any failure to fetch, parse, or cover the columns/statistics this package needs falls back to the footer and reports `PLANNING_INDEX_FAILED` (`reason`: `'fetch-failed'`/`'spec'`/`'invalid'`/`'coverage'`/`'statistics'`); a plan that later turns out to describe a republished file is caught mid-read and triggers one footer re-plan (`PLANNING_INDEX_STALE`), not a wrong answer. `geocoder.info.planningSource` (`'sidecar'`\|`'footer'`\|absent on the full-load path) says which one won. Measured against the three live catalogs this mirrors: 2.1–4.3× smaller than the footer it replaces (not the 10× a sidecar would need to also shrink request depth), for an **8.4–33.7% cut in cold bytes per range-path query** with zero change to results. Absence is a complete no-op. |
+| `vocabulary` | no | `{ url }` to a `cng-gazvocab/1.0` sidecar: the index's distinct first `name_norm` tokens, each with the row-group span it occupies. Fetched lazily — once per `Geocoder`, only on the first query the fuzzy fallback cannot answer from memory — and used **only on a catalog with no `prominent_index`**: where one exists, its resident scan always gets first refusal. A fetch or parse failure is `VOCABULARY_FAILED`, emitted once, after which typo correction is simply unavailable for that session; every exact query is unaffected. Measured per-catalog, not universally: on Bexar-shaped address catalogs it resolves typos a resident prominent scan misses (14/18 vs. 9/18 non-address typos) at about 1/5 the session-amortized bytes (0.24 MiB lazy vs. 1.28 MiB eager); on St. Louis it loses to an already-near-perfect prominent baseline (14/16 vs. 16/16); on a global, multilingual index (Overture) the vocabulary itself is 60 MiB — 30× over a sane budget — so it does not ship there regardless. Absence is a complete no-op. |
 | `boundaries[].level`, `.geometry_column`, `.full.url` | yes | |
 | `boundaries[].display.url` | no | The pre-simplified variant. A level without one falls back to `'full'` for every resolution mode. |
 | `boundaries[].feature_id_column` | no | The boundary file's join column. **`null` is legal** — CGAZ ADM0 has no `shapeID` column at all. |
@@ -1841,6 +1861,8 @@ onto the shape above, so nothing downstream knows the difference. The mapping:
 | `gazetteer:levels` | `levels` |
 | assets with `roles: ['gazetteer-boundaries']`, grouped by `gazetteer:level` | `boundaries[]` |
 | `license` + `providers[]` + `sci:citation` | `attribution[]` |
+| an asset with `roles: ['index']`, bound by `cng:indexes` to the gazetteer-index (or prominent-index) asset's own key, declaring `cng:index_spec: 'cng-pqidx/1.0'` | `index.planning_index` / `prominent_index.planning_index` |
+| an asset with `roles: ['gazetteer-vocabulary']` | `vocabulary` |
 
 Five more are read when present, all **proposed** for that extension's v1.1.0
 and declared by nothing yet (Recipe 1b): `gazetteer:range_encoding`,

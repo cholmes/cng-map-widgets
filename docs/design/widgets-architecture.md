@@ -4456,6 +4456,124 @@ builder; this section is the interface it must satisfy. Two artifacts: a
 > `search()` behaves exactly as it did before this existed, with exactly
 > one answer per query).
 
+> **Amendment (2027-01-01, gazetteer sidecars: a planning index and a
+> vocabulary, from the e15 experiment's measured candidates).** Two more
+> manifest fields, both optional, both additive, both a complete no-op on
+> a manifest that declares neither —
+> [`experiments/e15-gazetteer-sidecars/RESULTS.md`](../../experiments/e15-gazetteer-sidecars/RESULTS.md)
+> is the measurement this amendment reports; the full client contract is
+> AGENTS.md's manifest-contract table and
+> [`@cngeo/geocoder-core`'s README](../../packages/geocoder-core/README.md).
+>
+> **(6) `index.planning_index` / `prominent_index.planning_index`** —
+> `{ url, spec }`, `spec` always `'cng-pqidx/1.0'`: a small published index
+> of that parquet's own footer ([`spec-draft/parquet-sidecar.md`](../../spec-draft/parquet-sidecar.md)),
+> bound the same way a collection-mirror index is in extract-core — an
+> asset with `roles: ['index']`, `cng:indexes` naming the described asset's
+> own key, `cng:index_spec` confirming the format — or, on a legacy
+> `cnmw-index/1.0` manifest, the same shape placed directly on `index`/
+> `prominent_index`. `openRangeIndex` plans the row-group layout from this
+> document instead of a HEAD plus a footer GET, retiring both. **Rule 1:
+> identical answers, or no plan at all** — a sidecar that does not cover
+> every contract column the file actually has, or carries no `name_norm`
+> statistics, is refused outright rather than read partially. **Rule 2:
+> never fatal** — any refusal, and any fetch/parse failure, falls back to
+> the parquet's own footer and records `PLANNING_INDEX_FAILED` on the
+> handle; a plan later discovered to describe a republished file (a range
+> response's `Content-Range` total, or its `Last-Modified`, disagreeing
+> with what the sidecar declared) is caught mid-read, before anything
+> decodes at the wrong offset, and triggers one footer re-plan
+> (`PLANNING_INDEX_STALE`) rather than a wrong answer. Measured against
+> real sidecars built for the three catalogs whose range path can use one
+> (geoBoundaries is full-load; there is no footer to replace): **2.1–4.3×
+> smaller than the footer it replaces**, short of the 10× this amendment's
+> own task set out to clear, because covering every contract column across
+> hundreds of row groups is a flatter encoding of mostly the same
+> per-row-group facts, not an order of magnitude fewer of them — and
+> **cold request depth does not move at all**, because the sidecar GET
+> occupies the exact position in the dependency chain that retiring the
+> manifest-declared-size HEAD (§6's "Further amendments" above) already
+> shortened. What it does move: **8.4–33.7% fewer cold bytes per
+> range-path query**, relatively biggest on the smallest catalogs (where
+> the footer was a bigger share of the query's total bytes), with zero
+> change to which rows any query returns (identity-gate PASS across 412
+> measured queries) and a fallback, on a 404'd sidecar, that costs exactly
+> one extra request, nothing more. A published planning sidecar is a
+> **bytes** optimization on this measurement, not a **latency** one.
+>
+> A sidecar may additionally carry `computed_statistics` (pqidx 1.1,
+> spec-draft §6.9) — per-row-group bounds the generator derived by reading
+> the column's own data, for a statistic the footer does not carry at all.
+> `geocoder-core` reads these, when present, as one of three optional
+> sources feeding `footerLevelBounds` — the others being a column's native
+> footer-carried statistics, and a sidecar's `geometry.bbox` — which an
+> **experimental, undocumented-as-a-recommendation** reordering inside
+> `searchRangeIndex`/`selectCandidateGroups` uses to pick which groups
+> survive when a query's candidates exceed the 24-group cap. Measured
+> (the same RESULTS.md, "Candidate B"): **0 of 7 recall@5** on a dedicated
+> truncation corpus, because a per-row-group aggregate bound saturates
+> exactly on the short, high-fan-out prefixes where truncation bites —
+> nearly every ~6,000-row group already contains *some* country-level,
+> high-population row once a query is a single letter or digit, so the
+> ordering collapses to the name order it started from. The selection code
+> and the `order` option it is reached through ship (the API exists and is
+> exercised by tests); using it to fix truncated ranking does not. Treat it
+> as an internal seam, not a feature to turn on.
+>
+> **(7) `vocabulary`** — `{ url }` to a `cng-gazvocab/1.0` sidecar: the
+> distinct first tokens of the index's own `name_norm` column, each
+> carrying the row-group span it was first seen in. A STAC Collection
+> declares it with an asset tagged `roles: ['gazetteer-vocabulary']`; a
+> legacy manifest, directly on `vocabulary.url`. `geocoder-core` fetches it
+> lazily — at most once per `Geocoder`, only from the fuzzy fallback's
+> null-resident-rows branch, which is reachable only on a range-mode
+> catalog with **no** `prominent_index` (where one exists, its eager,
+> in-memory scan always gets first refusal, by construction). It exists to
+> give such a catalog a typo/fuzzy correction at all: the resident fuzzy
+> scan never range-reads, so with no `prominent_index` to scan there was
+> previously no fallback whatsoever. Only the query's **first** token is
+> corrected — the one the sort orders by, and therefore the one a
+> correction can turn back into a prefix search — and a failed fetch or
+> parse is one `VOCABULARY_FAILED` warning, permanent for that session,
+> after which every exact query still answers.
+>
+> **The value is per-catalog, not a property of the mechanism.** Measured
+> against the same three live catalogs, compared to both a no-fallback
+> control and the Task 14 prominent-subset baseline: on Bexar (one row per
+> address, no prominent index) it resolves **14/18 non-address typos
+> against the prominent baseline's 9/18** — a street-name correction the
+> resident scan misses outright — at roughly **1/5 the session-amortized
+> bytes** (0.24 MiB lazy vs. 1.28 MiB eager) and zero new cold-start race
+> (the eager prominent preload's own address-ladder race, fixed separately
+> below, cannot recur here because nothing is fetched until a typo needs
+> it). On St. Louis it **loses** to an already-near-perfect prominent
+> baseline (14/16 vs. 16/16), because its first-token-only rule gives back
+> exactly the two queries whose typo sits in a later token. On Overture the
+> vocabulary itself is **60.15 MiB — 30× over** a sane budget, and masked
+> regardless by the catalog's own live `prominent_index`, which this
+> mechanism is defined to never reach while one exists. Ships scoped to an
+> address/local gazetteer without a prominent index; not shipped as a
+> universal replacement for one.
+>
+> **A related behavioral fix, not a manifest field.** Adding a
+> `prominent_index` to an address catalog exposed a real race:
+> `_searchRowsPlain` — which only the address retry ladder calls — used to
+> fall back to the resident prominent rows while the main range index was
+> still opening, and the prominent subset never carries address rows at
+> all, so a cold address probe in that 1–2+ second window answered wrong or
+> empty (measured: cold address-ladder hit rate 0/7 on both St. Louis and
+> Bexar, against 3/7 warm and on the no-prominent control). Fixed by having
+> the address path wait for the main index rather than guess from the
+> subset — gated to fire only on a query that opens with a house number, so
+> an ordinary typo'd place name still answers from the fast wave in tens of
+> milliseconds rather than paying the wait on every cold miss (an earlier,
+> broader gate regressed that case by roughly 100×, 24 ms → 2,893 ms median
+> on St. Louis, before being narrowed). See AGENTS.md's Recipe 1b and the
+> README's "Two-wave search" for the user-facing shape of this, including
+> the one accepted false negative it admits (a numberless address query,
+> `'blanc rd'`, is read as a place name on the fast wave and corrected by
+> the usual second `'results'` event rather than by the ladder).
+
 ### 6.1 Format
 
 **Plain Parquet, not GeoParquet.** The index carries no geometry column, so
