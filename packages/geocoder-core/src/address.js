@@ -749,6 +749,37 @@ export function extractPostal(pattern, ...texts) {
 }
 
 /**
+ * A row's own postal code, from the optional `postal_code` column.
+ *
+ * The gazetteer extension (v1.1.0) recommends this column as the
+ * alternative to `gazetteer:postal_pattern`: "The row's postal code as a
+ * column, when the publisher has it. A client that finds this column has
+ * no need of `gazetteer:postal_pattern`, which exists for the far more
+ * common case of a postal code embedded in a formatted `name`." So where
+ * a catalog carries both, **this wins** -- the column is the publisher's
+ * own data, the pattern a regex run over a formatted display string -- and
+ * the pattern stays as the fallback for a row whose column is empty.
+ *
+ * Reading the cell rather than reformatting it is the point: a postal code
+ * is not a number anywhere it has letters or leading zeros, so a string
+ * comes back verbatim (trimmed). A publisher who types the column as
+ * parquet `INT32`/`INT64` hands us a `number`/`BigInt` instead, which is
+ * coerced here, because one `BigInt` anywhere in a `SearchResult` makes
+ * `JSON.stringify` throw (see `toFiniteNumber`'s note in geocoder.js, and
+ * the repo's pitfall 5). Such a column cannot carry `'01234'` at all --
+ * that is the publisher's choice to make, not something to repair here.
+ * Anything else (a struct, a list, a boolean) is no postal code.
+ * @param {unknown} value the row's `postal_code` cell
+ * @returns {string | null}
+ */
+export function columnPostal(value) {
+  if (typeof value === 'string') return value.trim() || null;
+  if (typeof value === 'bigint') return String(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  return null;
+}
+
+/**
  * Display label for a feature class or level, from the catalog's declared
  * `gazetteer:labels`.
  *

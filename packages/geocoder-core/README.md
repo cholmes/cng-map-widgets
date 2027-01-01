@@ -397,7 +397,7 @@ background upgrades, clears the boundary-handle cache, and returns `state` to
 | `population` | `number?` | Populated on the Who's On First index (and `0` is a real value there, not "unknown"); absent on geoBoundaries. Decoded through a `number|bigint` coercion, because WOF types the column as parquet `INT64` — a plain `typeof === 'number'` test read every row as absent, which silently disabled the whole prominence tiebreak. |
 | `class` | `string?` | The publisher's feature class. Unpopulated on geoBoundaries/Overture; the St. Louis and Bexar gazetteers populate it (`address`, `street`, `neighborhood`, `zip`, `landmark`, `poi`, …). |
 | `classLabel` | `string?` | A display label for `class`, from the catalog's `gazetteer:labels`. Falls back to the raw `class` string — never a label invented by this package. |
-| `postal` | `string \| null` | Extracted with the catalog's `gazetteer:postal_pattern`. **`null` when none is declared**, which is every catalog today. Never guessed; see [Addresses](#addresses). |
+| `postal` | `string \| null` | The row's own optional `postal_code` column when it has one, else what the catalog's `gazetteer:postal_pattern` finds in the formatted name. **The column wins** where a catalog carries both — it is the publisher's data, the pattern a regex over a display string, and the extension says as much. **`null` when there is neither**, which is every published catalog today. Never guessed; see [Addresses](#addresses). |
 | `interpolated` | `object?` | Present only on a result the range interpolation synthesized: `{ number, low, high, fraction, step, sourceFeatureId, sourceName, structured, lon, lat }`. The audit trail for a point that is arithmetic, not a survey. |
 | `bbox` | `BBox` | `[xmin, ymin, xmax, ymax]`, flattened from the index's struct column. |
 | `source` | `string` | From the row's `source` column, else the manifest's top-level `source`. |
@@ -617,7 +617,7 @@ has a documented fallback:
 |---|---|---|
 | `gazetteer:range_encoding` | a guessed range format and window | textual `LOW-HIGH street`, separator `-`, `max_span: 100`, parity preserved. Also the trigger for `addresses: 'auto'`. |
 | `gazetteer:aliases` | a hardcoded USPS suffix/directional/honorific table | `BUILT_IN_ALIAS_TABLES['en-US']`, and **an empty table for any other locale** — folding "boulevard" to "blvd" against a Japanese gazetteer is a wrong answer, not a degradation. |
-| `gazetteer:postal_pattern` | a hardcoded ZIP regex | **nothing.** `postal` is `null`. The code this generalizes carried `/\b(78\d{3})\b/` — a San Antonio ZIP prefix — into a St. Louis deployment. |
+| `gazetteer:postal_pattern` | a hardcoded ZIP regex | the row's own optional `postal_code` column, which the extension recommends in this field's place where the publisher has the code as data; then **nothing** — `postal` is `null`. The code this generalizes carried `/\b(78\d{3})\b/` — a San Antonio ZIP prefix — into a St. Louis deployment. |
 | `gazetteer:labels` | a client-side kind-label map | the raw `class` string. A label map is wrong twice: one language, one catalog's classes. |
 | `gazetteer:classes` | guessing which classes exist | nothing; a client that wants filter chips must read rows. |
 

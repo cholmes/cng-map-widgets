@@ -39,6 +39,7 @@ import {
   interpolateInBbox,
   interpolatedName,
   extractPostal,
+  columnPostal,
 } from './address.js';
 import { findRangeMatches, addressQueryVariants, DEFAULT_ADDRESS_MAX_GROUPS } from './address-search.js';
 import { rankRow, rankFuzzyRow, compareRanked, compareFuzzyRanked, scoreOf, applyDiversity, DEFAULT_EXACT_LEVEL_PROMOTION, DEFAULT_ALT_LEVEL_DEMOTION, DEFAULT_DIVERSITY } from './ranking.js';
@@ -1597,13 +1598,20 @@ export class Geocoder {
         //    It replaces the client-side kind-label map every consumer of
         //    this package was otherwise writing itself, which is wrong in
         //    two ways at once: one language, and one catalog's classes.
-        //  - `postal` is extracted with the catalog's declared
-        //    `gazetteer:postal_pattern` and is `null` when there is none.
-        //    Guessing is how the code this generalizes shipped a San
-        //    Antonio ZIP prefix into a St. Louis deployment; see
-        //    `resolvePostalPattern`.
+        //  - `postal` is the row's own `postal_code` column when it has
+        //    one, and otherwise what the catalog's declared
+        //    `gazetteer:postal_pattern` finds in the formatted name --
+        //    `null` when there is neither. The column comes first because
+        //    the extension says it should ("a client that finds this
+        //    column has no need of `gazetteer:postal_pattern`"): it is the
+        //    publisher's data, where the pattern is a regex over a display
+        //    string. Issue #39: reading only the pattern meant a publisher
+        //    who followed that advice got `postal: null` on every row.
+        //    Guessing, either way, is how the code this generalizes
+        //    shipped a San Antonio ZIP prefix into a St. Louis deployment;
+        //    see `resolvePostalPattern` and `columnPostal`.
         classLabel: resolveLabel(this._labels, { class: placeClass, level: row.level }, { language: options.language }),
-        postal: extractPostal(this._postalPattern, row.name, row.parent_name),
+        postal: columnPostal(row.postal_code) ?? extractPostal(this._postalPattern, row.name, row.parent_name),
         bbox: rowBBox,
         source: row.source,
         rank,
