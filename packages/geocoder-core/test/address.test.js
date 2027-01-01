@@ -19,6 +19,7 @@ import {
   parseRangeName,
   parseRangeRow,
   rangeCovers,
+  effectiveRangeParity,
   candidateRangeLows,
   rangeFraction,
   interpolateInBbox,
@@ -228,6 +229,70 @@ test('rangeCovers: parity is preserved by default, and a row can overrule the de
   assert.equal(rangeCovers({ low: 2106, high: 2111 }, 2107), true);
   // A reversed row (high < low, which the real data contains) still works.
   assert.equal(rangeCovers({ low: 2110, high: 2106 }, 2108), true);
+});
+
+test('rangeCovers: an explicit even/odd row parity is enforced, not ignored', () => {
+  // The gazetteer extension's `addr_parity` column takes "even", "odd" or
+  // "mixed" per row, overruling the Collection-level `parity` for that
+  // row. An "even" row holds even numbers only -- whatever the catalog
+  // declared, including nothing at all.
+  const even = { low: 2106, high: 2110, parity: 'even' };
+  assert.equal(rangeCovers(even, 2108), true);
+  assert.equal(rangeCovers(even, 2107, 'mixed'), false);
+  assert.equal(rangeCovers(even, 2107, 'unknown'), false);
+  assert.equal(rangeCovers(even, 2107, 'preserved'), false);
+  assert.equal(rangeCovers(even, 2112, 'mixed'), false); // still outside
+
+  const odd = { low: 2105, high: 2109, parity: 'odd' };
+  assert.equal(rangeCovers(odd, 2107), true);
+  assert.equal(rangeCovers(odd, 2108, 'mixed'), false);
+  assert.equal(rangeCovers(odd, 2108, 'unknown'), false);
+  assert.equal(rangeCovers(odd, 2108, 'preserved'), false);
+  assert.equal(rangeCovers(odd, 2111, 'mixed'), false); // still outside
+
+  // An explicit row parity is read as the publisher's own statement about
+  // that row, so it also wins over the low/high heuristic -- which exists
+  // only to infer a parity no row stated.
+  assert.equal(rangeCovers({ low: 2106, high: 2111, parity: 'even' }, 2107), false);
+  assert.equal(rangeCovers({ low: 2106, high: 2111, parity: 'odd' }, 2108), false);
+});
+
+test('rangeCovers: a mixed row skips the check, overruling a preserved declaration', () => {
+  const mixed = { low: 2106, high: 2110, parity: 'mixed' };
+  assert.equal(rangeCovers(mixed, 2107, 'preserved'), true);
+  assert.equal(rangeCovers(mixed, 2108, 'preserved'), true);
+  assert.equal(rangeCovers(mixed, 2111, 'preserved'), false); // still outside
+  // An unrecognized row value is not a licence to invent a rule: it is
+  // read as "the row says nothing useful", i.e. no parity test.
+  assert.equal(rangeCovers({ low: 2106, high: 2110, parity: 'unknown' }, 2107, 'preserved'), true);
+});
+
+test('rangeCovers: precedence runs both ways -- row stricter and row looser', () => {
+  // Row stricter than the declaration.
+  assert.equal(rangeCovers({ low: 100, high: 110, parity: 'even' }, 103, 'mixed'), false);
+  // Row looser than the declaration.
+  assert.equal(rangeCovers({ low: 100, high: 110, parity: 'mixed' }, 103, 'preserved'), true);
+  // No row value: the declaration is what is left to go on.
+  assert.equal(rangeCovers({ low: 100, high: 110 }, 103, 'preserved'), false);
+  assert.equal(rangeCovers({ low: 100, high: 110 }, 103, 'mixed'), true);
+});
+
+test('effectiveRangeParity: the row wins, and "no test" collapses to mixed', () => {
+  // The row's own statement, whatever the catalog said.
+  assert.equal(effectiveRangeParity({ parity: 'even' }, 'mixed'), 'even');
+  assert.equal(effectiveRangeParity({ parity: 'odd' }, 'preserved'), 'odd');
+  assert.equal(effectiveRangeParity({ parity: 'mixed' }, 'preserved'), 'mixed');
+  // 'unknown' and anything undefined mean "no parity test".
+  assert.equal(effectiveRangeParity({ parity: 'unknown' }, 'preserved'), 'mixed');
+  assert.equal(effectiveRangeParity({ parity: 'sideways' }, 'preserved'), 'mixed');
+  // No row value: the declaration, normalized the same way.
+  assert.equal(effectiveRangeParity({}, 'preserved'), 'preserved');
+  assert.equal(effectiveRangeParity({ parity: null }, 'preserved'), 'preserved');
+  assert.equal(effectiveRangeParity({}, 'unknown'), 'mixed');
+  assert.equal(effectiveRangeParity({}), 'preserved');
+  // These four values are what the interpolation `step` reads: 'even',
+  // 'odd' and a same-parity 'preserved' run step by 2, 'mixed' by 1.
+  assert.equal(effectiveRangeParity({ parity: 'even' }, 'unknown'), 'even');
 });
 
 test('candidateRangeLows: nearest first, same parity first, bounded by maxSpan', () => {

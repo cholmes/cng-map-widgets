@@ -628,6 +628,14 @@ migration once the catalog carries its own. `"MLK"` meaning Martin Luther King
 is exactly the kind of local fact no built-in table can know and a publisher
 can simply state.
 
+A row's own `addr_parity` — `'even'`, `'odd'` or `'mixed'` — overrules the
+Collection-level `parity` for that row, in both directions: an `'even'` row
+rejects an odd number even under `parity: 'mixed'`, and a `'mixed'` row accepts
+either under `parity: 'preserved'`. Anything else (`'unknown'`, or a value
+neither level defines) means no parity test at all. `effectiveRangeParity` is
+the one function that decides it, and both the coverage test and the
+interpolation `step` read its answer.
+
 One honest limitation of the structured columns: declaring `addr_low` /
 `addr_high` makes a range row *parseable* without a regex, but what makes it
 **findable** is still its `name_norm` sorting under its own `low`. A catalog
@@ -641,7 +649,7 @@ unit-tested with no network: `resolveAliasTable`, `resolveRangeEncoding`,
 `resolvePostalPattern`, `resolveLabel`, `foldTokens`, `expandAddressVariants`,
 `directionalVariants`, `splitTrailingSuffix`, `continuesWithSuffix`,
 `relaxTrailingTokens`, `parseAddressQuery`, `parseRangeName`, `parseRangeRow`,
-`rangeCovers`, `candidateRangeLows`, `rangeFraction`, `interpolateInBbox`,
+`rangeCovers`, `effectiveRangeParity`, `candidateRangeLows`, `rangeFraction`, `interpolateInBbox`,
 `interpolatedName`, `extractPostal`, `looksLikeAddress`. The one piece that
 reads rows, `findRangeMatches`, takes its reading as an injected seam
 (`prefixRows`, or `groupsFor` + `readGroup`) so it is testable with plain

@@ -36,6 +36,7 @@ import {
   parseAddressQuery,
   looksLikeAddress,
   rangeFraction,
+  effectiveRangeParity,
   interpolateInBbox,
   interpolatedName,
   extractPostal,
@@ -997,8 +998,12 @@ export class Geocoder {
       const hi = Math.max(range.low, range.high);
       const fraction = rangeFraction(number, lo, hi);
       // How many addresses the run holds, for the output bbox's size: a
-      // parity-preserving range steps by 2.
-      const step = encoding.parity === 'preserved' && lo % 2 === hi % 2 ? 2 : 1;
+      // one-sided range steps by 2. The row's own `addr_parity` overrules
+      // the Collection's declaration here for the same reason it does in
+      // `rangeCovers` -- an `'even'` row is one side of the street even
+      // where the catalog declared `'mixed'`.
+      const parity = effectiveRangeParity(range, encoding.parity);
+      const step = parity === 'even' || parity === 'odd' || (parity === 'preserved' && lo % 2 === hi % 2) ? 2 : 1;
       const count = Math.max(1, Math.floor((hi - lo) / step) + 1);
       const point = interpolateInBbox(row.bbox, fraction, { count });
       if (!point) continue;
