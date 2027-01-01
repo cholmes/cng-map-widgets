@@ -24,11 +24,11 @@ evidence behind these seven rows.
 | candidate | gate(s) | measured result | verdict | evidence |
 |---|---|---|---|---|
 | **D** — client-only fixes | none (this is the control every later candidate is measured against) | typo-ladder retry cost down 54–85% on requests/bytes/time (stlouis/bexar); warm-session reuse gains a further 1.5–3.2× on top of instance-reuse's own 1.4–6.8×; identity gate PASS across 496 queries, known-race exception only | **Ships** | [Candidate D](#candidate-d-client-only-fixes) |
-| **A** — published planning sidecar | Gate 1: sidecar ≥10× smaller than the footer it replaces; Gate 2: cold depth 3→2; Gate 4: identity match | Gate 1: 4.3× / 2.1× / 2.1× (overture / stlouis / bexar) — all under 10×; Gate 2: depth unchanged at 3 on every scenario; Gate 4: PASS; real, non-headline cold-bytes win of 8.4–33.7% per range-path query, zero behavior change, self-disclosing fallback | **Ships as an optional client capability** — both headline gates failed; the cold-bytes win outside them is what justifies reading one | [Candidate A](#candidate-a-a-published-planning-sidecar) |
+| **A** — published planning sidecar | Gate 1: sidecar ≥10× smaller than the footer it replaces; Gate 2: cold depth 3→2; Gate 4: identity match | Gate 1: 4.3× / 2.1× / 2.1× (overture / stlouis / bexar) — all under 10×; Gate 2: depth unchanged at 3 on every scenario; Gate 4: PASS; real, non-headline cold-bytes win of 8.4–33.7% per range-path query, zero behavior change, self-disclosing fallback | **Measured — dropped by owner decision** (complexity over win). Both headline gates failed; the client path built against the cold-bytes win was removed after measurement — see [Post-measurement decision](#post-measurement-decision) | [Candidate A](#candidate-a-a-published-planning-sidecar) |
 | **A-truncation** — truncated-prefix `name_norm` stats | implement only if it would cut ≥30% of sidecar bytes | `name_norm` min/max weight: 5.3% (overture) / 18.1% (stlouis) / 17.6% (bexar) — all under 30%, dominated instead by offset/length/num_values arrays for every other covered column | **Not warranted — not built** | [Candidate A](#candidate-a-a-published-planning-sidecar), "String-stats weight" |
 | **B** — rank-bounded selection, footer-only bounds | recall@5 beats control; no lost exact match; requests not up; byte-identical on non-truncated queries | not a measurement distinct from `control` on any of the three catalogs — Overture's footer already carries `level` statistics unconditionally, St. Louis/Bexar's footers carry none either way, so the brief's three bounds-source variants collapse to two measurable ones | **Not built as a distinct variant** — design collapsed 3→2 | [Candidate B](#candidate-b-rank-bounded-candidate-group-selection-under-truncation) |
 | **B-computed** — rank-bounded selection, `computed_statistics` bounds | same four gates, against the sidecar-computed variant | recall@5 **0/7** (per-group bounds saturate on short, high-fan-out prefixes); 2 of ~90 lost exact matches at a result-list boundary; 8 of ~90 request-count increases (one traced to a structural fast-wave/range-path split, not a cost regression within one path); byte-identical gate not isolable from Candidate A's own sidecar-size saving | **Does not ship** — fails every gate it could be run against, and does not earn its complexity | [Candidate B](#candidate-b-rank-bounded-candidate-group-selection-under-truncation) |
-| **C1** — vocabulary sidecar (`cng-gazvocab/1.0`) | resolution rate × bytes held × added search rounds, scored per catalog (a product to weigh, not a single pass/fail) | bexar: 14/18 vs prominent baseline's 9/18 non-address typos, at ~1/5 the session-amortized bytes (0.24 vs 1.28 MiB), paid lazily; stlouis: 14/16 vs prominent's 16/16 — loses two; overture: 60.15 MiB vocabulary = 30× the ~2 MiB budget, and masked by the catalog's existing prominent-index precedence regardless | **Ships on bexar. Does not ship on stlouis. Disqualified on overture** (budget, and masked even if it weren't) | [Task 16](#task-16-measuring-candidate-c1-the-vocabulary-sidecar-against-the-prominent-baseline) |
+| **C1** — vocabulary sidecar (`cng-gazvocab/1.0`) | resolution rate × bytes held × added search rounds, scored per catalog (a product to weigh, not a single pass/fail) | bexar: 14/18 vs prominent baseline's 9/18 non-address typos, at ~1/5 the session-amortized bytes (0.24 vs 1.28 MiB), paid lazily; stlouis: 14/16 vs prominent's 16/16 — loses two; overture: 60.15 MiB vocabulary = 30× the ~2 MiB budget, and masked by the catalog's existing prominent-index precedence regardless | **Measured — dropped by owner decision** (complexity over win). A win on bexar only, a loss on stlouis, disqualified on overture; the client path was removed after measurement — see [Post-measurement decision](#post-measurement-decision) | [Task 16](#task-16-measuring-candidate-c1-the-vocabulary-sidecar-against-the-prominent-baseline) |
 | **C2** — deletion-hash buckets (`cng-gaztypo/1.0`) | build only if C1 fails everywhere AND the prominent baseline also fails somewhere | that conjunction never held: on every catalog measured, at least one of {prominent, C1} already gave the best answer found | **Not built — trigger never fired** | [Step 3: the C2 decision](#step-3-the-c2-decision) |
 
 `B-computed`'s own verdict is a clear no, but the `computed_statistics`
@@ -38,6 +38,38 @@ selection logic — it is also what a plain Candidate-A sidecar's own
 `footerLevelBounds` fallback would read, the cleaner isolation Candidate
 B's own verdict names as the right next step and did not have time to run.
 The spec field ships; Candidate B's use of it does not.
+
+## Post-measurement decision
+
+**2027-01-01, after this document was finished: the client code for
+candidates A and C1 was removed.** Both were built, reviewed and measured
+as recorded below; the owner's call on reading the verdicts was that the
+machinery costs more than either win is worth — "more complex than worth
+it". `@cngeo/geocoder-core` no longer discovers or reads
+`index.planning_index`, `prominent_index.planning_index` or `vocabulary`,
+and `tools/gazetteer-conformance.mjs` no longer checks a sidecar of either
+kind. Nothing measured here is revised: every number, transcript and
+`out/*.jsonl` line stays exactly as it was taken, and this page is the
+record of what was learned by building them.
+
+What came out of the same experiment and did stay:
+
+- **Candidate D**, whole (the client-only fixes, including
+  `byteLength`/skip-the-HEAD and the shared row-group cache).
+- **Candidate B's code-level API** — `selectCandidateGroups`,
+  `footerLevelBounds` off footer statistics, and `searchRangeIndex`'s
+  `order` option — as an internal seam, with the 0/7 recall@5 verdict
+  below standing as the reason not to reach for it.
+- **The Task 14/14b prominent-subset baseline**, its measurements and its
+  guidance, plus the cold-address race fix Task 14b found.
+- **`computed_statistics`** in `spec-draft/parquet-sidecar.md` §6.9 and in
+  `tools/make-parquet-index.mjs` (generation and `--check`), which serve
+  `@cngeo/extract-core`'s pqidx consumers independently of any gazetteer.
+
+`build.mjs` still builds the sidecar documents these measurements were
+taken against, for reproduction; since no client reads the declarations,
+a fresh `measure.mjs` run against one of its collections now measures the
+plain footer path.
 
 The Task 14/14b **prominent-subset baseline** is not a row above because it
 was never a gated candidate — it is the measurement floor C1 is compared
