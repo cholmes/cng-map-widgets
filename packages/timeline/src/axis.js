@@ -7,9 +7,8 @@
 // Ported from firms-catalog's apps/firms-explorer/timeline.js.
 
 import { CngError } from '@cngeo/spec';
-import { civilFromDays, daysFromCivil, indexKey, keyIndex } from './keys.js';
+import { stepAxisOf } from './step-axis.js';
 
-const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const invalid = (message, context) => new CngError(message, 'TIMELINE_INVALID', { retryable: false, context });
 
 /**
@@ -18,17 +17,25 @@ const invalid = (message, context) => new CngError(message, 'TIMELINE_INVALID', 
  * Read from a declaration and never from a sampled feature: MVT omits
  * zero-valued attributes, so a sampled cell carries only the buckets in which
  * something happened there.
+ *
+ * `unit` is `'day'`, `'month'`, or any unit registered with
+ * `registerStepAxis()` -- the axis itself is what knows how its keys order,
+ * read and label, so everything below this line is the same arithmetic
+ * whether the buckets are calendar days or a forecast's lead times.
  */
 export function makeAxis(decl) {
   if (!decl || typeof decl !== 'object') throw invalid('the timeline declaration is missing', {});
-  const unit = decl.unit;
-  if (unit !== 'day' && unit !== 'month') throw invalid(`the timeline declares an unknown unit ${JSON.stringify(unit)}`, { unit });
-  const origin = keyIndex(decl.min, unit);
-  const last = keyIndex(decl.max, unit);
+  const steps = stepAxisOf(decl.unit);
+  const unit = steps.unit;
+  const origin = steps.index(decl.min);
+  const last = steps.index(decl.max);
   if (last < origin) throw invalid(`the timeline's min ${decl.min} is after its max ${decl.max}`, { min: decl.min, max: decl.max });
   const count = last - origin + 1;
   return {
     unit,
+    // The step axis itself, so that a consumer holding only the drawable axis
+    // can still read a key or ask what base space this one projects into.
+    steps,
     min: decl.min,
     max: decl.max,
     origin,
@@ -38,8 +45,8 @@ export function makeAxis(decl) {
     // the axis still has to draw that gap, so the calendar span wins and the
     // declaration is kept for the caller to report.
     declaredBuckets: decl.buckets === null || decl.buckets === undefined ? count : decl.buckets,
-    keyAt: (i) => indexKey(origin + i, unit),
-    indexOf: (key) => keyIndex(key, unit) - origin,
+    keyAt: (i) => steps.key(origin + i),
+    indexOf: (key) => steps.index(key) - origin,
   };
 }
 
@@ -228,78 +235,19 @@ export function quantize(width, count) {
 
 // ---------------------------------------------------------------------- ticks
 
-// A label needs this much room before the next one, or they collide.
-const MIN_LABEL_PX = 54;
-// Month-axis steps, in months. Every one divides the absolute month ordinal
-// evenly, so ticks land on January (or on quarters) with no alignment pass.
-const MONTH_STEPS = [1, 3, 12, 24, 60, 120, 600];
-// Day-axis steps wider than a week, in months.
-const DAY_MONTH_STEPS = [1, 3, 12, 60];
-
-function* monthStarts(fromDay, toDay) {
-  let [y, m] = civilFromDays(Math.floor(fromDay));
-  let d = daysFromCivil(y, m, 1);
-  while (d <= toDay) {
-    yield [d, y, m];
-    if (++m > 12) {
-      m = 1;
-      y += 1;
-    }
-    d = daysFromCivil(y, m, 1);
-  }
-}
+// ---------------------------------------------------------------------- ticks
 
 /**
  * Labelled ticks for the visible domain, in axis-relative bucket indices.
- * Generated from the calendar rather than by scanning the visible buckets, so
- * the work is proportional to the labels drawn, not to the span.
+ *
+ * Which labels those are belongs to the axis: the calendar generates them from
+ * the calendar (below), and a list axis from its own step labels. This is the
+ * one entry point, and it asks whichever axis it was handed.
  * @returns {{ index: number, label: string, major: boolean }[]}
  */
 export function ticks(axis, domain, width) {
-  const span = domain[1] - domain[0];
-  if (!(span > 0) || !(width > 0)) return [];
-  const px = width / span;
-  const a0 = axis.origin + domain[0];
-  const a1 = axis.origin + domain[1];
-  const out = [];
-  const push = (abs, label, major) => {
-    if (abs >= a0 && abs < a1) out.push({ index: abs - axis.origin, label, major });
-  };
-
-  if (axis.unit === 'month') {
-    const step = MONTH_STEPS.find((s) => s * px >= MIN_LABEL_PX) || MONTH_STEPS[MONTH_STEPS.length - 1];
-    for (let i = Math.ceil(a0 / step) * step; i < a1; i += step) {
-      const y = Math.floor(i / 12);
-      const m = i - y * 12 + 1;
-      push(i, step >= 12 ? String(y) : m === 1 ? `${MON[0]} ${y}` : MON[m - 1], m === 1);
-    }
-    return out;
-  }
-
-  if (px >= MIN_LABEL_PX) {
-    for (let i = Math.ceil(a0); i < a1; i++) {
-      const [, m, d] = civilFromDays(i);
-      push(i, d === 1 ? `${MON[m - 1]} ${d}` : String(d), d === 1);
-    }
-    return out;
-  }
-  if (px * 7 >= MIN_LABEL_PX) {
-    // A day-of-month grid, not a rolling week: ticks that drift with the
-    // domain make the axis look like it is sliding under the bars.
-    for (const [start, , m] of monthStarts(a0, a1)) {
-      for (const d of [1, 8, 15, 22]) push(start + d - 1, d === 1 ? MON[m - 1] : String(d), d === 1);
-    }
-    return out;
-  }
-  const step = DAY_MONTH_STEPS.find((s) => s * 30.44 * px >= MIN_LABEL_PX) || DAY_MONTH_STEPS[DAY_MONTH_STEPS.length - 1];
-  for (const [start, y, m] of monthStarts(a0, a1)) {
-    if (step >= 12) {
-      if (m === 1 && y % (step / 12) === 0) push(start, String(y), true);
-    } else if ((m - 1) % step === 0) {
-      push(start, m === 1 ? String(y) : MON[m - 1], m === 1);
-    }
-  }
-  return out;
+  const steps = axis?.steps ?? (axis?.unit ? stepAxisOf(axis.unit) : null);
+  return steps ? steps.ticks(axis, domain, width) : [];
 }
 
 // -------------------------------------------------------------------- palette

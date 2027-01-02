@@ -21,7 +21,8 @@
 // These do not: a chunk's span is whatever its descriptor says.
 
 import { CngError } from '@cngeo/spec';
-import { bucketKeyOfDay, dayKeyOfDate, dayRangeOfKey, indexKey, keyIndex, unitOfKey } from './keys.js';
+import { dayKeyOfDate } from './keys.js';
+import { hasStepAxis, stepAxisOf, stepUnits } from './step-axis.js';
 
 /**
  * @typedef {Object} ChunkDescriptor
@@ -34,10 +35,16 @@ import { bucketKeyOfDay, dayKeyOfDate, dayRangeOfKey, indexKey, keyIndex, unitOf
  * @property {number} [priority]  Higher wins where chunks overlap. Default 0.
  */
 
-/** Finest first. */
-const UNITS = ['day', 'month'];
 const invalid = (message, context) => new CngError(message, 'TIMELINE_INVALID', { retryable: false, context });
-const day = (key) => keyIndex(key, 'day');
+const day = (key) => stepAxisOf('day').index(key);
+/** The step axis a chunk counts in. */
+const axisOf = (chunk) => stepAxisOf(chunk.unit);
+/**
+ * A key's ordinal in a chunk's BASE space -- day numbers for the calendar
+ * pair, its own step numbers for a self-based axis. `start`/`end` and every
+ * window this module takes are in that space, whatever it is.
+ */
+const baseIndex = (ax, key) => stepAxisOf(ax.base).index(key);
 
 /**
  * `dayKeyOfDate`, with its refusal re-blamed on whoever supplied the date: it
@@ -77,12 +84,35 @@ export function validateChunks(list) {
     if (!id) throw invalid(`Chunk ${n} has no id.`, { index: n });
     if (seen.has(id)) throw invalid(`Two chunks are called "${id}": a chunk's id must be its own.`, { id });
     seen.add(id);
-    const start = dayKeyFor(raw.start, `Chunk "${id}"'s start:`, { id });
-    const end = dayKeyFor(raw.end, `Chunk "${id}"'s end:`, { id });
-    if (!start || !end) throw invalid(`Chunk "${id}" needs a start and an end date (got ${JSON.stringify(raw.start)} and ${JSON.stringify(raw.end)}).`, { id });
-    if (start > end) throw invalid(`Chunk "${id}" starts (${start}) after it ends (${end}).`, { id, start, end });
     const unit = raw.unit ?? 'day';
-    if (!UNITS.includes(unit)) throw invalid(`Chunk "${id}" has an unknown bucket unit ${JSON.stringify(unit)}: "day" or "month".`, { id, unit });
+    if (!hasStepAxis(unit)) {
+      throw invalid(
+        `Chunk "${id}" has an unknown bucket unit ${JSON.stringify(unit)}: this timeline counts in ${stepUnits().map((u) => `"${u}"`).join(', ')}.` +
+          ' A custom axis must be registered with registerStepAxis() before a chunk names it.',
+        { id, unit, known: stepUnits() },
+      );
+    }
+    const ax = stepAxisOf(unit);
+    const base = stepAxisOf(ax.base);
+    let start;
+    let end;
+    if (ax.calendar) {
+      start = dayKeyFor(raw.start, `Chunk "${id}"'s start:`, { id });
+      end = dayKeyFor(raw.end, `Chunk "${id}"'s end:`, { id });
+      if (!start || !end) throw invalid(`Chunk "${id}" needs a start and an end date (got ${JSON.stringify(raw.start)} and ${JSON.stringify(raw.end)}).`, { id });
+    } else {
+      // Not a calendar: `start`/`end` are the axis's own step keys, and only
+      // the axis can say whether it has them. Coercing them through a date
+      // parser is what would turn "+0h" into a refusal about ISO 8601.
+      start = typeof raw.start === 'string' ? raw.start : '';
+      end = typeof raw.end === 'string' ? raw.end : '';
+      for (const [field, key] of [['start', start], ['end', end]]) {
+        if (!base.knows(key)) {
+          throw invalid(`Chunk "${id}"'s ${field} ${JSON.stringify(raw[field])} is not a step of the "${ax.base}" axis.`, { id, unit, field, value: raw[field] });
+        }
+      }
+    }
+    if (baseIndex(ax, start) > baseIndex(ax, end)) throw invalid(`Chunk "${id}" starts (${start}) after it ends (${end}).`, { id, start, end });
     if (typeof raw.url !== 'string' || !isHttp(raw.url)) throw invalid(`Chunk "${id}" needs an http(s) url (got ${JSON.stringify(raw.url)}).`, { id });
     const priority = typeof raw.priority === 'number' && Number.isFinite(raw.priority) ? raw.priority : 0;
     return { id, start, end, unit, format: typeof raw.format === 'string' && raw.format ? raw.format : 'pmtiles', url: raw.url, priority };
@@ -119,13 +149,15 @@ export function chunksFromTemplate(options) {
   if (period === 'year') {
     for (let y = +start.slice(0, 4); y <= +end.slice(0, 4); y++) spans.push({ id: String(y).padStart(4, '0'), from: `${String(y).padStart(4, '0')}0101`, to: `${String(y).padStart(4, '0')}1231` });
   } else if (period === 'month') {
-    for (let m = keyIndex(start.slice(0, 6), 'month'); m <= keyIndex(end.slice(0, 6), 'month'); m++) {
-      const key = indexKey(m, 'month');
-      const [from, to] = dayRangeOfKey(key, 'month');
+    const months = stepAxisOf('month');
+    for (let m = months.index(start.slice(0, 6)); m <= months.index(end.slice(0, 6)); m++) {
+      const key = months.key(m);
+      const [from, to] = months.toBase(key);
       spans.push({ id: key, from, to });
     }
   } else {
-    for (let d = day(start); d <= day(end); d += days) spans.push({ id: indexKey(d, 'day'), from: indexKey(d, 'day'), to: indexKey(d + days - 1, 'day') });
+    const dayAxis = stepAxisOf('day');
+    for (let d = day(start); d <= day(end); d += days) spans.push({ id: dayAxis.key(d), from: dayAxis.key(d), to: dayAxis.key(d + days - 1) });
   }
   const chunks = spans.map(({ id, from, to }) => {
     const s = from < start ? start : from;
@@ -143,7 +175,8 @@ export function chunksFromTemplate(options) {
 
 /** A chunk's span in its own bucket keys. */
 export function extentOf(chunk) {
-  return { unit: chunk.unit, min: bucketKeyOfDay(chunk.start, chunk.unit), max: bucketKeyOfDay(chunk.end, chunk.unit) };
+  const ax = axisOf(chunk);
+  return { unit: chunk.unit, min: ax.fromBase(chunk.start), max: ax.fromBase(chunk.end) };
 }
 
 // A chunk's numbers are parsed from its keys once and remembered: the rules
@@ -153,17 +186,21 @@ const measured = new WeakMap();
 function measure(chunk) {
   let m = measured.get(chunk);
   if (!m) {
-    const first = bucketKeyOfDay(chunk.start, chunk.unit);
-    const last = bucketKeyOfDay(chunk.end, chunk.unit);
+    const ax = axisOf(chunk);
+    const first = ax.fromBase(chunk.start);
+    const last = ax.fromBase(chunk.end);
     m = {
-      span: [keyIndex(first, chunk.unit), keyIndex(last, chunk.unit)],
-      days: [keyIndex(chunk.start, 'day'), keyIndex(chunk.end, 'day')],
+      span: [ax.index(first), ax.index(last)],
+      days: [baseIndex(ax, chunk.start), baseIndex(ax, chunk.end)],
       // Its span as whole BUCKETS, in day keys. A month-unit chunk that starts
       // on the 15th still has the whole of that month on the axis, and
       // `covers`/`ownerOf` say so; measuring it by its declared days instead
       // made a window inside that bucket find nothing at all.
-      bucketDays: [dayRangeOfKey(first, chunk.unit)[0], dayRangeOfKey(last, chunk.unit)[1]],
+      bucketDays: [ax.toBase(first)[0], ax.toBase(last)[1]],
     };
+    // The same span as numbers. A list axis's keys need not sort as its steps
+    // do ("+168h" < "+3h" as text), so every comparison below is numeric.
+    m.bucketBase = [baseIndex(ax, m.bucketDays[0]), baseIndex(ax, m.bucketDays[1])];
     measured.set(chunk, m);
   }
   return m;
@@ -181,8 +218,9 @@ function beats(a, b) {
 
 /** Does the chunk have this bucket? A key of another unit is not one of its buckets. */
 export function covers(chunk, key) {
-  if (unitOfKey(key) !== chunk.unit) return false;
-  const i = keyIndex(key, chunk.unit);
+  const ax = axisOf(chunk);
+  if (!ax.knows(key)) return false;
+  const i = ax.index(key);
   const [lo, hi] = span(chunk);
   return i >= lo && i <= hi;
 }
@@ -210,10 +248,11 @@ export function ownerOf(chunks, key) {
  */
 export function ownedRanges(chunks, chunk, fromKey, toKey) {
   const unit = chunk.unit;
-  if (unitOfKey(fromKey) !== unit || unitOfKey(toKey) !== unit) return [];
+  const ax = axisOf(chunk);
+  if (!ax.knows(fromKey) || !ax.knows(toKey)) return [];
   const [lo, hi] = span(chunk);
-  const a = Math.max(lo, keyIndex(fromKey, unit));
-  const b = Math.min(hi, keyIndex(toKey, unit));
+  const a = Math.max(lo, ax.index(fromKey));
+  const b = Math.min(hi, ax.index(toKey));
   if (b < a) return [];
   const rivals = chunks.filter((c) => c.id !== chunk.id && c.unit === unit && beats(c, chunk)).map(span).filter(([rl, rh]) => rl <= b && rh >= a);
   const runs = [];
@@ -222,11 +261,11 @@ export function ownedRanges(chunks, chunk, fromKey, toKey) {
     const mine = !rivals.some(([rl, rh]) => i >= rl && i <= rh);
     if (mine && start === null) start = i;
     if (!mine && start !== null) {
-      runs.push([indexKey(start, unit), indexKey(i - 1, unit)]);
+      runs.push([ax.key(start), ax.key(i - 1)]);
       start = null;
     }
   }
-  if (start !== null) runs.push([indexKey(start, unit), indexKey(b, unit)]);
+  if (start !== null) runs.push([ax.key(start), ax.key(b)]);
   return runs;
 }
 
@@ -246,7 +285,8 @@ export function axisFor(chunks, unit) {
     if (a < lo) lo = a;
     if (b > hi) hi = b;
   }
-  return { unit, min: indexKey(lo, unit), max: indexKey(hi, unit) };
+  const ax = stepAxisOf(unit);
+  return { unit, min: ax.key(lo), max: ax.key(hi) };
 }
 
 /**
@@ -259,8 +299,9 @@ export function axisFor(chunks, unit) {
  */
 export function gapsIn(chunks, axis) {
   if (!axis) return [];
-  const origin = keyIndex(axis.min, axis.unit);
-  const last = keyIndex(axis.max, axis.unit) - origin;
+  const ax = stepAxisOf(axis.unit);
+  const origin = ax.index(axis.min);
+  const last = ax.index(axis.max) - origin;
   const held = chunks
     .filter((c) => c.unit === axis.unit)
     .map((c) => span(c).map((i) => i - origin))
@@ -276,16 +317,17 @@ export function gapsIn(chunks, axis) {
   return gaps;
 }
 
-/** Does the chunk have a bucket in `from`..`to`? Measured in buckets, as `covers` is. */
-const touches = (chunk, from, to) => {
-  const [first, last] = measure(chunk).bucketDays;
-  return first <= to && last >= from;
+/**
+ * Does the chunk have a bucket in `from`..`to`? Measured in buckets, as
+ * `covers` is, and compared as base ordinals rather than as key text.
+ */
+const touches = (chunk, fromI, toI) => {
+  const [first, last] = measure(chunk).bucketBase;
+  return first <= toI && last >= fromI;
 };
 
 /** How many days of `from`..`to` the chunks cover between them. */
-function coverage(chunks, from, to) {
-  const lo = day(from);
-  const hi = day(to);
+function coverage(chunks, lo, hi) {
   const spans = chunks.map((c) => [Math.max(lo, measure(c).days[0]), Math.min(hi, measure(c).days[1])]).filter(([a, b]) => b >= a).sort((x, y) => x[0] - y[0]);
   let covered = 0;
   let next = lo;
@@ -363,21 +405,29 @@ const COARSER_MUST_SHOW_DAYS = 32;
 export function forView(chunks, window, { cap = 3 } = {}) {
   const { from, to } = window;
   const byStart = (a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.id < b.id ? -1 : 1);
-  const middle = (day(from) + day(to)) / 2;
+  // Finest first, by how much base space one bucket spans: 1 for days and for
+  // any self-based axis, 30.44 for months. That ordering is what lets the
+  // no-fit branch below escalate from the finest unit to a coarser one.
+  const present = [...new Set(chunks.map((c) => c.unit))]
+    .filter((u) => hasStepAxis(u))
+    .sort((a, b) => stepAxisOf(a).basePerStep - stepAxisOf(b).basePerStep || (a < b ? -1 : 1));
+  const baseAxis = stepAxisOf(stepAxisOf(present[0] ?? 'day').base);
+  const lo = baseAxis.index(from);
+  const hi = baseAxis.index(to);
+  const middle = (lo + hi) / 2;
   const distance = (c) => Math.abs((measure(c).days[0] + measure(c).days[1]) / 2 - middle);
   /** The `n` nearest the middle of the window. Ties by start, so the answer is stable. */
   const nearest = (list, n) => (list.length <= n ? list : [...list].sort((a, b) => distance(a) - distance(b) || byStart(a, b)).slice(0, n));
-  const present = UNITS.filter((u) => chunks.some((c) => c.unit === u));
   const plans = [];
   for (const unit of present) {
-    const touching = chunks.filter((c) => c.unit === unit && touches(c, from, to));
+    const touching = chunks.filter((c) => c.unit === unit && touches(c, lo, hi));
     if (!touching.length) continue;
     const inside = overlaysOf(touching);
     const overlays = nearest(touching.filter((c) => inside.has(c)), Math.max(0, cap));
     const base = touching.filter((c) => !inside.has(c));
     // `covered` counts `touching`, not what loads: an overlay's days are by
     // definition inside a wider chunk's, so dropping it shows nothing less.
-    plans.push({ unit, base, overlays, fits: base.length <= cap, covered: coverage(touching, from, to) });
+    plans.push({ unit, base, overlays, fits: base.length <= cap, covered: coverage(touching, lo, hi) });
   }
   if (!plans.length) return { unit: present[0] ?? 'day', load: [] };
   const fitting = plans.filter((p) => p.fits);
@@ -403,9 +453,11 @@ export function forView(chunks, window, { cap = 3 } = {}) {
  * @returns {ChunkDescriptor[]}
  */
 export function forSelection(chunks, window, unit) {
-  const candidates = chunks.filter((c) => c.unit === unit && touches(c, window.from, window.to));
-  const a = keyIndex(bucketKeyOfDay(window.from, unit), unit);
-  const b = keyIndex(bucketKeyOfDay(window.to, unit), unit);
+  const ax = stepAxisOf(unit);
+  const baseAxis = stepAxisOf(ax.base);
+  const candidates = chunks.filter((c) => c.unit === unit && touches(c, baseAxis.index(window.from), baseAxis.index(window.to)));
+  const a = ax.index(ax.fromBase(window.from));
+  const b = ax.index(ax.fromBase(window.to));
   const owners = ownersWithin(candidates, a, b);
   return candidates.filter((c) => owners.has(c)).sort((x, y) => (x.start < y.start ? -1 : x.start > y.start ? 1 : x.id < y.id ? -1 : 1));
 }

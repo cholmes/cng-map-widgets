@@ -142,3 +142,54 @@ test('the model follows its session and says when what it shows has changed', ()
   model.destroy();
   assert.equal(listeners.size, 0);
 });
+
+// --- an axis that is not a calendar (issue #42) -----------------------------
+
+// Registered once, under a name no other suite uses: registering a unit is a
+// one-way door, and `node --test` runs these files in one process per file.
+const LEAD = T.registerStepAxis(T.listAxis({
+  unit: 'panel-lead',
+  steps: [{ key: '000', label: '+0h' }, { key: '024', label: '+24h' }, { key: '048', label: '+48h' }, { key: '072', label: '+72h' }],
+}));
+
+const leadState = (extra = {}) => base({
+  unit: 'panel-lead',
+  axis: { unit: 'panel-lead', min: '000', max: '072' },
+  histogram: {},
+  selection: { from: '024', to: '048' },
+  ...extra,
+});
+
+test('the panel offers steps, not dates, on an axis that is not a calendar', () => {
+  const inputs = inputsFor(leadState(), T);
+  assert.equal(inputs.type, 'step');
+  // A lead time has no date to put in an <input type="date">, so the panel is
+  // given the axis's own steps and the keys behind the two fields.
+  assert.equal(inputs.from, '024');
+  assert.equal(inputs.to, '048');
+  assert.equal(inputs.fromKey, '024');
+  assert.equal(inputs.toKey, '048');
+  assert.deepEqual(inputs.steps, [
+    { key: '000', label: '+0h' }, { key: '024', label: '+24h' },
+    { key: '048', label: '+48h' }, { key: '072', label: '+72h' },
+  ]);
+  assert.equal(inputs.min, undefined);
+});
+
+test('presets fall away on a custom axis, leaving "All"', () => {
+  // "7 days" and "1 year" mean nothing on four lead times, and the axis is
+  // shorter than every calendar preset anyway.
+  assert.deepEqual(presetsFor({ unit: 'panel-lead', min: '000', max: '072' }, T), [{ id: 'all', label: 'All', buckets: null }]);
+});
+
+test('the panel reads a custom axis\'s labels and counts its buckets', () => {
+  const state = leadState({ histogram: { '024': 3, '048': 4 }, gaps: [[3, 3]] });
+  assert.equal(selectionTotal(state, T), 7);
+  // One bucket of the selection is in a gap... the selection is 024..048,
+  // indices 1..2, and the gap is index 3, so none of it.
+  assert.equal(notLoadedBuckets(state, T), 0);
+  assert.equal(notLoadedBuckets(leadState({ selection: { from: '024', to: '072' }, gaps: [[3, 3]] }), T), 1);
+  // The status line reads the axis's labels, not a date format.
+  assert.match(timelineStatusOf(state, { timeline: T, metricLabel: 'cells' }).line, /\+24h/);
+  assert.equal(LEAD.format('072'), '+72h');
+});

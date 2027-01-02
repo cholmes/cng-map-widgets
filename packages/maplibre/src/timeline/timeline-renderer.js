@@ -151,13 +151,20 @@ async function createSession(ctx) {
   // last month whole, to the 30th, where the daily data ends today: opening
   // on the latest end of any chunk put the selection on days no daily chunk
   // has, and the timeline opened in months.
-  const finest = chunks.some((c) => c.unit === 'day') ? chunks.filter((c) => c.unit === 'day') : chunks;
-  const end = finest.reduce((latest, c) => (c.end > latest ? c.end : latest), finest[0].end);
-  const start = finest.reduce((earliest, c) => (c.start < earliest ? c.start : earliest), finest[0].start);
-  const back = (days) => {
-    const from = T.addDays(end, -(Math.max(1, days) - 1));
-    return from < start ? start : from;
-  };
+  //
+  // "Days" here is the axis family's BASE step -- a calendar day on the
+  // built-in axes, and the axis's own step on one that is not a calendar, so
+  // `open.viewDays: 100` means a hundred lead times on a forecast axis. The
+  // comparisons are by ordinal rather than by key text, because a custom
+  // axis's keys need not sort in step order.
+  const finestUnit = [...new Set(chunks.map((c) => c.unit))]
+    .sort((a, b) => T.stepAxisOf(a).basePerStep - T.stepAxisOf(b).basePerStep)[0];
+  const finest = chunks.filter((c) => c.unit === finestUnit);
+  const base = T.stepAxisOf(T.stepAxisOf(finestUnit).base);
+  const at = (key) => base.index(key);
+  const end = finest.reduce((latest, c) => (at(c.end) > at(latest) ? c.end : latest), finest[0].end);
+  const start = finest.reduce((earliest, c) => (at(c.start) < at(earliest) ? c.start : earliest), finest[0].start);
+  const back = (steps) => base.key(Math.max(at(end) - (Math.max(1, steps) - 1), at(start)));
   set.setView({ from: back(source.open?.viewDays ?? 100), to: end });
   set.setSelection({ from: back(source.open?.selectDays ?? 5), to: end });
   pushViewport();

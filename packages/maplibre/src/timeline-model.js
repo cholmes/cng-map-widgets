@@ -9,15 +9,23 @@
 
 const count = (n) => Number(n).toLocaleString('en-US');
 
+/**
+ * The step axis a unit counts in. Since 0.7 a timeline's buckets need not be
+ * calendar days or months, so nothing here parses a key itself: the axis is
+ * what knows how its keys order, read and fold from the base space that
+ * `state.selection` arrives in.
+ */
+const axisOf = (unit, T) => T.stepAxisOf(unit);
+
 /** The selection as bucket indices of the axis, clipped to it; null when there is no axis or selection. */
 function selectionIndices(state, T) {
   const { axis, selection } = state;
   if (!axis || !selection) return null;
-  const bucket = (day) => (axis.unit === 'month' ? day.slice(0, 6) : day);
-  const origin = T.keyIndex(axis.min, axis.unit);
-  const last = T.keyIndex(axis.max, axis.unit) - origin;
-  const from = Math.max(0, T.keyIndex(bucket(selection.from), axis.unit) - origin);
-  const to = Math.min(last, T.keyIndex(bucket(selection.to), axis.unit) - origin);
+  const ax = axisOf(axis.unit, T);
+  const origin = ax.index(axis.min);
+  const last = ax.index(axis.max) - origin;
+  const from = Math.max(0, ax.index(ax.fromBase(selection.from)) - origin);
+  const to = Math.min(last, ax.index(ax.fromBase(selection.to)) - origin);
   return to < from ? null : { from, to, origin };
 }
 
@@ -29,7 +37,7 @@ export function selectionTotal(state, T) {
   for (const [key, value] of Object.entries(state.histogram ?? {})) {
     let i;
     try {
-      i = T.keyIndex(key, state.axis.unit) - sel.origin;
+      i = axisOf(state.axis.unit, T).index(key) - sel.origin;
     } catch {
       continue; // a key of the other unit, left over from before a change of unit
     }
@@ -49,10 +57,9 @@ export function notLoadedBuckets(state, T) {
 
 /** "20 Nov 2024 – 25 Nov 2024", or one date when it is one bucket. */
 function rangeLabel(state, T) {
-  const unit = state.axis.unit;
-  const bucket = (day) => (unit === 'month' ? day.slice(0, 6) : day);
-  const a = T.formatKey(bucket(state.selection.from), unit);
-  const b = T.formatKey(bucket(state.selection.to), unit);
+  const ax = axisOf(state.axis.unit, T);
+  const a = ax.format(ax.fromBase(state.selection.from));
+  const b = ax.format(ax.fromBase(state.selection.to));
   return a === b ? a : `${a} – ${b}`;
 }
 
@@ -98,22 +105,44 @@ const PRESETS = {
  */
 export function presetsFor(axis, T) {
   if (!axis) return [];
-  const length = T.keyIndex(axis.max, axis.unit) - T.keyIndex(axis.min, axis.unit) + 1;
+  const ax = axisOf(axis.unit, T);
+  const length = ax.index(axis.max) - ax.index(axis.min) + 1;
   return [...(PRESETS[axis.unit] ?? []).filter(([, , buckets]) => buckets < length).map(([id, label, buckets]) => ({ id, label, buckets })), { id: 'all', label: 'All', buckets: null }];
 }
 
 /**
- * What the two date inputs hold: `<input type="date">` on a daily axis,
- * `type="month"` on a monthly one, bounded by the axis. Null with no axis.
+ * What the two selection inputs hold.
+ *
+ * On a calendar axis that is a pair of date fields -- `<input type="date">` on
+ * a daily axis, `type="month"` on a monthly one -- bounded by the axis. On an
+ * axis that is not a calendar there is no date to put in one, so the answer is
+ * `type: 'step'` and the axis's own steps, which a panel renders as two
+ * `<select>`s. Null with no axis.
+ *
+ * `from`/`to` are what the field shows. The calendar branch's shape is
+ * unchanged from 0.6; the step branch additionally carries `fromKey`/`toKey`,
+ * the bucket keys behind the two fields, so a panel can hand a step straight
+ * back without parsing a label.
+ * @returns {{ type: 'date'|'month'|'step', from: string, to: string, min?: string, max?: string,
+ *   steps?: { key: string, label: string }[], fromKey?: string, toKey?: string }|null}
  */
 export function inputsFor(state, T) {
   if (!state?.axis || !state.selection) return null;
   const unit = state.axis.unit;
-  const bucket = (day) => (unit === 'month' ? day.slice(0, 6) : day);
+  const ax = axisOf(unit, T);
+  const fromKey = ax.fromBase(state.selection.from);
+  const toKey = ax.fromBase(state.selection.to);
+  if (!ax.calendar) {
+    const origin = ax.index(state.axis.min);
+    const last = ax.index(state.axis.max);
+    const steps = [];
+    for (let i = origin; i <= last; i++) steps.push({ key: ax.key(i), label: ax.format(ax.key(i)) });
+    return { type: 'step', from: fromKey, to: toKey, fromKey, toKey, steps };
+  }
   return {
     type: unit === 'month' ? 'month' : 'date',
-    from: T.keyToISO(bucket(state.selection.from), unit),
-    to: T.keyToISO(bucket(state.selection.to), unit),
+    from: T.keyToISO(fromKey, unit),
+    to: T.keyToISO(toKey, unit),
     min: T.keyToISO(state.axis.min, unit),
     max: T.keyToISO(state.axis.max, unit),
   };

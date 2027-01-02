@@ -5,6 +5,7 @@
 // timeline component paints a <canvas>. Everything else here is pure.
 //
 //   keys.js             bucket keys: a calendar day or month, as text
+//   step-axis.js        the step axis: the alphabet an axis counts in
 //   axis.js             an axis, and a view and a selection on it
 //   chunks.js           chunk descriptors, and the rules for a set of them
 //   orchestrator.js     which chunks load, which draw; the ChunkFormat interface
@@ -26,6 +27,7 @@ export {
   daysFromCivil, civilFromDays, keyIndex, indexKey, compareKeys, unitOfKey, formatKey, keyToISO, isoToKey,
   dayRangeOfKey, bucketKeyOfDay, dayKeyOfDate, addDays,
 } from './keys.js';
+export { registerStepAxis, stepAxisOf, hasStepAxis, stepUnits, listAxis } from './step-axis.js';
 export {
   makeAxis, MIN_SPAN, xToCoord, coordToX, bucketAt, clampDomain, zoomDomain, panDomain, domainBuckets,
   clampSelection, moveSelection, resizeSelection, makeSeries, sumRange, seriesFromBuckets, quantize, ticks,
