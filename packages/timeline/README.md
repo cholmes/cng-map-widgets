@@ -221,9 +221,71 @@ follows the zoom that was refused, and is `0` on every other. After
 `destroy()` the component is silent: its methods still run rather than throw,
 but nothing is painted and `onChange` is never called again.
 
+## The step axis
+
+A timeline's buckets need not be calendar days or months. A **step axis** is
+the alphabet an axis counts in: how a key becomes an ordinal, how an ordinal
+becomes a key, how a key is read, and how a run of them is labelled. The
+calendar is one implementation of it (`'day'`, `'month'`, registered for you);
+`listAxis` is another, for an axis whose steps are simply published — a
+forecast's lead times, an ensemble's members, a list of model runs.
+
+```js
+import { registerStepAxis, listAxis, makeAxis, validateChunks } from '@cngeo/timeline';
+
+// Keys are the store's own (seconds); labels are what a person reads.
+const lead = registerStepAxis(listAxis({
+  unit: 'lead',
+  steps: [
+    { key: '0000000', label: '+0h' },
+    { key: '0010800', label: '+3h' },
+    { key: '0604800', label: '+168h' },
+  ],
+}));
+
+const chunks = validateChunks([{
+  id: 'run', unit: 'lead', format: 'zarr-raster',
+  start: '0000000', end: '0604800',
+  url: 'https://example.org/run',
+}]);
+
+makeAxis({ unit: 'lead', min: '0000000', max: '0604800' }).count;  // 3
+lead.format('0604800');                                            // '+168h'
+```
+
+Everything downstream — `createChunkSet`, `forView`, `forSelection`,
+`createPlayback`, `TimelineCanvas` — is the same arithmetic on either kind of
+axis. Four things are worth knowing:
+
+- **Ordering is the publisher's, not the key text's.** `'+168h' < '+3h'` as
+  text, so every comparison in this package is by ordinal. Your own code
+  should compare with `axis.index(key)`, never with `<`.
+- **A key the axis does not list is refused**, not clamped. Reading an unknown
+  step as step 0 would draw the wrong slice and report the right one.
+- **`start`/`end` on a non-calendar chunk are step keys, not dates**, and are
+  checked against the axis rather than handed to a date parser.
+- **Base space.** Every public boundary here speaks one interchange currency —
+  `ChunkDescriptor.start`/`.end`, `setView`, `setSelection`,
+  `TimelineCanvas.viewDays()`. On the calendar pair that currency is the day
+  key, which is why a monthly bucket says which days it covers
+  (`axis.toBase`). An axis whose buckets are its own finest step has no such
+  projection to make: `base === unit`, and `toBase`/`fromBase` are the
+  identity. So a custom axis's `viewDays()` returns **its own keys**.
+
+`registerStepAxis()` is a one-way door, and a built-in unit cannot be
+replaced: a chunk set elsewhere on the page would silently change meaning.
+Register before any chunk names the unit — `validateChunks` refuses one whose
+unit is not yet known, and says so.
+
+On a map, `@cngeo/maplibre`'s panel follows: `inputsFor()` reports
+`type: 'step'` and the axis's own steps instead of a pair of
+`<input type="date">` fields, and the calendar presets ("30 days", "1 year")
+fall away, leaving "All".
+
 ## Keys
 
-A bucket key is a calendar day or month as digits — `20261125`, `202611`.
+These are the **calendar** axis's keys, and the default. A bucket key is a
+calendar day or month as digits — `20261125`, `202611`.
 `Date` is avoided for the arithmetic: a key names a day, not an instant, and
 a local-time `Date` shifts a whole axis by a bucket west of Greenwich.
 `dayKeyOfDate()` reads a date as its **UTC** day, from a day key, a `Date`, or

@@ -30,7 +30,7 @@
 //   `setWindow` re-enters and the two chase each other.
 
 import { CngError } from '@cngeo/spec';
-import { bucketKeyOfDay, keyIndex } from './keys.js';
+import { stepAxisOf } from './step-axis.js';
 import { axisFor, forSelection, forView, gapsIn, ownedRanges, ownerOf, validateChunks } from './chunks.js';
 
 /**
@@ -56,8 +56,15 @@ import { axisFor, forSelection, forView, gapsIn, ownedRanges, ownerOf, validateC
  */
 
 const byStart = (a, b) => (a.chunk.start < b.chunk.start ? -1 : a.chunk.start > b.chunk.start ? 1 : a.chunk.id < b.chunk.id ? -1 : 1);
-const middleOf = (w) => (keyIndex(w.from, 'day') + keyIndex(w.to, 'day')) / 2;
-const distanceFrom = (chunk, mid) => Math.abs((keyIndex(chunk.start, 'day') + keyIndex(chunk.end, 'day')) / 2 - mid);
+// Windows and chunk spans arrive in the axis family's BASE space, which is day
+// numbers for the calendar pair and the axis's own steps otherwise. `baseOf`
+// is how a chunk says which.
+const baseOf = (chunk) => stepAxisOf(stepAxisOf(chunk.unit).base);
+const middleOf = (w, base) => (base.index(w.from) + base.index(w.to)) / 2;
+const distanceFrom = (chunk, mid) => {
+  const base = baseOf(chunk);
+  return Math.abs((base.index(chunk.start) + base.index(chunk.end)) / 2 - mid);
+};
 
 /**
  * @param {Object} options
@@ -264,7 +271,7 @@ export function createChunkSet(options) {
     if (!selection || !unit) return [];
     const list = forSelection(all, selection, unit);
     if (list.length <= selectionCap) return list;
-    const mid = middleOf(selection);
+    const mid = middleOf(selection, stepAxisOf(stepAxisOf(unit).base));
     return [...list].sort((a, b) => distanceFrom(a, mid) - distanceFrom(b, mid)).slice(0, selectionCap);
   }
 
@@ -297,7 +304,7 @@ export function createChunkSet(options) {
     const loose = [...entries.values()].filter((e) => !kept.has(e.chunk.id) && !e.evicting);
     const over = loose.length - cap * 2;
     if (over > 0) {
-      const mid = middleOf(view);
+      const mid = middleOf(view, stepAxisOf(stepAxisOf(want.unit ?? unit ?? 'day').base));
       const droppable = loose.filter((e) => !need.has(e.chunk.id) && e.window === null).sort((a, b) => distanceFrom(b.chunk, mid) - distanceFrom(a.chunk, mid));
       for (const entry of droppable.slice(0, over)) dispose(entry);
     }
@@ -321,8 +328,9 @@ export function createChunkSet(options) {
         if (e.status !== 'ready' || !e.settled) waiting = true;
       }
     }
-    const fromKey = selection ? bucketKeyOfDay(selection.from, unit) : null;
-    const toKey = selection ? bucketKeyOfDay(selection.to, unit) : null;
+    const ax = stepAxisOf(unit);
+    const fromKey = selection ? ax.fromBase(selection.from) : null;
+    const toKey = selection ? ax.fromBase(selection.to) : null;
     for (const entry of live) {
       const ranges = selection ? ownedRanges(chunksNow, entry.chunk, fromKey, toKey) : [];
       const next = ranges.length ? { unit, ranges } : null;

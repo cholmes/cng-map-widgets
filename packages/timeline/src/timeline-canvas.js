@@ -9,12 +9,18 @@
 // The only part of this package that touches the DOM. Ported from
 // firms-catalog's apps/firms-explorer/timeline.js (the `Timeline` class).
 
-import { bucketKeyOfDay, dayRangeOfKey, formatKey } from './keys.js';
+import { stepAxisOf } from './step-axis.js';
 import {
   bucketAt, clampDomain, clampSelection, coordToX, domainBuckets, makeAxis, makeSeries, moveSelection,
   panDomain, quantize, rampColor, liftForTrack, resizeSelection, seriesFromBuckets, sumRange, ticks,
   xToCoord, zoomDomain, COUNT_RAMP,
 } from './axis.js';
+
+/**
+ * The step axis behind a drawable axis. `makeAxis` carries it, and it is
+ * looked up by unit for an axis object made some other way.
+ */
+const stepsOf = (axis) => axis?.steps ?? stepAxisOf(axis?.unit);
 
 /** Colours for a dark surround. A canvas cannot read a CSS variable, so they are handed in. */
 export const TIMELINE_THEME_DARK = Object.freeze({
@@ -178,7 +184,7 @@ export class TimelineCanvas {
   }
 
   _open(selectDays, viewDays) {
-    const per = this.axis.unit === 'month' ? 30.44 : 1;
+    const per = stepsOf(this.axis).basePerStep;
     const c = this.axis.count;
     const sel = Math.max(1, Math.round(selectDays / per));
     const win = Math.max(sel + 1, Math.round(viewDays / per));
@@ -227,7 +233,8 @@ export class TimelineCanvas {
 
   _days(i0, i1) {
     const unit = this.axis.unit;
-    return { from: dayRangeOfKey(this.axis.keyAt(i0), unit)[0], to: dayRangeOfKey(this.axis.keyAt(i1), unit)[1] };
+    const steps = stepsOf(this.axis);
+    return { from: steps.toBase(this.axis.keyAt(i0))[0], to: steps.toBase(this.axis.keyAt(i1))[1] };
   }
 
   /** What is on screen, as day keys: every day of every bucket the view touches. Null with no axis. */
@@ -244,7 +251,7 @@ export class TimelineCanvas {
   }
 
   _index(dayKey) {
-    return this.axis.indexOf(bucketKeyOfDay(dayKey, this.axis.unit));
+    return this.axis.indexOf(stepsOf(this.axis).fromBase(dayKey));
   }
 
   _placeView(from, to) {
@@ -306,7 +313,7 @@ export class TimelineCanvas {
     // much was asked for -- is a signal, so it is recorded before it is lost.
     const span = this.domain[1] - this.domain[0];
     const over = factor < 1 && span >= this.axis.count;
-    this.overflowDays = over ? Math.round(span / factor) * (this.axis.unit === 'month' ? 30.44 : 1) : 0;
+    this.overflowDays = over ? Math.round(span / factor) * stepsOf(this.axis).basePerStep : 0;
     this.domain = zoomDomain(this.domain, x, this.width, factor, this.axis.count);
     this._emit();
     this.draw();
@@ -612,7 +619,8 @@ export class TimelineCanvas {
     // When a pixel column covers several buckets the label names the range it
     // summed, so the number and the label agree.
     const unit = this.axis.unit;
-    const span = col && col.i1 > col.i0 ? `${formatKey(this.axis.keyAt(col.i0), unit)} – ${formatKey(this.axis.keyAt(col.i1), unit)}` : formatKey(this.axis.keyAt(i), unit);
+    const fmt = (k) => stepsOf(this.axis).format(k);
+    const span = col && col.i1 > col.i0 ? `${fmt(this.axis.keyAt(col.i0))} – ${fmt(this.axis.keyAt(col.i1))}` : fmt(this.axis.keyAt(i));
     const label = `${span}   ${fmtNum(col ? col.value : sumRange(this.series, i, i))} ${this.metricLabel}`;
     ctx.font = `10px ${FONT}`;
     const w = ctx.measureText(label).width + 10;
